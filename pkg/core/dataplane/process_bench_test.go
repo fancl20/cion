@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/modules/congestion/impl/brake"
 )
 
@@ -51,7 +52,7 @@ func BenchmarkProcessPktMarking(b *testing.B) {
 	for _, full := range []bool{false, true} {
 		b.Run(fmt.Sprintf("queue_full=%v", full), func(b *testing.B) {
 			rc := benchRunConfig
-			rc.Congestion = brake.New(func(uint16) {})
+			rc.Congestion = brake.New(func(uint16) {}, new(bus.Topic[bus.LinkThrottles]))
 			n := newBenchNode(b, rc)
 			tc := benchCases[0]
 			tmpl := ectOf(tc.build(b, n, benchPad))

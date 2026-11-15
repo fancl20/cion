@@ -50,6 +50,9 @@ type ResidentConfig struct {
 	// Links is the node's link state topic, whose usable links name each
 	// echo's neighbor.
 	Links *bus.Topic[bus.LinkState]
+	// Throttles is the node's link throttle topic, on which the policy
+	// publishes each link's throttle.
+	Throttles *bus.Topic[bus.LinkThrottles]
 	// NewConn binds a SCION conn of the node's.
 	NewConn func() (*scion.Conn, error)
 }
@@ -73,18 +76,19 @@ func NewResident(cfg ResidentConfig) (*Brake, error) {
 		resolve: func(ctx context.Context, dst addr.IA, path *spath.Decoded) (netip.Addr, error) {
 			return ping.Resolve(ctx, resolutionConn, dst, path)
 		},
-	})
+	}, cfg.Throttles)
 	b.closers = []func() error{echoConn.Close, resolutionConn.Close}
 	return b, nil
 }
 
 // newBrake returns a brake whose policy hands its calls for echoes to the
-// echoes configured, which hand it their outcomes.
-func newBrake(cfg linkEchoesConfig) *Brake {
+// echoes configured, which hand it their outcomes, and publishes each link's
+// throttle on throttles.
+func newBrake(cfg linkEchoesConfig, throttles *bus.Topic[bus.LinkThrottles]) *Brake {
 	b := &Brake{}
 	cfg.sampled = func(ifID uint16, s evidence.Sample) { b.Sampled(ifID, s) }
 	b.echoes = newLinkEchoes(cfg)
-	b.Policy = New(b.echoes.ask)
+	b.Policy = New(b.echoes.ask, throttles)
 	return b
 }
 

@@ -850,3 +850,48 @@ func TestProberRecordsMarks(t *testing.T) {
 		})
 	})
 }
+
+// TestProberRecordsThrottles checks that a probe settles throttled when the
+// node's link its path leaves by, its record's first, was throttled at or
+// after the probe went, answered or lost: its throttle stood, or ended at or
+// after then; and not when that link's throttle ended before, when another
+// link was throttled, or without the topic.
+func TestProberRecordsThrottles(t *testing.T) {
+	sent := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	answer := bus.PathSample{At: sent, RTT: 10 * time.Millisecond}
+	lost := bus.PathSample{At: sent, Lost: true}
+	links := []segment.LinkID{{IA: dstA, IfID: 7}, {IA: dstB, IfID: 3}}
+	var none bus.LinkThrottles
+	for _, tc := range []struct {
+		name      string
+		throttles *bus.Topic[bus.LinkThrottles]
+		sample    bus.PathSample
+		want      bool
+	}{
+		{"nothing throttled", throttlesOf(none), answer, false},
+		{"throttled as it went", throttlesOf(none.Began(7)), answer, true},
+		{"throttled until it was answered", throttlesOf(none.Began(7).Ended(7, sent.Add(5*time.Millisecond))),
+			answer, true},
+		{"throttled until it went", throttlesOf(none.Began(7).Ended(7, sent)), answer, true},
+		{"throttled while it was lost", throttlesOf(none.Began(7).Ended(7, sent.Add(500*time.Millisecond))),
+			lost, true},
+		{"throttled only before it went", throttlesOf(none.Began(7).Ended(7, sent.Add(-time.Millisecond))),
+			answer, false},
+		{"another link throttled", throttlesOf(none.Began(3)), answer, false},
+		{"no topic", nil, answer, false},
+	} {
+		p := NewProber(ProberConfig{Throttles: tc.throttles})
+		ps := &probed{record: bus.PathRecord{Links: links}}
+		p.settle(ps, probe{}, tc.sample, tc.sample.At.Add(time.Second))
+		if got := ps.record.Samples[0].Throttled; got != tc.want {
+			t.Errorf("%s: throttled = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// throttlesOf returns a topic whose last event is s.
+func throttlesOf(s bus.LinkThrottles) *bus.Topic[bus.LinkThrottles] {
+	topic := new(bus.Topic[bus.LinkThrottles])
+	topic.Publish(s)
+	return topic
+}

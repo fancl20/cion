@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 	"github.com/fancl20/cion/pkg/modules/congestion/impl/congestiontest"
@@ -38,12 +39,53 @@ var approx = cmpopts.EquateApprox(1e-9, 0)
 
 // TestContract runs the congestion contract suite against the brake method.
 func TestContract(t *testing.T) {
-	congestiontest.Run(t, func(echo func(uint16)) congestion.Policy { return New(echo) })
+	congestiontest.Run(t, func(echo func(uint16), throttles *bus.Topic[bus.LinkThrottles]) congestion.Policy {
+		return New(echo, throttles)
+	})
 }
 
 // newPolicy returns a brake method whose echoes go nowhere.
 func newPolicy() *Policy {
-	return New(func(uint16) {})
+	return New(func(uint16) {}, new(bus.Topic[bus.LinkThrottles]))
+}
+
+// TestThrottleEndsASecondAfterItsLastHeldWrite checks a link's throttle: it
+// stands from a write its rate held data back through a touch under a
+// second after the last such write, and the first touch a second after it
+// ends the throttle at that write, whether a write, a rate, or an echo's
+// outcome touches the link.
+func TestThrottleEndsASecondAfterItsLastHeldWrite(t *testing.T) {
+	for name, touch := range map[string]func(p *Policy){
+		"a write":           func(p *Policy) { p.Wrote(linkID, 1, 1000, false) },
+		"a rate":            func(p *Policy) { p.Rate(linkID) },
+		"an echo's outcome": func(p *Policy) { p.Sampled(linkID, sent(20*ms)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				throttles := new(bus.Topic[bus.LinkThrottles])
+				p := New(func(uint16) {}, throttles)
+				p.Wrote(linkID, 1, 1000, true)
+				time.Sleep(500 * ms)
+				last := time.Now()
+				p.Wrote(linkID, 1, 1000, true)
+				time.Sleep(stepEvery - time.Nanosecond)
+				touch(p)
+				if !throttles.Latest().Throttled(linkID, time.Now().Add(time.Hour)) {
+					t.Fatal("the throttle ended under a second after the last write that held data back")
+				}
+				time.Sleep(time.Nanosecond)
+				touch(p)
+				got := throttles.Latest()
+				if !got.Throttled(linkID, last) || got.Throttled(linkID, last.Add(time.Nanosecond)) {
+					t.Error("a touch a second after the last write that held data back did not end the " +
+						"throttle at that write")
+				}
+				if got.Throttled(otherID, last) {
+					t.Error("the other link throttled, writing nothing")
+				}
+			})
+		})
+	}
 }
 
 // second is one second on a test's link: the bytes the link writes as the
@@ -149,7 +191,7 @@ func TestWroteCallsForEchoes(t *testing.T) {
 				p.mu.Unlock()
 			}
 			called = append(called, ifID)
-		})
+		}, new(bus.Topic[bus.LinkThrottles]))
 		writes := []struct {
 			// after is how long after the last write the write comes.
 			after   time.Duration
@@ -277,7 +319,7 @@ func TestWroteCallsForEchoesUnderTheFloor(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				var got []time.Duration
-				p := New(func(uint16) { got = append(got, time.Since(start)) })
+				p := New(func(uint16) { got = append(got, time.Since(start)) }, new(bus.Topic[bus.LinkThrottles]))
 				for _, ph := range tc.phases {
 					writeFor(p, linkID, ph.d, ph.bytes)
 				}
@@ -291,7 +333,7 @@ func TestWroteCallsForEchoesUnderTheFloor(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			var got []time.Duration
-			p := New(func(uint16) { got = append(got, time.Since(start)) })
+			p := New(func(uint16) { got = append(got, time.Since(start)) }, new(bus.Topic[bus.LinkThrottles]))
 			settle(p, linkID)
 			// The link writes 800 kbit/s for a second, losing its echoes,
 			// then 32 kbit/s.

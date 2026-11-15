@@ -95,6 +95,27 @@ func TestKindOf(t *testing.T) {
 	}
 }
 
+// TestSampleCool checks a sample cool when its answer came back unmarked and
+// it left by no link while that link was throttled, lost or answered.
+func TestSampleCool(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sample Sample
+		want   bool
+	}{
+		{"answered", Sample{RTT: 10 * ms}, true},
+		{"lost", Sample{Lost: true}, true},
+		{"marked", Sample{RTT: 10 * ms, Marked: true}, false},
+		{"throttled", Sample{RTT: 10 * ms, Throttled: true}, false},
+		{"lost while throttled", Sample{Lost: true, Throttled: true}, false},
+		{"marked and throttled", Sample{RTT: 10 * ms, Marked: true, Throttled: true}, false},
+	} {
+		if got := tc.sample.Cool(); got != tc.want {
+			t.Errorf("%s: Cool() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestQuantileAndBounds checks the quantile by nearest rank and its bounds'
 // ranks: a median's bounds stand from five round trips at 0.95, none from
 // four; the 80th percentile's lower bound from two, its upper from fourteen.

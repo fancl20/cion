@@ -140,6 +140,10 @@ type SelectionConfig struct {
 	// requests the routes it prices measured; nil requests nothing, and the
 	// routes no other requester names stay unmeasured.
 	Requests *bus.Topic[bus.PathRequests]
+	// Throttles is the node's link throttle topic: an echo across a link
+	// throttled at or after it went counts for nothing in the direct side's
+	// reading. Nil throttles none.
+	Throttles *bus.Topic[bus.LinkThrottles]
 	// Conn carries the neighbors' SCMP echo probes and the service
 	// resolution that names each neighbor's host for them; its port is the
 	// reply address.
@@ -259,6 +263,10 @@ type selection struct {
 	// that read each peer last.
 	history map[instrument][]heard
 	last    map[addr.IA]instrument
+	// kept holds each instrument's last value: the reading and bounds its
+	// cool samples gave while no loaded one lay within the reading's span,
+	// resting on scion.ReadingSamples answered or more.
+	kept map[instrument]keptReading
 	// reserve holds the peers the last window's clustering holds in reserve
 	// — the node links them only for the floor or a stranded tier — and
 	// runs each candidate's last answered run.
@@ -289,18 +297,30 @@ type instrument struct {
 }
 
 // heard is one probe's outcome, beside when: the round trip it took, or
-// lost when no answer came.
+// lost when no answer came, and whether it was taken while loaded: its
+// answer came back marked, or it left by the link it probes while that
+// link was throttled. A loaded probe counts for nothing in a reading.
 type heard struct {
-	at   time.Time
-	rtt  time.Duration
-	lost bool
+	at     time.Time
+	rtt    time.Duration
+	lost   bool
+	loaded bool
 }
 
 // outcomes is what one window's probes of a peer heard: the round trips
-// answered, and how many probes no answer came for.
+// answered, and how many probes no answer came for, beside the round trips
+// and the losses of those taken while loaded.
 type outcomes struct {
-	rtts []time.Duration
-	lost int
+	rtts       []time.Duration
+	lost       int
+	loadedRTTs []time.Duration
+	loadedLost int
+}
+
+// keptReading is an instrument's last value: a reading and the bounds that
+// came with it.
+type keptReading struct {
+	reading, bounds evidence.Estimate
 }
 
 // run is a candidate's answered run: when it went, and the address it
@@ -354,21 +374,23 @@ type uselessness struct {
 // sample is one peer's window record: its direct side beside the routes to
 // it, whose health and readings the tier's route counts and prices read.
 type sample struct {
-	// direct is the direct side's reading: the reading of the probes of
+	// direct is the direct side's reading: the reading of the cool probes of
 	// the instrument that probed the peer this window within
 	// scion.ReadingSpan, divided by their delivery — the SCMP echo over the
 	// one-hop path for an established neighbor, the binding request for a
 	// candidate, the punch probe for a candidate no binding request
-	// reaches. Zero when none of the window's probes answered.
+	// reaches — or the instrument's last value while a loaded probe lies
+	// within the span. Zero when none of the window's probes answered.
 	direct time.Duration
 	// lo and hi bound the direct side's round trip over the instrument's
-	// last scion.BoundSamples probes within scion.BoundSpan; zero where they
-	// give no bound, and when none of the window's probes answered.
+	// last scion.BoundSamples cool probes within scion.BoundSpan, or come
+	// with its last value; zero where they give no bound, and when none of
+	// the window's probes answered.
 	lo, hi time.Duration
 	// reading and bounds are the estimates the direct side's reading and
 	// its bounds come from, as scion.ReadingEstimate and
-	// scion.BoundsEstimate read the instrument's probes; zero when none of
-	// the window's probes answered.
+	// scion.BoundsEstimate read the instrument's cool probes, or its last
+	// value's; zero when none of the window's probes answered.
 	reading, bounds evidence.Estimate
 	// candidates are the routes to the peer, each one's cost its reading.
 	candidates []scion.Candidate
@@ -727,18 +749,20 @@ func (s *selection) ran(t target, sm sample) {
 // as a probe enumerates them.
 func (s *selection) held(ctx context.Context, t target) sample {
 	sm := s.routes(ctx, t.IA)
-	sm.readDirect(readingOf(s.history[s.last[t.IA]], time.Now()))
+	by := s.last[t.IA]
+	sm.readDirect(s.reading(by, s.history[by], time.Now()))
 	return sm
 }
 
 // read adds the window's outcomes to the instrument's samples, its round
-// trips and its losses, drops those taken more than scion.BoundSpan before
-// now, and returns their estimates as readingOf returns them; zeros when
-// none of the window's probes answered. An instrument holding no sample
-// within the reading's span starts from those of the instrument that read
-// the peer last, samples of the same peer: a link reads on from the binding
-// requests that promoted it, and a retired link's peer from the link's
-// echoes, rather than from one window's samples alone.
+// trips and its losses, loaded or not, drops those taken more than
+// scion.BoundSpan before now, and returns their estimates as reading
+// returns them; zeros when none of the window's probes answered. An
+// instrument holding no sample within the reading's span starts from those
+// of the instrument that read the peer last, samples of the same peer: a
+// link reads on from the binding requests that promoted it, and a retired
+// link's peer from the link's echoes, rather than from one window's samples
+// alone.
 func (s *selection) read(by instrument, got outcomes, now time.Time) (reading, bounds evidence.Estimate) {
 	if s.history == nil {
 		s.history = make(map[instrument][]heard)
@@ -757,26 +781,58 @@ func (s *selection) read(by instrument, got outcomes, now time.Time) (reading, b
 	for range got.lost {
 		kept = append(kept, heard{at: now, lost: true})
 	}
+	for _, rtt := range got.loadedRTTs {
+		kept = append(kept, heard{at: now, rtt: rtt, loaded: true})
+	}
+	for range got.loadedLost {
+		kept = append(kept, heard{at: now, lost: true, loaded: true})
+	}
 	if len(kept) == 0 {
 		delete(s.history, by)
+		delete(s.kept, by)
 	} else {
 		s.history[by] = kept
 	}
-	if len(got.rtts) == 0 {
+	if len(got.rtts)+len(got.loadedRTTs) == 0 {
 		return evidence.Estimate{}, evidence.Estimate{}
 	}
-	return readingOf(kept, now)
+	return s.reading(by, kept, now)
+}
+
+// reading returns the estimates an instrument's direct side reads over the
+// outcomes heard before now: while a loaded one lies within
+// scion.ReadingSpan, the instrument's last value, else what its cool
+// outcomes give, as readingOf returns them, its last value once they rest on
+// scion.ReadingSamples answered or more. An instrument with no last value
+// reads its cool outcomes.
+func (s *selection) reading(by instrument, hs []heard, now time.Time) (reading, bounds evidence.Estimate) {
+	if slices.ContainsFunc(hs, func(h heard) bool { return h.loaded && now.Sub(h.at) <= scion.ReadingSpan }) {
+		if k, ok := s.kept[by]; ok {
+			return k.reading, k.bounds
+		}
+		return readingOf(hs, now)
+	}
+	reading, bounds = readingOf(hs, now)
+	if reading.Answered >= scion.ReadingSamples {
+		if s.kept == nil {
+			s.kept = make(map[instrument]keptReading)
+		}
+		s.kept[by] = keptReading{reading: reading, bounds: bounds}
+	}
+	return reading, bounds
 }
 
 // readingOf returns the estimates the direct side's reading and bounds come
-// from over the outcomes heard before now, each divided by the delivery of
-// its samples: the reading's, over those within scion.ReadingSpan, and the
-// bounds', over the last scion.BoundSamples within scion.BoundSpan; zeros
-// when no round trip lies within the reading's span.
+// from over the cool outcomes heard before now, each divided by the delivery
+// of its samples: the reading's, over those within scion.ReadingSpan, and
+// the bounds', over the last scion.BoundSamples within scion.BoundSpan;
+// zeros when no cool round trip lies within the reading's span.
 func readingOf(hs []heard, now time.Time) (reading, bounds evidence.Estimate) {
-	samples := make([]bus.PathSample, len(hs))
-	for i, h := range hs {
-		samples[i] = bus.PathSample{At: h.at, RTT: h.rtt, Lost: h.lost}
+	var samples []bus.PathSample
+	for _, h := range hs {
+		if !h.loaded {
+			samples = append(samples, bus.PathSample{At: h.at, RTT: h.rtt, Lost: h.lost})
+		}
 	}
 	if reading = scion.ReadingEstimate(samples, now); reading.Answered == 0 {
 		return evidence.Estimate{}, evidence.Estimate{}
@@ -803,12 +859,14 @@ func (sm *sample) readDirect(reading, bounds evidence.Estimate) {
 
 // forget drops the instruments whose samples all lie more than
 // scion.BoundSpan before now — the instruments of retired links and of
-// addresses no longer probed — and the peers whose last instrument went,
-// with their last establishment failure and their last run.
+// addresses no longer probed — with their last values, and the peers whose
+// last instrument went, with their last establishment failure and their last
+// run.
 func (s *selection) forget(now time.Time) {
 	for by, hs := range s.history {
 		if now.Sub(hs[len(hs)-1].at) > scion.BoundSpan {
 			delete(s.history, by)
+			delete(s.kept, by)
 		}
 	}
 	for ia, by := range s.last {
@@ -862,16 +920,17 @@ func (s *selection) establish(ctx context.Context, e target, why string) *links.
 // and a candidate whose published rendezvous address answers nothing by the
 // punch that opens both NATs between. A neighbor whose link the conn cannot
 // send over — its verdict down — fails its writes at once, and answers
-// nothing. The binding requests record nothing at the candidate. It returns
-// the probes' outcomes and the instrument that took them, beside the routes
-// to the peer; a punch probe that failed heard nothing, and one that ran
-// lost the echoes of its ProbeRuns that never came.
+// nothing. The binding requests record nothing at the candidate; they and
+// the punch probe cross no link and carry no mark, so none is taken while
+// loaded. It returns the probes' outcomes and the instrument that took them,
+// beside the routes to the peer; a punch probe that failed heard nothing,
+// and one that ran lost the echoes of its ProbeRuns that never came.
 func (s *selection) probe(ctx context.Context, e target, l *links.Link) (sample, instrument, outcomes) {
 	var by instrument
 	var got outcomes
 	switch {
 	case l != nil:
-		by, got = instrument{ia: e.IA, ifID: l.IfID}, s.peerEchoes(ctx, e.IA)
+		by, got = instrument{ia: e.IA, ifID: l.IfID}, s.peerEchoes(ctx, e.IA, l.IfID)
 	case s.punched(e):
 		by = instrument{ia: e.IA, punched: true}
 		rtts, err := s.cfg.Punch.Probe(ctx, e.IA, e.Scope)
@@ -924,10 +983,11 @@ func (s *selection) rendezvousSamples(ctx context.Context, socket netip.AddrPort
 }
 
 // peerEchoes takes the SCMP echoes to the neighbor over the one-hop path
-// the conn resolves, addressed to the host the neighbor's own resolution
-// names, at the endhost port its responder binds beside the endpoint. A
-// neighbor whose resolution goes unanswered measures nothing.
-func (s *selection) peerEchoes(ctx context.Context, ia addr.IA) outcomes {
+// the conn resolves, the link of the interface, addressed to the host the
+// neighbor's own resolution names, at the endhost port its responder binds
+// beside the endpoint. A neighbor whose resolution goes unanswered measures
+// nothing.
+func (s *selection) peerEchoes(ctx context.Context, ia addr.IA, ifID uint16) outcomes {
 	if s.cfg.Conn == nil {
 		return outcomes{}
 	}
@@ -938,7 +998,7 @@ func (s *selection) peerEchoes(ctx context.Context, ia addr.IA) outcomes {
 	return s.echoes(ctx, &scion.Addr{
 		IA:   ia,
 		Addr: netip.AddrPortFrom(host, underlay.EndhostPort),
-	})
+	}, ifID)
 }
 
 // peerHost returns the host the neighbor's own resolution names — the
@@ -1056,9 +1116,10 @@ func (s *selection) tagGroups(v *coordView) {
 }
 
 // declare publishes the window's per-link one-way estimates, which the
-// beaconer's entries declare: each neighbor's echo round trip halved — half
+// beaconer's entries declare: each neighbor's direct reading halved — half
 // a round trip is the node's estimate of the one-way delay the extension
-// defines. A link the window did not measure declares nothing.
+// defines — so a link whose echoes ran loaded declares its last value. A
+// link the window did not measure declares nothing.
 func (s *selection) declare(neighbors map[addr.IA]*links.Link, samples map[addr.IA]sample) {
 	if s.cfg.Latencies == nil {
 		return
@@ -1071,14 +1132,14 @@ func (s *selection) declare(neighbors map[addr.IA]*links.Link, samples map[addr.
 }
 
 // echoes takes ProbeRuns SCMP echoes to the destination over the one-hop
-// path the conn resolves and returns their outcomes; none without a probe
-// conn. A run whose request the conn cannot send, as over a link whose
-// verdict is down, is lost at once, and one whose request a router refuses
-// with an interface-down signal at the signal rather than at ProbeWait. The
-// context's end moves the read deadline to the past, ending a wait in
-// flight; each run reads the context after setting its own deadline, so no
-// run overrides the move unseen.
-func (s *selection) echoes(ctx context.Context, dst *scion.Addr) outcomes {
+// path the conn resolves, the link of the interface, and returns their
+// outcomes; none without a probe conn. A run whose request the conn cannot
+// send, as over a link whose verdict is down, is lost at once, and one whose
+// request a router refuses with an interface-down signal at the signal
+// rather than at ProbeWait. The context's end moves the read deadline to the
+// past, ending a wait in flight; each run reads the context after setting
+// its own deadline, so no run overrides the move unseen.
+func (s *selection) echoes(ctx context.Context, dst *scion.Addr, ifID uint16) outcomes {
 	var got outcomes
 	if s.cfg.Conn == nil {
 		return got
@@ -1099,13 +1160,28 @@ func (s *selection) echoes(ctx context.Context, dst *scion.Addr) outcomes {
 		}
 		// The wait elapsing, the context ending, or a router refusing the
 		// request loses the run.
-		if _, _, err := s.cfg.Conn.ReadEchoReply(seq); err != nil {
-			got.lost++
-			continue
-		}
-		got.rtts = append(got.rtts, time.Since(sent))
+		echo, _, err := s.cfg.Conn.ReadEchoReply(seq)
+		s.tally(&got, ifID, sent, time.Since(sent), err != nil, echo.Marked)
 	}
 	return got
+}
+
+// tally adds one sent echo's outcome to the window's: its round trip, or
+// lost when no answer came, apart from the others when it was taken while
+// loaded — its reply came back marked, or the link of the interface was
+// throttled at or after it went.
+func (s *selection) tally(got *outcomes, ifID uint16, sent time.Time, rtt time.Duration, lost, marked bool) {
+	throttled := s.cfg.Throttles.Latest().Throttled(ifID, sent)
+	switch {
+	case lost && throttled:
+		got.loadedLost++
+	case lost:
+		got.lost++
+	case marked || throttled:
+		got.loadedRTTs = append(got.loadedRTTs, rtt)
+	default:
+		got.rtts = append(got.rtts, rtt)
+	}
 }
 
 // promote applies the four admission cases in order, the first

@@ -1124,6 +1124,120 @@ func TestSelectionReadCountsLosses(t *testing.T) {
 	}
 }
 
+// TestSelectionReadLeavesLoadedSamplesOut checks the direct side's reading
+// beside loaded samples: they count for nothing; while one lies within
+// scion.ReadingSpan the instrument keeps its last value and its bounds, the
+// cool samples beside it counting for nothing meanwhile, and a window
+// answered only while loaded reads at it; once the span holds no loaded
+// sample, the instrument reads its cool samples again and keeps them; an
+// instrument with no last value, or whose reading never rested on
+// scion.ReadingSamples, reads its cool samples, and none at all when it has
+// none; and the window forgets an instrument's last value with its samples.
+func TestSelectionReadLeavesLoadedSamplesOut(t *testing.T) {
+	ms := time.Millisecond
+	s := &selection{}
+	link := instrument{ia: selPeer, ifID: 1}
+	start := time.Now()
+	reading, bounds := s.read(link, outcomes{rtts: slices.Repeat([]time.Duration{10 * ms}, 10)}, start)
+	if reading.Value != 10*ms || reading.Answered != 10 || !bounds.HasLo {
+		t.Fatalf("a cool window read %+v and %+v, want 10ms over ten answered, bounded", reading, bounds)
+	}
+	for i, got := range []outcomes{
+		{loadedRTTs: []time.Duration{200 * ms, 200 * ms, 200 * ms}},
+		{rtts: []time.Duration{50 * ms, 50 * ms}, loadedRTTs: []time.Duration{200 * ms}},
+		{rtts: []time.Duration{50 * ms}, loadedLost: 2},
+	} {
+		r, b := s.read(link, got, start.Add(time.Duration(i+1)*SelectionInterval))
+		if diff := cmp.Diff(reading, r); diff != "" {
+			t.Errorf("window %d beside a loaded sample: the reading moved (-last +read):\n%s", i, diff)
+		}
+		if diff := cmp.Diff(bounds, b); diff != "" {
+			t.Errorf("window %d beside a loaded sample: the bounds moved (-last +read):\n%s", i, diff)
+		}
+	}
+	cleared := start.Add(3*SelectionInterval + scion.ReadingSpan + time.Nanosecond)
+	reading, _ = s.read(link, outcomes{rtts: slices.Repeat([]time.Duration{20 * ms}, 5)}, cleared)
+	if reading.Value != 20*ms || reading.Answered != 5 {
+		t.Errorf("a window past the last loaded sample's span read %+v, want 20ms over five answered", reading)
+	}
+	if k := s.kept[link]; k.reading.Value != 20*ms {
+		t.Errorf("the last value kept %v once the span cleared, want 20ms", k.reading.Value)
+	}
+
+	fresh := instrument{ia: selB, ifID: 2}
+	reading, _ = s.read(fresh, outcomes{rtts: []time.Duration{30 * ms}, loadedRTTs: []time.Duration{300 * ms}}, start)
+	if reading.Value != 30*ms || reading.Answered != 1 {
+		t.Errorf("an instrument with no last value read %+v beside a loaded sample, want its cool 30ms", reading)
+	}
+	if _, ok := s.kept[fresh]; ok {
+		t.Error("kept a last value from a span holding a loaded sample")
+	}
+	thin := instrument{ia: selX, ifID: 4}
+	s.read(thin, outcomes{rtts: []time.Duration{40 * ms, 40 * ms}}, start)
+	reading, _ = s.read(thin, outcomes{rtts: slices.Repeat([]time.Duration{60 * ms}, 3),
+		loadedRTTs: []time.Duration{300 * ms}}, start.Add(SelectionInterval))
+	if reading.Value != 60*ms || reading.Answered != 5 {
+		t.Errorf("an instrument whose thin reading went unkept read %+v beside a loaded sample, want its cool "+
+			"60ms over five", reading)
+	}
+	loaded := instrument{ia: selD, ifID: 3}
+	if reading, bounds := s.read(loaded, outcomes{loadedRTTs: []time.Duration{300 * ms}}, start); reading.Sent != 0 ||
+		bounds.Sent != 0 {
+		t.Errorf("a window answered only while loaded, with no last value, read %+v and %+v, want nothing",
+			reading, bounds)
+	}
+
+	s.forget(cleared.Add(scion.BoundSpan + time.Nanosecond))
+	if len(s.history) != 0 || len(s.kept) != 0 {
+		t.Errorf("past every sample the window keeps %d instruments and %d last values, want none",
+			len(s.history), len(s.kept))
+	}
+}
+
+// TestSelectionTalliesLoadedEchoes checks how an echo's outcome joins the
+// window's: a round trip or a loss as it came, apart from the others when
+// its reply came back marked or its link was throttled at or after it went;
+// and not when the link's throttle ended before it went, another link was
+// throttled, or the selection has no topic.
+func TestSelectionTalliesLoadedEchoes(t *testing.T) {
+	ms := time.Millisecond
+	sent := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var none bus.LinkThrottles
+	throttlesOf := func(s bus.LinkThrottles) *bus.Topic[bus.LinkThrottles] {
+		topic := new(bus.Topic[bus.LinkThrottles])
+		topic.Publish(s)
+		return topic
+	}
+	for _, tc := range []struct {
+		name         string
+		throttles    *bus.Topic[bus.LinkThrottles]
+		lost, marked bool
+		want         outcomes
+	}{
+		{"answered", throttlesOf(none), false, false, outcomes{rtts: []time.Duration{10 * ms}}},
+		{"lost", throttlesOf(none), true, false, outcomes{lost: 1}},
+		{"marked", throttlesOf(none), false, true, outcomes{loadedRTTs: []time.Duration{10 * ms}}},
+		{"throttled as it went", throttlesOf(none.Began(1)), false, false,
+			outcomes{loadedRTTs: []time.Duration{10 * ms}}},
+		{"throttled until it went", throttlesOf(none.Began(1).Ended(1, sent)), false, false,
+			outcomes{loadedRTTs: []time.Duration{10 * ms}}},
+		{"throttled while it was lost", throttlesOf(none.Began(1).Ended(1, sent.Add(500*ms))), true, false,
+			outcomes{loadedLost: 1}},
+		{"throttled only before it went", throttlesOf(none.Began(1).Ended(1, sent.Add(-ms))), false, false,
+			outcomes{rtts: []time.Duration{10 * ms}}},
+		{"another link throttled", throttlesOf(none.Began(2)), false, false,
+			outcomes{rtts: []time.Duration{10 * ms}}},
+		{"no topic", nil, false, false, outcomes{rtts: []time.Duration{10 * ms}}},
+	} {
+		s := &selection{cfg: SelectionConfig{Throttles: tc.throttles}}
+		var got outcomes
+		s.tally(&got, 1, sent, 10*ms, tc.lost, tc.marked)
+		if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(outcomes{})); diff != "" {
+			t.Errorf("%s: the window's outcomes (-want +got):\n%s", tc.name, diff)
+		}
+	}
+}
+
 // TestSelectionForgetsUnprobedInstruments checks the window's upkeep of the
 // samples: an instrument no window probes any longer goes once its samples
 // all lie past scion.BoundSpan, and stays while one lies within it, past the
@@ -2887,7 +3001,7 @@ func TestEchoesEndWithTheirContext(t *testing.T) {
 			IA:   selPeer,
 			Addr: netip.AddrPortFrom(host, 30041),
 			IfID: 1,
-		})
+		}, 1)
 		close(returned)
 	}()
 	if _, _, err := router.ReadFromUDP(make([]byte, 2048)); err != nil {
@@ -2979,7 +3093,7 @@ func TestEchoesEndAtTheInterfaceDownSignal(t *testing.T) {
 		IA:   selPeer,
 		Addr: netip.AddrPortFrom(host, 30041),
 		IfID: 1,
-	})
+	}, 1)
 	held := time.Since(start)
 	_ = router.Close()
 	if err := <-refused; err != nil {
@@ -3019,7 +3133,7 @@ func TestEchoesLoseRunsTheConnCannotSend(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	s := &selection{cfg: SelectionConfig{Conn: conn}}
 	start := time.Now()
-	got := s.echoes(context.Background(), &scion.Addr{IA: selPeer, Addr: netip.AddrPortFrom(host, 30041)})
+	got := s.echoes(context.Background(), &scion.Addr{IA: selPeer, Addr: netip.AddrPortFrom(host, 30041)}, 1)
 	if held := time.Since(start); held >= ProbeWait {
 		t.Errorf("the echoes returned after %v, want under one ProbeWait", held)
 	}

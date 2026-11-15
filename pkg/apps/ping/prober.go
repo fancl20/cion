@@ -85,6 +85,10 @@ type ProberConfig struct {
 	// Answer hands dst's rate the reply to a probe of its path in use:
 	// whether it came back marked, and when the probe was sent.
 	Answer func(dst addr.IA, marked bool, sent time.Time)
+	// Throttles is the topic of the node's link throttles: a probe that
+	// left by a link throttled at or after it went settles throttled. Nil
+	// throttles none.
+	Throttles *bus.Topic[bus.LinkThrottles]
 }
 
 // Prober is the resident ping application: it probes the paths the node's
@@ -199,7 +203,8 @@ func NewResident(cfg ResidentConfig) (*Prober, error) {
 		Resolve: func(ctx context.Context, dst addr.IA, path *spath.Decoded) (netip.Addr, error) {
 			return pinglib.Resolve(ctx, resolutionConn, dst, path)
 		},
-		Answer: echoConn.Answer,
+		Answer:    echoConn.Answer,
+		Throttles: cfg.Bus.Throttles(),
 	})
 	p.closers = []func() error{echoConn.Close, resolutionConn.Close}
 	return p, nil
@@ -357,14 +362,16 @@ func (p *Prober) expire(now time.Time) {
 	}
 }
 
-// settle records one probe's outcome. An answer resets the bursts lost, the
-// first after a lost burst restarting the samples, and a burst's leaving its
-// burst's other losses out: they describe the edge of the outage it ended. A
-// burst that settles unanswered counts one more and has its destination's
-// host resolved again; and a lost routine probe of a path in use or suspect
-// calls a burst.
+// settle records one probe's outcome, throttled when the node's link its
+// path leaves by was throttled at or after the probe went. An answer resets
+// the bursts lost, the first after a lost burst restarting the samples, and
+// a burst's leaving its burst's other losses out: they describe the edge of
+// the outage it ended. A burst that settles unanswered counts one more and
+// has its destination's host resolved again; and a lost routine probe of a
+// path in use or suspect calls a burst.
 func (p *Prober) settle(ps *probed, pr probe, s bus.PathSample, now time.Time) {
 	r := ps.record
+	s.Throttled = p.throttled(r, s)
 	lost := s.Lost
 	if !lost && r.LostBursts > 0 {
 		r.Samples = nil
@@ -395,6 +402,13 @@ func (p *Prober) settle(ps *probed, pr probe, s bus.PathSample, now time.Time) {
 	}
 	ps.record = r
 	p.changed = true
+}
+
+// throttled reports whether the node's link a record's path leaves by, its
+// first link, was throttled at or after the probe went; a record naming no
+// link leaves by none.
+func (p *Prober) throttled(r bus.PathRecord, s bus.PathSample) bool {
+	return len(r.Links) > 0 && p.cfg.Throttles.Latest().Throttled(r.Links[0].IfID, s.At)
 }
 
 // kept returns the samples a record keeps: the last bus.PathSamples, and

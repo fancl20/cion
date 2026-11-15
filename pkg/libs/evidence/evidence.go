@@ -26,7 +26,14 @@ type Sample struct {
 	// Marked reports whether its answer came back marked: a node on its way
 	// read a link it crossed congested.
 	Marked bool
+	// Throttled reports whether it left by one of the measuring node's links
+	// while that link was throttled: the link's rate held data back.
+	Throttled bool
 }
+
+// Cool reports whether the sample was taken while cool: its answer came back
+// unmarked, and it left by no link while that link was throttled.
+func (s Sample) Cool() bool { return !s.Marked && !s.Throttled }
 
 // Kind is what an estimate states: a quantile of the round trips its window
 // holds, each of its bounds at a one-sided confidence. The window holds the

@@ -760,6 +760,7 @@ func (z *Provider) selectionConfig() SelectionConfig {
 		NodeTags:    z.env.Bus.NodeTags(),
 		Paths:       z.env.Paths,
 		Requests:    z.env.Bus.PathRequests(),
+		Throttles:   z.env.Bus.Throttles(),
 		Conn:        z.probeConn,
 		ControlHost: z.cfg.ControlHost,
 		LinkHost:    z.cfg.ControlHost,

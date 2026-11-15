@@ -133,14 +133,16 @@ func (l hubLoad) stop() {
 }
 
 // hubPhase is what one phase of a hub benchmark measured: the flows, the
-// hub's uplink, the leases that moved, the link-set changes, the links lost
-// and those retired, and the network's assessment at the phase's end.
+// hub's uplink, the leases that moved, the link-set changes, the links lost,
+// those promoted, and those retired, and the network's assessment at the
+// phase's end.
 type hubPhase struct {
 	transit, own testnetwork.FlowWindow
 	uplink       fabric.LineWindow
 	moves        int
 	changes      int
 	lost         int
+	promoted     int
 	retired      int
 	end          assessment
 }
@@ -149,9 +151,9 @@ type hubPhase struct {
 // the links lost every hubLivenessSample and the link-set changes every
 // settleSample, once warm has passed it starts the windows of the load, if
 // any, and of the uplink, and at its end it reads the windows, the leases
-// that moved, the links retired, and the network's assessment. A link is
-// lost when its liveness fails while both its ends hold it; a retirement,
-// which one end takes back first, is not.
+// that moved, the links promoted and retired, and the network's assessment.
+// A link is lost when its liveness fails while both its ends hold it; a
+// retirement, which one end takes back first, is not.
 func runHubPhase(t *testing.T, n *network, up *fabric.Uplink, load *hubLoad, warm, span time.Duration) hubPhase {
 	t.Helper()
 	marks := changeMarks(n)
@@ -188,7 +190,8 @@ func runHubPhase(t *testing.T, n *network, up *fabric.Uplink, load *hubLoad, war
 	}
 	p.uplink = up.Window()
 	p.moves = leaseMoves(n, marks)
-	p.retired = linksRetired(n, marks)
+	p.promoted = linksChanged(n, marks, measured.LinkPromoted)
+	p.retired = linksChanged(n, marks, measured.LinkRetired)
 	p.end = assess(t, n, penalty)[0]
 	return p
 }
@@ -232,18 +235,21 @@ func liveLinks(ctx context.Context, nodes []*testnetwork.Node) map[[2]int]bool {
 	return live
 }
 
-// linksRetired counts the links the nodes retired from the marks on.
-func linksRetired(n *network, marks []uint64) int {
-	retired := 0
+// linksChanged counts the records of the change the nodes' selections
+// journaled from the marks on, one for each node that made it: a link's
+// promotion at the end that dialed it, its retirement at each end that
+// retired it.
+func linksChanged(n *network, marks []uint64, change string) int {
+	count := 0
 	for i, node := range n.nodes {
 		changes, _ := node.App().Bus().Changes().Since(marks[i])
 		for _, c := range changes {
-			if r, ok := c.(evidence.Record); ok && r.Change == measured.LinkRetired {
-				retired++
+			if r, ok := c.(evidence.Record); ok && r.Change == change {
+				count++
 			}
 		}
 	}
-	return retired
+	return count
 }
 
 // reportHubPhase reports a phase as a benchmark result line.
@@ -263,6 +269,7 @@ func reportHubPhase(t *testing.T, name string, p hubPhase) {
 		benchValue{float64(p.moves), "moves"},
 		benchValue{float64(p.changes), "changes"},
 		benchValue{float64(p.lost), "links-lost"},
+		benchValue{float64(p.promoted), "links-promoted"},
 		benchValue{float64(p.retired), "links-retired"},
 		benchValue{float64(p.end.links), "links"},
 		benchValue{float64(p.end.reached), "reached"},

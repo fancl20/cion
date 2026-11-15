@@ -25,6 +25,7 @@ type Bus struct {
 	links        Topic[LinkState]
 	ifDown       Topic[InterfaceDownState]
 	latencies    Topic[LinkLatencies]
+	throttles    Topic[LinkThrottles]
 	nodeTags     Topic[NodeTags]
 	self         Topic[SelfState]
 	directory    Topic[Directory]
@@ -58,6 +59,13 @@ func (b *Bus) InterfaceDown() *Topic[InterfaceDownState] {
 // selection publishes on it once per window; the beaconer reads it.
 func (b *Bus) Latencies() *Topic[LinkLatencies] {
 	return &b.latencies
+}
+
+// Throttles returns the node's link throttle topic. The congestion module's
+// policy publishes on it as a link's throttle begins and ends; the ping
+// application's prober and the topology provider's selection read it.
+func (b *Bus) Throttles() *Topic[LinkThrottles] {
+	return &b.throttles
 }
 
 // NodeTags returns the topic of the tags of the nodes the node knows. The

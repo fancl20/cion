@@ -7,9 +7,13 @@
 // policy their outcomes. The policy also keeps when an echo last crossed each
 // link, either way — the replies to its own echoes and the requests of the
 // neighbor's, which the node's responder hands it — and the link's BFD
-// session reads it to keep a loaded link up in demand mode. The
-// implementation is filed beneath this root: the brake method, which runs the
-// contract suite in impl/congestiontest.
+// session reads it to keep a loaded link up in demand mode. It publishes
+// each link's throttle on the node's link throttle topic, from a write the
+// link's rate holds data back until the link writes a while without one;
+// the probes and the topology selection's echoes read it to leave out the
+// samples the link's queue loaded. The implementation is filed beneath this
+// root: the brake method, which runs the contract suite in
+// impl/congestiontest.
 //
 // Kind: policy — how each link's egress queue is paced and marked; one
 // method, bound by the assembly, with no run argument selecting it.

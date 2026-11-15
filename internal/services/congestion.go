@@ -9,11 +9,13 @@ import (
 
 // assembleCongestion binds the brake's conns and builds it over the node's
 // link state: its policy paces and marks every generation's links' egress
-// queues, and its loop sends the echoes the policy calls for.
+// queues and publishes their throttles on the node's bus, and its loop sends
+// the echoes the policy calls for.
 func (n *node) assembleCongestion() error {
 	b, err := brake.NewResident(brake.ResidentConfig{
-		Links:   n.bus.Links(),
-		NewConn: func() (*scion.Conn, error) { return n.scionConn(0) },
+		Links:     n.bus.Links(),
+		Throttles: n.bus.Throttles(),
+		NewConn:   func() (*scion.Conn, error) { return n.scionConn(0) },
 	})
 	if err != nil {
 		return fmt.Errorf("binding the brake's conns: %w", err)

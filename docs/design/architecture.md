@@ -159,9 +159,10 @@ selected by the operator's run arguments.
     the node's beacons carry, bound by the composition root
     ([ADR-0042](/docs/adrs/0042-file-the-beacon-policy-as-a-module.md)).
 *   **Congestion** — policy: how each link's egress queue is paced and
-    marked, from the echoes the module sends the link's next hop, and when an
-    echo last crossed each link, which the link's BFD session reads; bound by
-    the composition root
+    marked, from the echoes the module sends the link's next hop; when an
+    echo last crossed each link, which the link's BFD session reads; and
+    each link's throttle, which it publishes on the node bus for the probes
+    and the topology selection's echoes; bound by the composition root
     ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
 *   **Topology source** — source: where topology decisions come from; the
     measured provider by default — loading it is what makes a node
@@ -285,8 +286,12 @@ Each node brakes each of its links at the limit its echoes to the next hop
 read, holding the excess in the link's queue, whose fill marks the packets
 that come back over the link. Each source slows its traffic to a destination
 on the marks its probes' replies bring back, and its leases leave the paths
-that run hot. A link whose control messages the load loses stays up in
-demand mode on the echoes
+that run hot. The readings the topology source decides by, and the delays
+its beacons declare from them, leave load out: a probe or echo whose answer
+came back marked, or that left by a throttled link, one whose rate held data
+back, counts for nothing, and a reading keeps its last value while its span
+holds one. A link whose control messages the load loses stays up in demand
+mode on the echoes
 ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
 
 ### Endhost service

@@ -24,7 +24,11 @@
 // within a second counts as lost, and eight lost in a row to one neighbor
 // have its host resolved again, the echoes keeping the host they have
 // meanwhile. A link's last echo, either way, is the later of the last reply
-// to its own echoes and the last request the neighbor sent across it.
+// to its own echoes and the last request the neighbor sent across it. A link
+// is throttled from a write its rate holds data back until a second passes
+// without one, ending at the last such write: the policy publishes each
+// throttle on the node's link throttle topic as it begins, and as the link's
+// next write, rate, or echo outcome finds it ended.
 package brake
 
 import (
@@ -35,6 +39,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 )
@@ -96,18 +101,22 @@ const (
 var recent = evidence.Kind{Quantile: 0.1, Confidence: 0.8, Span: 4 * time.Second}
 
 // Policy is the brake method's policy, which a Brake runs beside its echoes.
-// One mutex guards its links' echoes, either way, and brakes, and the methods
-// that take it wait on nothing else: a link steps as Wrote, Rate, or Sampled
-// touches it, and the echoes a write calls for, and the log line of the
-// step's change to the link's brake, go out once the mutex is released. Mark,
-// which the data plane calls for each packet that comes back over a braked
-// link, takes no lock once its link has marked: what a link owes in marks is
-// a count of its own, moved atomically. Its clock is time.Now; a sample's At
-// is when its echo was sent.
+// One mutex guards its links' echoes, either way, brakes, and throttles, and
+// the methods that take it wait on nothing else: a link steps as Wrote,
+// Rate, or Sampled touches it, and the echoes a write calls for, and the log
+// line of the step's change to the link's brake, go out once the mutex is
+// released, while each change of a link's throttle is published under it, so
+// the topic takes a link's changes in order. Mark, which the data plane
+// calls for each packet that comes back over a braked link, takes no lock
+// once its link has marked: what a link owes in marks is a count of its own,
+// moved atomically. Its clock is time.Now; a sample's At is when its echo
+// was sent.
 type Policy struct {
-	echo  func(ifID uint16)
-	mu    sync.Mutex
-	links map[uint16]*link
+	echo func(ifID uint16)
+	// throttles is the topic each link's throttle is published on.
+	throttles *bus.Topic[bus.LinkThrottles]
+	mu        sync.Mutex
+	links     map[uint16]*link
 	// owed holds what each link owes in marks, in markUnits, by interface:
 	// a map replaced whole under owedMu as a link first marks, and read
 	// without a lock.
@@ -152,6 +161,12 @@ type link struct {
 	// echoedAt is when an echo last crossed the link, either way: zero until
 	// a reply to one of its echoes or a request of the neighbor's arrived.
 	echoedAt time.Time
+	// throttled reports whether the link is throttled: from a write its rate
+	// held data back until stepEvery passes without one; throttledAt is when
+	// its rate last held data back, the end of its last throttle once that
+	// ended.
+	throttled   bool
+	throttledAt time.Time
 }
 
 // minimum is the least answered round trip of the echoes sent in the
@@ -185,19 +200,21 @@ type change struct {
 
 var _ congestion.Policy = (*Policy)(nil)
 
-// New returns the brake method's policy, which has measured no link and
-// calls echo for each echo it calls for to the next hop across a link.
-func New(echo func(ifID uint16)) *Policy {
-	return &Policy{echo: echo, links: make(map[uint16]*link)}
+// New returns the brake method's policy, which has measured no link, calls
+// echo for each echo it calls for to the next hop across a link, and
+// publishes each link's throttle on throttles.
+func New(echo func(ifID uint16), throttles *bus.Topic[bus.LinkThrottles]) *Policy {
+	return &Policy{echo: echo, throttles: throttles, links: make(map[uint16]*link)}
 }
 
 // Wrote counts what the link wrote, once it has stepped, toward its next
-// step, with whether its rate held data back, and takes the packets from its
-// grant; the link's first write grants it minGrant. A write that uses the
-// grant up, however far it overdraws, makes the next and calls for an echo
-// across the link, unless the link is free, its last step measured under
-// rateFloor, and it called for one within leastSpan: no cut brakes such a
-// link, and its echoes only keep its least fresh.
+// step, with whether its rate held data back, which throttles the link, and
+// takes the packets from its grant; the link's first write grants it
+// minGrant. A write that uses the grant up, however far it overdraws, makes
+// the next and calls for an echo across the link, unless the link is free,
+// its last step measured under rateFloor, and it called for one within
+// leastSpan: no cut brakes such a link, and its echoes only keep its least
+// fresh.
 func (p *Policy) Wrote(ifID uint16, packets, bytes int, held bool) {
 	now := time.Now()
 	p.mu.Lock()
@@ -205,6 +222,9 @@ func (p *Policy) Wrote(ifID uint16, packets, bytes int, held bool) {
 	l.bytes += bytes
 	l.packets += packets
 	l.held = l.held || held
+	if held {
+		p.throttle(ifID, l, now)
+	}
 	if l.tokens == 0 {
 		l.tokens = minGrant
 	}
@@ -325,10 +345,27 @@ func (l *link) echoed(at time.Time) {
 }
 
 // touch returns ifID's link once it has stepped at now, and what the step
-// changed of its brake; the mutex must be held.
+// changed of its brake, its throttle ended where stepEvery has passed since
+// its rate last held data back; the mutex must be held.
 func (p *Policy) touch(ifID uint16, now time.Time) (*link, change) {
 	l := p.linkOf(ifID)
+	if l.throttled && now.Sub(l.throttledAt) >= stepEvery {
+		l.throttled = false
+		at := l.throttledAt
+		p.throttles.Update(func(s bus.LinkThrottles) bus.LinkThrottles { return s.Ended(ifID, at) })
+	}
 	return l, l.step(now)
+}
+
+// throttle takes now as when the link's rate last held data back, and
+// publishes its throttle begun unless one stands; the mutex must be held.
+func (p *Policy) throttle(ifID uint16, l *link, now time.Time) {
+	l.throttledAt = now
+	if l.throttled {
+		return
+	}
+	l.throttled = true
+	p.throttles.Update(func(s bus.LinkThrottles) bus.LinkThrottles { return s.Began(ifID) })
 }
 
 // linkOf returns ifID's link, adding one that has measured nothing; the

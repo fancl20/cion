@@ -221,3 +221,59 @@ declared.
 *   **The labs:** the braked link's declared delay in CI; the hub benchmarks
     against `55a530f`: no link retires under load, and the links promoted and
     retired in each phase, delivery, and the leases' moves are recorded.
+
+## Implementation history
+
+*   **The throttles ride the node bus.** The proposal gave the congestion
+    module's `Policy` a `Held(ifID)` for the probes and the selection to call.
+    The node builds the measured provider before it assembles the congestion
+    module, so the first cut handed the function through the applications'
+    environment, the prober's configurations, and the topology module's
+    environment. The brake instead publishes each link's throttle on a bus
+    topic, `Throttles`, which the prober and the selection read from the bus
+    they already hold: `pkg/libs/bus` gains the topic, `Policy` no method,
+    and the sample's flag is named `Throttled`. A link is throttled from a
+    write its rate holds data back until a second passes without one, ending
+    at the last such write, so the topic changes at most once a second a
+    link, unlike the echoes
+    [proposal 0138](/docs/proposals/0138-keep-a-loaded-link-up-in-demand-mode.md)
+    kept off the bus. The brake publishes under its mutex, so a link's changes
+    arrive in order, and publishes the end at the link's next write, rate, or
+    echo outcome: a probe settled within a second of its link's last held
+    write reads throttled.
+*   **The flow lab.** `TestLoadedLinkDeclaresItsUnloadedDelay` passed in three
+    runs of three, and in both counts of the race suite; it also checks that
+    the joiner's bus reads the braked link throttled. With the selection
+    reading marks alone, the joiner declared up to 14.5ms and 60.6ms against
+    about 11ms unloaded, in two runs of two: the joiner's queue marks the
+    replies that come back over its link only at the share it is full.
+*   **The hub lab,** five runs of each benchmark against `55a530f`. The link
+    policy bought links later: under steady load 9 to 10 a run, as before,
+    but 22 of 47 after the load's first five minutes, against 5 of 49; after
+    the fall 9 to 10, against 10 to 11, the last at 6 to 8 minutes, against
+    4 at most. The prices that bought them still rose, to 84 to 967ms, from
+    the hub's uplink, which waits beyond its brakes and comes back unmarked;
+    the routes' marked samples no longer raised them. With the capacity
+    bought later, the uplink waited 54.9ms on average under steady load,
+    against 40.5, and 46.2ms after the fall, against 31.0. Under steady load
+    90.5% of the hub's own traffic and 87.9% of the transit arrived, against
+    94.8% and 92.4%; after the fall 93.6% and 93.5%, against 97.2% and 96.6%.
+    Leases moved 11.6 and 7.6 times, against 13.2 and 9.4. Fewer links
+    retired once the load had gone: 2 to 4 a run after steady load, against
+    1 to 9, and 3 to 4 after the restore, against 3 to 5.
+*   **One link retired under load, against the goal.** In one run of five
+    after the fall, a node retired its link to the hub as useless: the link's
+    direct reading stood at 123ms, raised by the uplink the marks miss,
+    against 59ms for the routes avoiding it, whose readings left their marked
+    samples out. At `55a530f` both sides read the load. The first cut, with
+    the function, measured the hub lab the same within the runs' spread, and
+    also retired one link after the fall: a node's link to the founder, its
+    direct reading 40ms against 33ms for the routes avoiding it. Both weighed
+    a link against routes whose readings left their load out; ADR-0043's slow
+    stage, which keeps a hot node's links, takes them up.
+*   Mutations: 34 of 35 killed across the topic, the brake's throttle, the
+    samples' stamps, the echoes' tally, and the readings, one by the flow lab
+    alone. The survivor hands the resident prober the topic, which no test
+    reads.
+*   The pipeline passed: two counts of the race suite and of the behavior
+    labs, golangci-lint, goimports, `go fix`, and `go vet`.

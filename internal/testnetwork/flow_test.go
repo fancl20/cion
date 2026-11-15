@@ -9,6 +9,7 @@ import (
 	"github.com/fancl20/cion/internal/services"
 	"github.com/fancl20/cion/internal/testnetwork/fabric"
 	"github.com/fancl20/cion/pkg/core/webpki/webpkitest"
+	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/topology/impl/measured"
 )
 
@@ -113,6 +114,49 @@ func TestFlowCrossesAThinUplink(t *testing.T) {
 			return pingFrom(t.Context(), lab.joiner, lab.core.App().IA(), lab.core.Host())
 		}) {
 			t.Error("the joiner's echoes to the core went unanswered beside the flows")
+		}
+	})
+}
+
+// TestLoadedLinkDeclaresItsUnloadedDelay checks that a link whose rate holds
+// data back keeps declaring its unloaded delay on the flow lab. Once the
+// joiner's link has carried the flow that fits for two reading spans, a flow
+// twice the line brakes it and the joiner's bus reads it throttled, and
+// through a reading span and a half the delay the joiner declares for the
+// link stays within the band of what it declared before.
+func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
+	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
+		lab := startThinUplink(t, fab, wpki)
+		var ifID uint16
+		for id, ia := range lab.joiner.App().Bus().Links().Latest().Usable() {
+			if ia.Equal(lab.core.App().IA()) {
+				ifID = id
+			}
+		}
+		if ifID == 0 {
+			t.Fatal("the joiner holds no usable link to the core")
+		}
+		declared := func() time.Duration { return lab.joiner.App().Bus().Latencies().Latest().Of(ifID) }
+		time.Sleep(2 * scion.ReadingSpan)
+		unloaded := declared()
+		if unloaded == 0 {
+			t.Fatal("the joiner declares no delay for its link to the core")
+		}
+		StartFlow(t, lab.joiner, lab.core, flowLabPort+1, 2*flowLabRate, flowLabSize)
+		if !pollUntil(flowLabSettle, func() bool { return braked(lab.joiner) }) {
+			t.Fatalf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
+		}
+		throttled := func() bool { return lab.joiner.App().Bus().Throttles().Latest().Throttled(ifID, time.Now()) }
+		if !pollUntil(flowLabSettle, throttled) {
+			t.Fatalf("the joiner's braked link never read throttled within %v", flowLabSettle)
+		}
+		worst := unloaded
+		for end := time.Now().Add(3 * scion.ReadingSpan / 2); time.Now().Before(end); {
+			time.Sleep(measured.SelectionInterval)
+			worst = max(worst, declared())
+		}
+		if worst > unloaded+scion.Band(unloaded, worst) {
+			t.Errorf("the joiner declared up to %v for its braked link, against %v unloaded", worst, unloaded)
 		}
 	})
 }

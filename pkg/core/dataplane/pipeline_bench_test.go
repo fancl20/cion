@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 	"github.com/fancl20/cion/pkg/modules/congestion/impl/brake"
@@ -99,7 +100,7 @@ func BenchmarkForwardPipelineCongestion(b *testing.B) {
 		new  func() congestion.Policy
 	}{
 		{"none", func() congestion.Policy { return nil }},
-		{"brake", func() congestion.Policy { return brake.New(func(uint16) {}) }},
+		{"brake", func() congestion.Policy { return brake.New(func(uint16) {}, new(bus.Topic[bus.LinkThrottles])) }},
 		{"paced", func() congestion.Policy { return fixedRate(10e9) }},
 	} {
 		for _, procs := range []int{1, 4} {

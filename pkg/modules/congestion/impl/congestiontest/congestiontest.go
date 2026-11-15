@@ -3,10 +3,14 @@
 // come back at their least is not braked, however much it writes; a link
 // whose egress queue is empty marks nothing, whatever it owed before; a link
 // that writes calls for echoes across it; a link's last echo is the latest
-// reply to its echoes or request of the neighbor's; and the data plane's
-// processors and senders, the loop that hands the policy its echoes'
-// outcomes, the responder, and the BFD sessions may call the methods at once. When a method brakes a link, how far, how many
-// replies it marks, and how often it calls for echoes are its own tests'.
+// reply to its echoes or request of the neighbor's; a link is throttled from
+// a write its rate held data back until it writes a while without one, its
+// throttle ending at the last such write; and the data plane's processors
+// and senders, the loop that hands the policy its echoes' outcomes, the
+// responder, and the BFD sessions may call the methods at once. When a
+// method brakes a link, how far, how many replies it marks, how often it
+// calls for echoes, and how long a throttle outlasts its last write that
+// held data back are its own tests'.
 package congestiontest
 
 import (
@@ -15,13 +19,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 )
 
 // NewPolicy builds the policy of the method under test, which calls echo for
-// each echo it calls for to the next hop across a link.
-type NewPolicy func(echo func(ifID uint16)) congestion.Policy
+// each echo it calls for to the next hop across a link, and publishes each
+// link's throttle on throttles.
+type NewPolicy func(echo func(ifID uint16), throttles *bus.Topic[bus.LinkThrottles]) congestion.Policy
 
 // link is one of the suite's links: its interface, its echoes' round trip
 // while no queue stands, and the packets it writes each tick.
@@ -78,7 +84,7 @@ func (e *echoes) take(ifID uint16) int {
 // Run runs the contract suite against the method newPolicy builds.
 func Run(t *testing.T, newPolicy NewPolicy) {
 	t.Run("a fresh policy brakes no link", func(t *testing.T) {
-		p := newPolicy(newEchoes().call)
+		p := newPolicy(newEchoes().call, new(bus.Topic[bus.LinkThrottles]))
 		for _, ifID := range []uint16{0, 1, 2, 3, 65535} {
 			if rate := p.Rate(ifID); rate != 0 {
 				t.Errorf("Rate(%d) = %v on a fresh policy, want 0", ifID, rate)
@@ -89,7 +95,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 	t.Run("echoes at their least brake no link", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := newEchoes()
-			p := newPolicy(e.call)
+			p := newPolicy(e.call, new(bus.Topic[bus.LinkThrottles]))
 			start := time.Now()
 			for range ticks {
 				time.Sleep(tick)
@@ -116,7 +122,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 			"after part of a mark": {0.9},
 			"after a filling one":  {0.25, 0.5, 0.75, 1},
 		} {
-			p := newPolicy(newEchoes().call)
+			p := newPolicy(newEchoes().call, new(bus.Topic[bus.LinkThrottles]))
 			for _, l := range links {
 				for _, fill := range before {
 					p.Mark(l.ifID, fill)
@@ -134,7 +140,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 	t.Run("a link that writes calls for echoes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := newEchoes()
-			p := newPolicy(e.call)
+			p := newPolicy(e.call, new(bus.Topic[bus.LinkThrottles]))
 			// Each link writes 500 packets over five seconds.
 			for range 50 {
 				time.Sleep(tick)
@@ -152,7 +158,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 	})
 
 	t.Run("a link's last echo is the latest reply or request across it", func(t *testing.T) {
-		p := newPolicy(newEchoes().call)
+		p := newPolicy(newEchoes().call, new(bus.Topic[bus.LinkThrottles]))
 		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		if got := p.Echoed(1); !got.IsZero() {
 			t.Fatalf("Echoed(1) = %v on a fresh policy, want zero", got)
@@ -176,9 +182,50 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 		}
 	})
 
+	t.Run("a link is throttled from a write that held data back until it writes without", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			throttles := new(bus.Topic[bus.LinkThrottles])
+			p := newPolicy(newEchoes().call, throttles)
+			start := time.Now()
+			p.Wrote(1, 10, 10*packetSize, false)
+			if throttles.Latest().Throttled(1, start) {
+				t.Fatal("link 1 throttled after a write that held nothing back")
+			}
+			time.Sleep(tick)
+			p.Wrote(1, 10, 10*packetSize, true)
+			if !throttles.Latest().Throttled(1, time.Now().Add(time.Hour)) {
+				t.Fatal("link 1's throttle does not stand after a write that held data back")
+			}
+			time.Sleep(tick)
+			last := time.Now()
+			p.Wrote(1, 10, 10*packetSize, true)
+			for range ticks {
+				time.Sleep(tick)
+				p.Wrote(1, 10, 10*packetSize, false)
+			}
+			got := throttles.Latest()
+			if !got.Throttled(1, last) {
+				t.Errorf("link 1 not throttled at its last write that held data back, %v "+
+					"of writes since holding nothing back", ticks*tick)
+			}
+			if got.Throttled(1, last.Add(time.Nanosecond)) {
+				t.Errorf("link 1 throttled after its last write that held data back, %v "+
+					"of writes since holding nothing back", ticks*tick)
+			}
+			if got.Throttled(2, start) {
+				t.Error("link 2 throttled, its link writing nothing")
+			}
+			p.Wrote(1, 10, 10*packetSize, true)
+			if !throttles.Latest().Throttled(1, time.Now().Add(time.Hour)) {
+				t.Error("link 1's throttle does not stand after a later write that held data back")
+			}
+		})
+	})
+
 	t.Run("the methods may be called at once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			p := newPolicy(newEchoes().call)
+			throttles := new(bus.Topic[bus.LinkThrottles])
+			p := newPolicy(newEchoes().call, throttles)
 			var wg sync.WaitGroup
 			for _, l := range links {
 				// The echoes stand a second over their least through the
@@ -197,9 +244,9 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 					}
 				})
 				wg.Go(func() {
-					for range ticks {
+					for i := range ticks {
 						time.Sleep(tick)
-						p.Wrote(l.ifID, l.packets, l.packets*packetSize, false)
+						p.Wrote(l.ifID, l.packets, l.packets*packetSize, i%2 == 0)
 					}
 				})
 				wg.Go(func() {
@@ -221,6 +268,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 						time.Sleep(tick)
 						p.Requested(l.ifID, time.Now())
 						p.Echoed(l.ifID)
+						throttles.Latest().Throttled(l.ifID, time.Now())
 					}
 				})
 			}

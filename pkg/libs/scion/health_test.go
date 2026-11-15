@@ -568,6 +568,75 @@ func TestCandidateReading(t *testing.T) {
 	}
 }
 
+// TestCandidateReadingLeavesLoadedProbesOut checks a candidate's reading
+// beside loaded probes, marked or throttled: they count for nothing in its
+// reading and its bounds, while its cost reads every probe; while one lies
+// within ReadingSpan the path keeps its last value and its bounds, its cool
+// probes meanwhile counting for nothing either; once none does, it reads its
+// cool probes again; the last value goes with the path's record; and a path
+// whose reading never rested on ReadingSamples has none, so it reads its
+// cool probes beside loaded ones.
+func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
+	ms := time.Millisecond
+	f := newMeasuredFixture(t, time.Minute)
+	probes := func(at time.Time, n int, rtt time.Duration, marked, throttled bool) []bus.PathSample {
+		return slices.Repeat([]bus.PathSample{{At: at, RTT: rtt, Marked: marked, Throttled: throttled}}, n)
+	}
+	read := func(samples ...[]bus.PathSample) Candidate {
+		t.Helper()
+		all := slices.Concat(samples...)
+		f.measure(map[*Candidate]bus.PathRecord{&f.viaMid: {Samples: all, LastAnswer: all[len(all)-1].At}})
+		candidates, err := f.p.Enumerate(context.Background(), iaDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return candidates[slices.IndexFunc(candidates, func(c Candidate) bool { return c.ID == f.viaMid.ID })]
+	}
+	now := time.Now()
+	cool := probes(now.Add(-2*time.Minute), 10, 10*ms, false, false)
+	first := read(cool)
+	if *first.Reading != 10*ms || !first.Read {
+		t.Fatalf("the cool record read %v, read %v, want 10ms, read", *first.Reading, first.Read)
+	}
+
+	loaded := read(cool, probes(now.Add(-time.Minute), 8, 300*ms, true, false),
+		probes(now.Add(-time.Minute), 7, 300*ms, false, true), probes(now.Add(-30*time.Second), 5, 50*ms, false, false))
+	if diff := cmp.Diff(first.ReadingEvidence, loaded.ReadingEvidence); diff != "" {
+		t.Errorf("the reading moved beside loaded probes (-last +read):\n%s", diff)
+	}
+	if diff := cmp.Diff(first.BoundsEvidence, loaded.BoundsEvidence); diff != "" {
+		t.Errorf("the bounds moved beside loaded probes (-last +read):\n%s", diff)
+	}
+	if *loaded.Reading != 10*ms || !loaded.Read {
+		t.Errorf("the reading beside loaded probes = %v, read %v, want the last 10ms, read", *loaded.Reading, loaded.Read)
+	}
+	if *loaded.Cost != 300*ms {
+		t.Errorf("cost = %v, want the median of every probe, 300ms", *loaded.Cost)
+	}
+
+	past := now.Add(-ReadingSpan - time.Minute)
+	cleared := read(probes(past, 10, 10*ms, false, false), probes(past, 15, 300*ms, true, false),
+		probes(now.Add(-time.Minute), 5, 20*ms, false, false))
+	if *cleared.Reading != 20*ms || cleared.ReadingEvidence.Answered != 5 {
+		t.Errorf("past the last loaded probe's span the reading = %v over %d, want 20ms over five",
+			*cleared.Reading, cleared.ReadingEvidence.Answered)
+	}
+
+	f.p.Measurements.Publish(bus.NewPathMeasurements(nil))
+	if _, err := f.p.Enumerate(context.Background(), iaDest); err != nil {
+		t.Fatal(err)
+	}
+	thin := probes(now.Add(-time.Minute), 2, 40*ms, false, false)
+	if c := read(thin); *c.Reading != 40*ms || c.Read {
+		t.Fatalf("a path measured afresh read %v, read %v, want its 40ms, unread", *c.Reading, c.Read)
+	}
+	afresh := read(thin, probes(now.Add(-30*time.Second), 3, 60*ms, false, false), probes(now, 3, 300*ms, true, false))
+	if *afresh.Reading != 60*ms || !afresh.Read {
+		t.Errorf("a path whose thin reading went unkept read %v, read %v, beside loaded probes, want its cool "+
+			"60ms, read", *afresh.Reading, afresh.Read)
+	}
+}
+
 // deref returns the duration pointed at, zero for nil.
 func deref(d *time.Duration) time.Duration {
 	if d == nil {

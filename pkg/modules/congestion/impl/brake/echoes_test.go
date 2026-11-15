@@ -279,7 +279,7 @@ func TestEchoesSendEachCall(t *testing.T) {
 func TestBrakeEchoesWhatItCalls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f, r := newFakeLink(20*ms, false), &fakeNeighbors{}
-		b := newBrake(linkEchoesConfig{links: testLinks(), echo: f, resolve: r.resolve})
+		b := newBrake(linkEchoesConfig{links: testLinks(), echo: f, resolve: r.resolve}, new(bus.Topic[bus.LinkThrottles]))
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {

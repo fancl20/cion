@@ -76,6 +76,9 @@ type PathProvider struct {
 	leases  map[addr.IA]*Lease
 	swept   time.Time
 	reports map[bus.PathID]report
+	// last holds each path's last value, which the calls that compose read
+	// and keep.
+	last lastReadings
 }
 
 // LocalPath resolves a data-plane path from local state only: up segments
@@ -311,19 +314,21 @@ type Candidate struct {
 	// without a measurement.
 	Evidence evidence.Estimate
 	// Reading is the path's round trip as the topology selection compares
-	// it: the reading of its probes answered within ReadingSpan, divided by
-	// their delivery rate, else twice its declared one-way sum; nil when it
+	// it: the reading of its cool probes answered within ReadingSpan,
+	// divided by their delivery rate, or its last value while a loaded probe
+	// lies within the span, else twice its declared one-way sum; nil when it
 	// has neither. Read reports that it rests on at least ReadingSamples
 	// answered probes, the readings a decision takes.
 	Reading *time.Duration
 	Read    bool
 	// Low and High bound the round trip the reading estimates: the bounds
-	// of the path's last BoundSamples probes within BoundSpan, divided by
-	// their delivery rate; nil where the probes give none.
+	// of the path's last BoundSamples cool probes within BoundSpan, divided
+	// by their delivery rate, or those of its last value; nil where they give
+	// none.
 	Low, High *time.Duration
 	// ReadingEvidence and BoundsEvidence are the estimates its reading and
 	// its bounds come from, as ReadingEstimate and BoundsEstimate read its
-	// probes; zero without a measurement.
+	// cool probes, or its last value's; zero without a measurement.
 	ReadingEvidence, BoundsEvidence evidence.Estimate
 }
 
@@ -673,19 +678,22 @@ func (p *PathProvider) containing(ia addr.IA, v view) ([]Candidate, error) {
 // view is the state one call composes from, read once: the node's usable
 // links, the interface-down signals that stand at now, the path
 // measurements, the links the measured failed paths share, and the callers'
-// reports.
+// reports; beside the provider's last values, which the call reads and
+// keeps.
 type view struct {
 	live     map[uint16]addr.IA
 	down     bus.InterfaceDownState
 	measured bus.PathMeasurements
 	suspect  map[segment.LinkID]bool
 	reports  map[bus.PathID]report
+	last     *lastReadings
 	now      time.Time
 }
 
 // view reads the link state, the interface-down state, the path
 // measurements, and the callers' reports, dropping the reports nothing
-// added to for RequestLapse.
+// added to for RequestLapse and the last values of the paths the
+// measurements no longer record.
 func (p *PathProvider) view() view {
 	now := time.Now()
 	measured := p.Measurements.Latest()
@@ -699,12 +707,14 @@ func (p *PathProvider) view() view {
 		reports[id] = r
 	}
 	p.mtx.Unlock()
+	p.last.prune(measured)
 	return view{
 		live:     p.Links.Latest().Usable(),
 		down:     p.InterfaceDown.Latest(),
 		measured: measured,
 		suspect:  suspectLinks(measured, now),
 		reports:  reports,
+		last:     &p.last,
 		now:      now,
 	}
 }
