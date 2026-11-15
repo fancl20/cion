@@ -120,18 +120,21 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 		run: func(t *testing.T, f *selFixture) addr.IA {
 			f.candidate(selB, 22*ms, 20*ms, cand(link(selX)))
 			f.candidate(selC, 26*ms, 20*ms, cand(link(selX)))
+			for _, ia := range []addr.IA{selB, selC} {
+				f.samples[ia].candidates[0].OfferEvidence = steadyAt(18 * ms)
+			}
 			for range promoteWindows(selIA, selB) {
 				f.pass(t)
 			}
 			return selB
 		},
 		want: func(promoted string) []recorded {
-			// The tier's ceiling: its 20ms price, the least of B's and C's
-			// routes, scaled by the ratio.
+			// The tier's ceiling: its 18ms offer, the least of what B's and
+			// C's routes deliver, scaled by the ratio.
 			return []recorded{{Change: LinkPromoted, Subject: selB.String(), To: promoted,
 				Why: "a second route for its tier", Weighed: []weighedAt{
 					direct(22 * ms),
-					boundsAt("ceiling", 25*ms, 2*steadyBounds),
+					boundsAt("ceiling", 22500*time.Microsecond, 2*steadyBounds),
 				}}}
 		},
 	}, {

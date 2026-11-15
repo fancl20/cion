@@ -219,3 +219,69 @@ links under load, and may retire one whose alternatives load reaches.
     `55a530f` and `d05f2c5`: the links bought under load and when, delivery,
     the uplink's wait, the leases' moves, and the links retired under load
     and after; the settled benchmarks against `d05f2c5`.
+
+## Implementation history
+
+*   **The offer is one estimate.** The proposal gave the candidate `Offer`
+    and `Offered`. The candidate carries `OfferEvidence` beside its other
+    estimates instead, zero until `ReadingSamples` of its probes within
+    `ReadingSpan` answered: a route without one takes no part in a least
+    offer, for the least of several estimates passes over one with no
+    answer.
+*   **The full line's lab is skipped.** Two changes made the lab weigh only
+    the priced cases. The joiner reaches C by none of its own sockets until
+    it has read its routes, for C alone in a tier is otherwise promoted as
+    its stranded tier before any route composes; and the full line takes
+    the joiner's idle link down, so the floor admits C for reachability,
+    which the lab leaves out. The joiner still announced C on its beaten
+    price in 3 of 13 runs, and promoted it in one. Under the brake the line
+    swings between empty and full about every 20 seconds, its 5-second
+    windows waiting 0.4ms to 90ms on average, and C's direct side read it
+    otherwise than the routes' probes did:
+    *   its three binding requests a window go back to back, one look at
+        the line, while the probes spread over its swings: in two runs the
+        binding requests met a mean wait of 8ms and 29ms, against the line's
+        32ms and 33ms;
+    *   a binding request retries up to three times and keeps the first
+        reply, so 29 to 30 of 30 answered while the routes' probes lost a
+        quarter, and each estimate is divided by its delivery;
+    *   at the load's onset the routes in use read their last 30 probes, a
+        minute's worth, and C's direct side its last 30 binding requests,
+        five minutes': at 30 seconds into the load C's direct side read
+        100.5ms against a price of 166.6ms.
+
+    A variant that stopped the flow after two reading spans bought C on its
+    price 11 minutes after the load ended: C's direct side read 100.5ms
+    against a price whose lower bound stood at 107.6ms, the routes' offers
+    still holding their loaded probes. The lab stays in the tree, skipped.
+    Proposal 0141's passive links take it up: a candidate linked passive
+    first, its link's echoes weighed beside echoes over its route at the
+    same moments.
+*   **The tests weigh what load changes:** a route unread for want of cool
+    probes that still offers; a loaded survivor, and a loaded route crossing
+    the questioned link; a link whose echoes took a loaded sample at the
+    reading span's edge and past it; a second route held on the tier's offer
+    while no route reads; and the record of a second route at the tier's
+    offer.
+*   Mutations: 26 of 26 killed across the offer and the load the candidate
+    reports, the tiers' offers, the useless test's survivors and crossings,
+    the window's mark of a loaded link, the eviction, the useless count, and
+    the records.
+*   **The hub benchmarks,** five runs of each. Under steady load, 7 of the
+    50 links bought came after the load's first five minutes, against 5 of
+    49 at `55a530f` and 22 of 47 at `d05f2c5`; 94.0% of the hub's own
+    traffic and 91.5% of the transit arrived, against 94.8% and 92.4% at
+    `55a530f`, and the uplink waited 39.6ms on average, against 40.5ms.
+    After the uplink's rate fell, all 51 links came within five minutes, as
+    all 51 did at `55a530f`, against 41 of 49 at `d05f2c5`; 97.3% and 97.4%
+    arrived, against 97.2% and 96.6%, at a mean wait of 30.1ms, against
+    31.0ms. No link retired under load. Once the load had gone, 2 to 8 links
+    a run retired as useless, and 1 to 6 once the rate came back. The
+    settled phase and the phase whose load fits promoted nothing.
+*   **The settled benchmarks,** five runs of each against `d05f2c5`: the
+    regions settled on 30 links in 7.6 minutes with 18.8 link changes,
+    against 30.8 links in 7.9 minutes with 18.6; the metros on 25.6 links in
+    5.8 minutes with 9.4 changes, against 24.6 links in 5.7 minutes with
+    8.8. The paths' mean stretch stood within 0.001 of `d05f2c5`'s in both.
+*   The pipeline passed: two counts of the race suite and of the behavior
+    labs, golangci-lint, goimports, `go fix`, and `go vet`.

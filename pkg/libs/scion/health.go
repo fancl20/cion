@@ -69,12 +69,13 @@ const (
 // and bounded at BoundConfidence: its cost's, the median of the last
 // bus.PathSamples sent within ReadingSpan, its reading's, the 80th
 // percentile of every cool probe within ReadingSpan, and its reading's
-// bounds', that percentile of the cool probes over BoundSpan. A path in use
-// is probed every few seconds and another a minute apart or less often, so
-// the count alone would span from under two minutes to far beyond the span:
-// the span keeps the prices the picks and the leases compare within one
-// horizon. At BoundConfidence, a median's bounds stand from ReadingSamples
-// probes, each missing it with odds of one in 32.
+// bounds', that percentile of the cool probes over BoundSpan; its offer is
+// the bounds' kind over every probe, loaded or cool. A path in use is probed
+// every few seconds and another a minute apart or less often, so the count
+// alone would span from under two minutes to far beyond the span: the span
+// keeps the prices the picks and the leases compare within one horizon. At
+// BoundConfidence, a median's bounds stand from ReadingSamples probes, each
+// missing it with odds of one in 32.
 var (
 	costKind = evidence.Kind{Quantile: 0.5, Confidence: BoundConfidence, Span: ReadingSpan,
 		Count: bus.PathSamples}
@@ -166,11 +167,13 @@ func (r report) lostSince(since, within time.Time) int {
 // candidate is due its half-open probe its backoff after its last loss. It
 // carries the estimates of its cost, its reading, and its bounds; its cost
 // is the cost estimate's value, and its reading the reading estimate's, each
-// else twice its declared one-way sum. Its health, cost, and hot mark read
-// every probe; its reading and bounds read its cool probes, or are its last
-// value while a loaded probe lies within ReadingSpan. The reading is read
-// once ReadingSamples of the probes it rests on answered, and bounded where
-// they give bounds.
+// else twice its declared one-way sum. Its health, cost, hot mark, and offer
+// read every probe; its reading and bounds read its cool probes, or are its
+// last value while a loaded probe lies within ReadingSpan, which it reports.
+// The reading is read once ReadingSamples of the probes it rests on
+// answered, and bounded where they give bounds; the offer stands once
+// ReadingSamples of all its probes within ReadingSpan answered, and is zero
+// before.
 func (v view) assess(c *Candidate) {
 	r, _ := v.measured.Of(c.ID)
 	rep := v.reports[c.ID]
@@ -190,6 +193,9 @@ func (v view) assess(c *Candidate) {
 		c.Health = HealthUnknown
 	}
 	c.Hot = hot(r.Samples, v.now)
+	if readingKind.Of(r.Samples, v.now).Answered >= ReadingSamples {
+		c.OfferEvidence = boundKind.Of(r.Samples, v.now)
+	}
 	c.Evidence = costKind.Of(r.Samples, v.now)
 	if c.Evidence.Answered > 0 {
 		cost := c.Evidence.Value
@@ -198,8 +204,8 @@ func (v view) assess(c *Candidate) {
 		prior := 2 * *c.Latency
 		c.Cost = &prior
 	}
-	reading, bounds := v.reading(c.ID, r.Samples)
-	c.ReadingEvidence = reading
+	reading, bounds, loaded := v.reading(c.ID, r.Samples)
+	c.ReadingEvidence, c.Loaded = reading, loaded
 	if reading.Answered > 0 {
 		c.Reading, c.Read = &reading.Value, reading.Answered >= ReadingSamples
 	} else if c.Latency != nil {
@@ -216,25 +222,25 @@ func (v view) assess(c *Candidate) {
 }
 
 // reading returns the estimates a path's reading and its bounds come from
-// over its probes: while a loaded one lies within ReadingSpan, the path's
-// last value, else what its cool probes give, its last value once they rest
-// on ReadingSamples answered or more. A path with no last value reads its
-// cool probes.
-func (v view) reading(id bus.PathID, samples []bus.PathSample) (reading, bounds evidence.Estimate) {
+// over its probes, beside whether a loaded one lies within ReadingSpan:
+// while one does, the path's last value, else what its cool probes give, its
+// last value once they rest on ReadingSamples answered or more. A path with
+// no last value reads its cool probes.
+func (v view) reading(id bus.PathID, samples []bus.PathSample) (reading, bounds evidence.Estimate, loaded bool) {
 	cool := slices.DeleteFunc(slices.Clone(samples), func(s bus.PathSample) bool { return !s.Cool() })
 	reading, bounds = readingKind.Of(cool, v.now), boundKind.Of(cool, v.now)
-	loaded := slices.ContainsFunc(samples, func(s bus.PathSample) bool {
+	loaded = slices.ContainsFunc(samples, func(s bus.PathSample) bool {
 		return !s.Cool() && v.now.Sub(s.At) <= ReadingSpan
 	})
 	switch {
 	case loaded:
 		if last, ok := v.last.of(id); ok {
-			return last.reading, last.bounds
+			return last.reading, last.bounds, true
 		}
 	case reading.Answered >= ReadingSamples:
 		v.last.keep(id, reading, bounds)
 	}
-	return reading, bounds
+	return reading, bounds, loaded
 }
 
 // signaledSince reports whether a signal standing on one of the links

@@ -330,6 +330,14 @@ type Candidate struct {
 	// its bounds come from, as ReadingEstimate and BoundsEstimate read its
 	// cool probes, or its last value's; zero without a measurement.
 	ReadingEvidence, BoundsEvidence evidence.Estimate
+	// Loaded reports that a probe within ReadingSpan was taken while
+	// loaded, which holds its reading at its last value.
+	Loaded bool
+	// OfferEvidence is the estimate of what the path delivers, as the
+	// topology selection's promotions price it: the one BoundsEstimate reads
+	// over all its probes, loaded or cool, once ReadingSamples of them within
+	// ReadingSpan answered; zero before.
+	OfferEvidence evidence.Estimate
 }
 
 // Price returns what the picks and the leases rank the path by: its cost

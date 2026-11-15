@@ -30,11 +30,12 @@ import (
 // The selection loop's constants (no operator tuning). A node keeps at least
 // NeighborFloor up links no single failure can partition it from, caps the
 // count to bound beaconing fan-out, promotes a candidate whose direct link
-// beats its own price, with confidence, by what the path policy moves a
-// lease for, demotes a neighbor whose exclusion serves its tier and every
-// member no worse, with confidence — a pair between the two keeps what it
-// has — and holds both directions through windows of fresh evidence: every
-// link change re-shapes segments network-wide.
+// beats its own price, what its routes deliver, with confidence, by what the
+// path policy moves a lease for, demotes a neighbor whose exclusion serves
+// its tier and every member no worse over routes no load reaches, with
+// confidence — a pair between the two keeps what it has, as does a link load
+// reaches — and holds both directions through windows of fresh evidence:
+// every link change re-shapes segments network-wide.
 const (
 	// SelectionInterval is the evaluation window.
 	SelectionInterval = 30 * time.Second
@@ -397,6 +398,10 @@ type sample struct {
 	// baseline points into candidates at the peer's freshest clean route,
 	// which the window requests priced; nil when no clean route resolves.
 	baseline *scion.Candidate
+	// loaded reports that a probe of the instrument within
+	// scion.ReadingSpan was taken while loaded: load reaches the neighbor's
+	// link, which neither the useless test nor the cap's eviction takes.
+	loaded bool
 }
 
 // pass runs one evaluation window. A context that ends mid-window cuts the
@@ -697,7 +702,9 @@ func (s *selection) measure(
 ) sample {
 	if s.probeFn == nil {
 		sm, by, got := s.probe(ctx, e, l)
-		sm.readDirect(s.read(by, got, time.Now()))
+		now := time.Now()
+		sm.readDirect(s.read(by, got, now))
+		sm.loaded = s.loadedBy(by, now)
 		return sm
 	}
 	sm, by := s.probeFn(ctx, e, l), instrument{ia: e.IA, at: e.RendezvousAddr}
@@ -742,6 +749,14 @@ func (s *selection) ran(t target, sm sample) {
 		s.runs = make(map[addr.IA]run)
 	}
 	s.runs[t.IA] = run{at: time.Now(), to: t}
+}
+
+// loadedBy reports whether a probe of the instrument within
+// scion.ReadingSpan of now was taken while loaded.
+func (s *selection) loadedBy(by instrument, now time.Time) bool {
+	return slices.ContainsFunc(s.history[by], func(h heard) bool {
+		return h.loaded && now.Sub(h.at) <= scion.ReadingSpan
+	})
 }
 
 // held reads a candidate the window does not probe now: the reading and
@@ -1295,10 +1310,10 @@ func (s *selection) promote(
 }
 
 // weighPromotion weighs a candidate's priced cases this window: its direct
-// side against its own price by the band, and against a single-route tier's
-// price by the second-route room. A verdict better holds the candidate's
+// side against its own offer by the band, and against a single-route tier's
+// offer by the second-route room. A verdict better holds the candidate's
 // promotion — the beaten price's for PromoteWindows windows, the second
-// route's for the pair's drawn windows — on the direct side and the price
+// route's for the pair's drawn windows — on the direct side and the offer
 // it weighed; a window better in neither case releases it. An unmeasured or
 // unclassed candidate weighs nothing.
 func (s *selection) weighPromotion(ia addr.IA, samples map[addr.IA]sample, ts []tier) {
@@ -1316,7 +1331,7 @@ func (s *selection) weighPromotion(ia addr.IA, samples map[addr.IA]sample, ts []
 	}
 	price := p.price
 	if price.Answered == 0 {
-		price = t.estimate
+		price = t.offer
 	}
 	h := hold(&s.promotionHolds, ia)
 	if p.beaten == evidence.Better {
@@ -1510,7 +1525,8 @@ func (s *selection) admit(
 // candidate gaining gain on its price — one that would not earn its place
 // today, one whose every saving the gain beats by the band, and one the
 // clustering does not allow that the clustering's test judges useless —
-// unless the window keeps it as the node's last reflector.
+// unless the window keeps it as the node's last reflector, or load reaches
+// it.
 // The victim is the one whose exclusion moves its tier's price least, ties
 // to the slower direct sample. Nil when none qualifies — no promotion
 // happens and the cap stands, so displacement cannot evict a link the
@@ -1538,7 +1554,7 @@ func (s *selection) evict(
 			if up <= NeighborFloor {
 				continue // an up link leaves only while up links exceed the floor
 			}
-			if s.reflectors[ia] {
+			if s.reflectors[ia] || samples[ia].loaded {
 				continue
 			}
 			t := tierOf(ts, ia)
@@ -1574,7 +1590,7 @@ func slower(a, b time.Duration) bool {
 // resets in one whose verdict is up. The useless test's verdict better
 // holds the link's useless retirement for DemoteWindows windows, on the
 // direct side and the survivors; any other window releases the hold, a down
-// one included, which weighs nothing.
+// one included, which weighs nothing. A link load reaches reads not better.
 func (s *selection) count(v *coordView, neighbors map[addr.IA]*links.Link, samples map[addr.IA]sample, ts []tier) {
 	s.useless = make(map[addr.IA]uselessness, len(neighbors))
 	for ia, l := range neighbors {
@@ -1586,7 +1602,10 @@ func (s *selection) count(v *coordView, neighbors map[addr.IA]*links.Link, sampl
 		}
 		st.down = 0
 		t, direct := tierOf(ts, ia), samples[ia].bounds
-		u := uselessness{verdict: s.judge(v, t, ia, direct)}
+		u := uselessness{verdict: evidence.NotBetter}
+		if !samples[ia].loaded {
+			u.verdict = s.judge(v, t, ia, direct)
+		}
 		if u.verdict != evidence.Better {
 			delete(s.retirementHolds, ia)
 			s.useless[ia] = u

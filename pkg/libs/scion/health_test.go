@@ -570,12 +570,14 @@ func TestCandidateReading(t *testing.T) {
 
 // TestCandidateReadingLeavesLoadedProbesOut checks a candidate's reading
 // beside loaded probes, marked or throttled: they count for nothing in its
-// reading and its bounds, while its cost reads every probe; while one lies
-// within ReadingSpan the path keeps its last value and its bounds, its cool
-// probes meanwhile counting for nothing either; once none does, it reads its
-// cool probes again; the last value goes with the path's record; and a path
-// whose reading never rested on ReadingSamples has none, so it reads its
-// cool probes beside loaded ones.
+// reading and its bounds, while its cost and its offer read every probe;
+// while one lies within ReadingSpan the path keeps its last value and its
+// bounds, its cool probes meanwhile counting for nothing either, and reports
+// itself loaded; once none does, it reads its cool probes again and reports
+// no load; the last value goes with the path's record; a path whose reading
+// never rested on ReadingSamples has none, so it reads its cool probes
+// beside loaded ones, reporting itself loaded; and a path offers once
+// ReadingSamples of its probes answered, loaded or cool, and nothing before.
 func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
 	ms := time.Millisecond
 	f := newMeasuredFixture(t, time.Minute)
@@ -598,6 +600,10 @@ func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
 	if *first.Reading != 10*ms || !first.Read {
 		t.Fatalf("the cool record read %v, read %v, want 10ms, read", *first.Reading, first.Read)
 	}
+	if first.Loaded || first.OfferEvidence != first.BoundsEvidence {
+		t.Errorf("the cool record loaded %v, offering %+v; want unloaded, offering its bounds %+v",
+			first.Loaded, first.OfferEvidence, first.BoundsEvidence)
+	}
 
 	loaded := read(cool, probes(now.Add(-time.Minute), 8, 300*ms, true, false),
 		probes(now.Add(-time.Minute), 7, 300*ms, false, true), probes(now.Add(-30*time.Second), 5, 50*ms, false, false))
@@ -613,13 +619,17 @@ func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
 	if *loaded.Cost != 300*ms {
 		t.Errorf("cost = %v, want the median of every probe, 300ms", *loaded.Cost)
 	}
+	if !loaded.Loaded || loaded.OfferEvidence.Value != 300*ms {
+		t.Errorf("beside loaded probes loaded %v, offering %v; want loaded, offering the 80th percentile of "+
+			"every probe, 300ms", loaded.Loaded, loaded.OfferEvidence.Value)
+	}
 
 	past := now.Add(-ReadingSpan - time.Minute)
 	cleared := read(probes(past, 10, 10*ms, false, false), probes(past, 15, 300*ms, true, false),
 		probes(now.Add(-time.Minute), 5, 20*ms, false, false))
-	if *cleared.Reading != 20*ms || cleared.ReadingEvidence.Answered != 5 {
-		t.Errorf("past the last loaded probe's span the reading = %v over %d, want 20ms over five",
-			*cleared.Reading, cleared.ReadingEvidence.Answered)
+	if *cleared.Reading != 20*ms || cleared.ReadingEvidence.Answered != 5 || cleared.Loaded {
+		t.Errorf("past the last loaded probe's span the reading = %v over %d, loaded %v; want 20ms over "+
+			"five, unloaded", *cleared.Reading, cleared.ReadingEvidence.Answered, cleared.Loaded)
 	}
 
 	f.p.Measurements.Publish(bus.NewPathMeasurements(nil))
@@ -627,13 +637,21 @@ func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	thin := probes(now.Add(-time.Minute), 2, 40*ms, false, false)
-	if c := read(thin); *c.Reading != 40*ms || c.Read {
-		t.Fatalf("a path measured afresh read %v, read %v, want its 40ms, unread", *c.Reading, c.Read)
+	if c := read(thin); *c.Reading != 40*ms || c.Read || c.OfferEvidence.Answered != 0 {
+		t.Fatalf("a path measured afresh read %v, read %v, offering %+v; want its 40ms, unread, offering "+
+			"nothing", *c.Reading, c.Read, c.OfferEvidence)
+	}
+	underLoad := read(probes(now.Add(-30*time.Second), ReadingSamples, 300*ms, true, false))
+	if underLoad.Read || !underLoad.Loaded || underLoad.OfferEvidence.Answered != ReadingSamples ||
+		underLoad.OfferEvidence.Value != 300*ms {
+		t.Errorf("a path measured afresh under load read %v, loaded %v, offering %+v; want unread, loaded, "+
+			"offering its %d loaded probes' 300ms", underLoad.Read, underLoad.Loaded, underLoad.OfferEvidence,
+			ReadingSamples)
 	}
 	afresh := read(thin, probes(now.Add(-30*time.Second), 3, 60*ms, false, false), probes(now, 3, 300*ms, true, false))
-	if *afresh.Reading != 60*ms || !afresh.Read {
-		t.Errorf("a path whose thin reading went unkept read %v, read %v, beside loaded probes, want its cool "+
-			"60ms, read", *afresh.Reading, afresh.Read)
+	if *afresh.Reading != 60*ms || !afresh.Read || !afresh.Loaded {
+		t.Errorf("a path whose thin reading went unkept read %v, read %v, loaded %v, beside loaded probes; "+
+			"want its cool 60ms, read, loaded", *afresh.Reading, afresh.Read, afresh.Loaded)
 	}
 }
 

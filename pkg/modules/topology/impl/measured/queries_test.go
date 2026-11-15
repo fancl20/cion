@@ -81,14 +81,16 @@ const steadyBounds = scion.BoundSamples
 
 // measured returns the route as the measurements leave it: healthy, at the
 // measured cost, read, its bounds at the cost, and the estimates they come
-// from — a route whose round trip holds steady, its reading resting on
-// scion.ReadingSamples probes and its bounds on steadyBounds.
+// from — a route whose round trip holds steady and no load reaches, its
+// reading resting on scion.ReadingSamples probes and its bounds on
+// steadyBounds, its offer its bounds.
 func measured(c scion.Candidate, cost time.Duration) scion.Candidate {
 	c.Health, c.Cost, c.Read, c.Low, c.High = scion.HealthHealthy, &cost, true, &cost, &cost
 	now := time.Now()
 	held := func(n int) []bus.PathSample { return slices.Repeat([]bus.PathSample{{At: now, RTT: cost}}, n) }
 	c.ReadingEvidence = scion.ReadingEstimate(held(scion.ReadingSamples), now)
 	c.BoundsEvidence = scion.BoundsEstimate(held(steadyBounds), now)
+	c.OfferEvidence = c.BoundsEvidence
 	return c
 }
 
@@ -241,5 +243,47 @@ func TestMeasureExcluded(t *testing.T) {
 	// E's link is crossed by every route into its tier.
 	if diff := cmp.Diff(excludedSample{}, slow.excluded[selE], opts...); diff != "" {
 		t.Errorf("E's excluded measurement (-want +got):\n%s", diff)
+	}
+}
+
+// TestMeasureExcludedLeavesLoadedRoutesOut checks that a route load reaches
+// is no alternative to a link, though it still prices the link's crossing:
+// excluding A's link, A's one route around it took a loaded probe, so it
+// survives nothing — B's own route alone prices the survivors, and A is cut
+// off — while A's loaded route over the link prices the crossing.
+func TestMeasureExcludedLeavesLoadedRoutesOut(t *testing.T) {
+	ms := time.Millisecond
+	neighbors := map[addr.IA]*links.Link{
+		selA: {NeighborIA: selA, IfID: 1, State: links.StateEstablished},
+		selB: {NeighborIA: selB, IfID: 2, State: links.StateEstablished},
+	}
+	around := measured(route(-time.Minute, 0, local(2), link(selB), link(selA)), 18*ms)
+	around.Loaded = true
+	over := measured(route(-2*time.Minute, 0, local(1), link(selA)), 15*ms)
+	over.Loaded = true
+	a := sm(10*ms, around, over)
+	b := sm(12*ms, measured(route(-30*time.Second, 0, local(2), link(selB)), 26*ms))
+	s := &selection{cfg: SelectionConfig{IA: selIA, Links: verdictTopic(map[uint16]bool{1: true, 2: true})}}
+	ts := s.windowTiers(neighbors, map[addr.IA]sample{selA: a, selB: b})
+	if len(ts) != 1 {
+		t.Fatalf("tiers = %d, want one", len(ts))
+	}
+	ownB, overA := priceBounds(&b.candidates[0]), priceBounds(&a.candidates[1])
+	want := excludedSample{
+		survivor:    &b.candidates[0],
+		dst:         selB,
+		answered:    true,
+		price:       26 * ms,
+		routes:      1,
+		survivors:   evidence.Min(ownB),
+		survivorsOf: map[addr.IA]evidence.Estimate{selB: evidence.Min(ownB)},
+		crossing:    evidence.Min(overA),
+		crossingOf:  map[addr.IA]evidence.Estimate{selA: evidence.Min(overA)},
+		cheapest:    map[addr.IA]*scion.Candidate{selB: &b.candidates[0]},
+		cutOff:      map[addr.IA]bool{selA: true},
+	}
+	opts := []cmp.Option{cmp.AllowUnexported(excludedSample{}), cmpopts.EquateEmpty()}
+	if diff := cmp.Diff(want, ts[0].excluded[selA], opts...); diff != "" {
+		t.Errorf("A's excluded measurement (-want +got):\n%s", diff)
 	}
 }

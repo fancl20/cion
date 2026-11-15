@@ -286,12 +286,16 @@ Each node brakes each of its links at the limit its echoes to the next hop
 read, holding the excess in the link's queue, whose fill marks the packets
 that come back over the link. Each source slows its traffic to a destination
 on the marks its probes' replies bring back, and its leases leave the paths
-that run hot. The readings the topology source decides by, and the delays
-its beacons declare from them, leave load out: a probe or echo whose answer
-came back marked, or that left by a throttled link, one whose rate held data
-back, counts for nothing, and a reading keeps its last value while its span
-holds one. A link whose control messages the load loses stays up in demand
-mode on the echoes
+that run hot. The readings the topology source retires links by, and the
+delays its beacons declare from them, leave load out: a probe or echo whose
+answer came back marked, or that left by a throttled link, one whose rate
+held data back, counts for nothing, and a reading keeps its last value while
+its span holds one. Its promotions read every probe, so the delay a lasting
+load adds to the routes between two nodes buys the link between them, and it
+keeps the links load reaches: a route that took a loaded probe within the
+reading's span is no alternative to a link, and a link whose echoes took one
+is neither retired nor evicted. A link whose control messages the load loses
+stays up in demand mode on the echoes
 ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
 
 ### Endhost service

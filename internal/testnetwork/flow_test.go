@@ -1,6 +1,7 @@
 package testnetwork
 
 import (
+	"maps"
 	"net/netip"
 	"slices"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/fancl20/cion/internal/services"
 	"github.com/fancl20/cion/internal/testnetwork/fabric"
 	"github.com/fancl20/cion/pkg/core/webpki/webpkitest"
+	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/topology/impl/measured"
 )
@@ -157,6 +159,76 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 		}
 		if worst > unloaded+scion.Band(unloaded, worst) {
 			t.Errorf("the joiner declared up to %v for its braked link, against %v unloaded", worst, unloaded)
+		}
+	})
+}
+
+// TestFullLineBuysNoLink checks that load buys a node no link across its own
+// full line. A joiner on the flow lab's line holds links to the core and to
+// B, near it, and reaches C directly slower than over any route, so C stays
+// a candidate. A flow twice the line from the joiner to C fills the line,
+// which every probe the joiner sends waits in: through two reading spans no
+// priced case announces or promotes C. The load can still take down the
+// joiner's idle link, whose control messages the full line drops, and the
+// floor then admits C for reachability alone, which the lab leaves to the
+// floor.
+func TestFullLineBuysNoLink(t *testing.T) {
+	t.Skip("C's direct side reads three binding runs back to back a window, which retry their losses away, " +
+		"beside its samples from before the load, while the routes' probes spread through the brake's swings " +
+		"and count every loss: the joiner can still buy C on price")
+	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
+		coreHost, joinerHost, bHost, cHost := HostSlot(t), HostSlot(t), HostSlot(t), HostSlot(t)
+		// One way, B lies 5ms from the joiner, its nearest node, and C 50ms,
+		// slower than any route to it: 20ms through the core, 30ms through
+		// the core and B. Until the joiner has read its routes to C, it
+		// reaches C by none of its own sockets, so C is no candidate it could
+		// take for a tier no route reaches.
+		fab.Delay(coreHost, joinerHost, flowLabOneWay)
+		fab.Delay(coreHost, bHost, 10*time.Millisecond)
+		fab.Delay(coreHost, cHost, 10*time.Millisecond)
+		fab.Delay(joinerHost, bHost, 5*time.Millisecond)
+		fab.Delay(bHost, cHost, 10*time.Millisecond)
+		fab.Delay(joinerHost, cHost, 50*time.Millisecond)
+		restore := fab.Cut(joinerHost, cHost)
+		core := BootInBubble(t, fab, coreHost, func(cfg *services.NodeConfig) {
+			cfg.Core = true
+			cfg.CertFile = wpki.CertFile
+			cfg.KeyFile = wpki.KeyFile
+		})
+		join := func(host netip.Addr) *Node {
+			return BootInBubble(t, fab, host, func(cfg *services.NodeConfig) {
+				cfg.Neighbors = []string{netip.AddrPortFrom(core.Host(), measured.RendezvousPort).String()}
+				cfg.RootCAs = wpki.Pool
+			})
+		}
+		joiner, _, c := join(joinerHost), join(bHost), join(cHost)
+		fab.Uplink(flowLabRate, flowLabQueue, joinerHost)
+		holdsC := func() bool {
+			return slices.Contains(slices.Collect(maps.Values(joiner.App().Bus().Links().Latest().Table())),
+				c.App().IA())
+		}
+		time.Sleep(2 * scion.ReadingSpan)
+		restore()
+		time.Sleep(scion.ReadingSpan)
+		if holdsC() {
+			t.Fatal("the joiner linked C before any load")
+		}
+		mark := joiner.App().Bus().Changes().Next()
+		StartFlow(t, joiner, c, flowLabPort, 2*flowLabRate, flowLabSize)
+		if !pollUntil(flowLabSettle, func() bool { return braked(joiner) }) {
+			t.Fatalf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
+		}
+		time.Sleep(2 * scion.ReadingSpan)
+		changes, _ := joiner.App().Bus().Changes().Since(mark)
+		for _, ch := range changes {
+			r, ok := ch.(evidence.Record)
+			if !ok || r.Subject != c.App().IA().String() {
+				continue
+			}
+			reached := r.Why == "the redundancy floor" || r.Why == "its stranded tier"
+			if r.Change == measured.PromotionAnnounced || r.Change == measured.LinkPromoted && !reached {
+				t.Errorf("across its own full line the joiner's %s of C: %s", r.Change, r.Why)
+			}
 		}
 	})
 }

@@ -69,7 +69,7 @@ func secondRouteVerdict(t *tier, sm sample) verdict {
 		why: "a second route for its tier",
 		weighed: []evidence.Weighed{
 			{Name: "direct", Estimate: sm.bounds},
-			{Name: "ceiling", Estimate: secondRouteCeiling(t.estimate)},
+			{Name: "ceiling", Estimate: secondRouteCeiling(t.offer)},
 		},
 	}
 }

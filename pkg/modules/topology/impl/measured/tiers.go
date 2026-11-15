@@ -30,14 +30,14 @@ type tier struct {
 	upLinks []segment.LinkID
 	// price is the cheapest clean read route into the tier at its price,
 	// which an exclusion's harm reads, and estimate the least of those
-	// routes' price estimates, the tier's price as the comparisons weigh it.
-	// Zero and the zero estimate when no read route prices the tier, and no
-	// priced rule fires on it.
+	// routes' price estimates, the tier's price as the useless test and the
+	// eviction weigh it. Zero and the zero estimate when no read route
+	// prices the tier, and neither decides on it.
 	price    time.Duration
 	estimate evidence.Estimate
-	// prices is each member's own price as the comparisons weigh it: the
-	// least of the price estimates of its clean read routes. A member no read
-	// route prices is absent.
+	// prices is each member's own price as the useless test and the
+	// eviction weigh it: the least of the price estimates of its clean read
+	// routes. A member no read route prices is absent.
 	prices map[addr.IA]evidence.Estimate
 	// cheapest holds each member's cheapest clean route at its price, read
 	// or not, requested priced so it is read, and one through a dead link is
@@ -51,6 +51,13 @@ type tier struct {
 	stranded bool
 	// excluded holds each up member link's excluded measurement.
 	excluded map[addr.IA]excludedSample
+	// offers is each member's price as promotion weighs it: the least of
+	// the offers of its clean routes, what each delivers over every probe,
+	// at its price; and offer the tier's, over all its routes. A member no
+	// route offers to is absent, and offer is the zero estimate when none
+	// offers to the tier.
+	offers map[addr.IA]evidence.Estimate
+	offer  evidence.Estimate
 }
 
 // member is one classed peer with its direct round trip, and the estimate
@@ -62,9 +69,10 @@ type member struct {
 }
 
 // excludedSample is one up link's excluded measurement: the tier's clean
-// candidates that avoid the link — its survivors — the freshest of them
-// requested priced. One measurement answering the useless test, the
-// cut-critical reading, and the eviction's tests and ranking.
+// candidates that avoid the link and that no load reaches — its survivors —
+// the freshest of them requested priced. One measurement answering the
+// useless test, the cut-critical reading, and the eviction's tests and
+// ranking.
 type excludedSample struct {
 	// survivor is the freshest survivor, and dst the member it resolves
 	// into; nil when none resolved.
@@ -218,12 +226,17 @@ func (s *selection) windowTiers(
 		t.estimate = leastPrice(readRoutes(routes))
 		t.prices = make(map[addr.IA]evidence.Estimate, len(t.members))
 		t.cheapest = make(map[addr.IA]*scion.Candidate, len(t.members))
+		t.offers = make(map[addr.IA]evidence.Estimate, len(t.members))
+		t.offer = leastOffer(routes)
 		for _, m := range t.members {
 			if c, _ := cheapest(clean[m.ia]); c != nil {
 				t.cheapest[m.ia] = c
 			}
 			if price := leastPrice(readRoutes(clean[m.ia])); price.Answered > 0 {
 				t.prices[m.ia] = price
+			}
+			if offer := leastOffer(clean[m.ia]); offer.Answered > 0 {
+				t.offers[m.ia] = offer
 			}
 		}
 		t.routes = routeCount(t.upLinks, routes)
@@ -241,10 +254,12 @@ func (s *selection) windowTiers(
 // measureExcluded runs one up link's excluded measurement over the window's
 // candidates: the tier's clean candidates that do not traverse the link —
 // either of its two interface IDs sufficing, a hard filter, for a survivor
-// crossing the link would answer the question falsely — the freshest of
-// them, and each member's cheapest, requested priced over the member it
-// resolves into, the read ones pricing. The measurement crosses the
-// survivors, not the questioned link.
+// crossing the link would answer the question falsely — and that took no
+// loaded probe within scion.ReadingSpan, for a route load reaches is no
+// alternative to the link; the freshest of them, and each member's
+// cheapest, requested priced over the member it resolves into, the read
+// ones pricing. The measurement crosses the survivors, not the questioned
+// link.
 func measureExcluded(
 	t *tier,
 	clean map[addr.IA][]*scion.Candidate,
@@ -257,7 +272,7 @@ func measureExcluded(
 	ex := excludedSample{}
 	for _, m := range t.members {
 		for _, c := range clean[m.ia] {
-			if traverses(c, excluded) {
+			if traverses(c, excluded) || c.Loaded {
 				continue
 			}
 			survivors = append(survivors, c)
@@ -284,10 +299,11 @@ func measureExcluded(
 	for _, m := range t.members {
 		var own, crossed []*scion.Candidate
 		for _, c := range clean[m.ia] {
-			if slices.Contains(survivors, c) {
-				own = append(own, c)
-			} else {
+			switch {
+			case traverses(c, excluded):
 				crossed = append(crossed, c)
+			case !c.Loaded:
+				own = append(own, c)
 			}
 		}
 		crossing = append(crossing, readRoutes(crossed)...)
@@ -478,19 +494,19 @@ func tierOf(ts []tier, ia addr.IA) *tier {
 	return nil
 }
 
-// beats weighs the member's direct side against its own price, the tier's
-// when no route prices the member, by the band of the two, and returns the
-// verdict beside the price weighed: better when the direct link buys what
-// the path policy moves a lease for. A member whose routes none read weighs
-// nothing until one is: its price is unknown. An unpriced tier weighs
-// nothing.
+// beats weighs the member's direct side against its own offer, the tier's
+// when no route offers to the member, by the band of the two, and returns
+// the verdict beside the offer weighed: better when the direct link buys
+// what the path policy moves a lease for. A member whose routes none offer
+// weighs nothing until one does: its price is unknown. A tier no route
+// offers to weighs nothing.
 func (t *tier) beats(ia addr.IA, direct evidence.Estimate) (evidence.Verdict, evidence.Estimate) {
-	price, ok := t.prices[ia]
+	price, ok := t.offers[ia]
 	if !ok {
 		if t.cheapest[ia] != nil {
 			return evidence.Undecided, evidence.Estimate{}
 		}
-		price = t.estimate
+		price = t.offer
 	}
 	return byBand(direct, price), price
 }
@@ -503,7 +519,7 @@ func (t *tier) secondRoute(direct evidence.Estimate) evidence.Verdict {
 	if t.routes != 1 {
 		return evidence.Undecided
 	}
-	return compare(direct, secondRouteCeiling(t.estimate), 0)
+	return compare(direct, secondRouteCeiling(t.offer), 0)
 }
 
 // secondRouteCeiling returns the most a second route may cost against the
@@ -558,6 +574,17 @@ func leastPrice(routes []*scion.Candidate) evidence.Estimate {
 		prices[i] = priceBounds(c)
 	}
 	return evidence.Min(prices...)
+}
+
+// leastOffer returns the least of the routes' offers, each charged as
+// priceBounds charges a route's bounds; a route without an offer takes no
+// part.
+func leastOffer(routes []*scion.Candidate) evidence.Estimate {
+	offers := make([]evidence.Estimate, len(routes))
+	for i, c := range routes {
+		offers[i] = c.OfferEvidence.Add(c.Charge())
+	}
+	return evidence.Min(offers...)
 }
 
 // priceBounds returns the estimate a route's price and its bounds come from:

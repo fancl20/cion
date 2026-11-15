@@ -89,7 +89,7 @@ func steadyDirect(rtt time.Duration) (reading, bounds evidence.Estimate) {
 func probedNow(routes []scion.Candidate) {
 	now := time.Now()
 	for i := range routes {
-		for _, e := range []*evidence.Estimate{&routes[i].ReadingEvidence, &routes[i].BoundsEvidence} {
+		for _, e := range []*evidence.Estimate{&routes[i].ReadingEvidence, &routes[i].BoundsEvidence, &routes[i].OfferEvidence} {
 			if e.Answered > 0 {
 				e.Newest = now
 			}
@@ -873,6 +873,31 @@ func TestSelectionSecondRouteAtItsPrice(t *testing.T) {
 	}
 	if !slices.Equal(f.established, []addr.IA{selB}) {
 		t.Fatalf("promoted %v, want the member within the ratio of its route's price", f.established)
+	}
+}
+
+// TestSelectionSecondRouteUnderLoad checks the second-route rule on a tier
+// whose one route load reaches: unread, for no cool probe reads it, the
+// route still offers what it delivers, and a member whose own route offers
+// nothing holds on the tier's offer and is admitted within the ratio of it.
+func TestSelectionSecondRouteUnderLoad(t *testing.T) {
+	ms := time.Millisecond
+	f := newSelFixture(t, selPeer, selA) // at the floor
+	// C's route through X delivers 20ms under a load that left it no cool
+	// probe, and B's has a cost but no probe at all: no route reads, and
+	// 22ms is within SecondRouteRatio of the 20ms offer.
+	f.candidate(selC, 30*ms, 20*ms, cand(link(selX)))
+	f.candidate(selB, 22*ms, 20*ms, cand(link(selX)))
+	for _, c := range []*scion.Candidate{&f.samples[selC].candidates[0], &f.samples[selB].candidates[0]} {
+		c.Read, c.ReadingEvidence, c.BoundsEvidence = false, evidence.Estimate{}, evidence.Estimate{}
+	}
+	f.samples[selC].candidates[0].Loaded = true
+	f.samples[selB].candidates[0].OfferEvidence = evidence.Estimate{}
+	for range promoteWindows(selIA, selB) {
+		f.pass(t)
+	}
+	if !slices.Equal(f.established, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the member within the ratio of the tier's offer", f.established)
 	}
 }
 
@@ -2559,6 +2584,77 @@ func TestSelectionCapEviction(t *testing.T) {
 	}
 }
 
+// TestSelectionKeepsWhatLoadReaches checks the useless rule beside load: a
+// link whose echoes took a loaded sample within the reading's span is
+// neither announced nor retired, however useless its exclusion reads, and
+// retires once its span holds none and the verdict has stood its windows;
+// and a route that took one is no alternative to a link, so a link whose
+// one survivor is loaded stays.
+func TestSelectionKeepsWhatLoadReaches(t *testing.T) {
+	ms := time.Millisecond
+	t.Run("a loaded link", func(t *testing.T) {
+		f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
+		f.carried(selA, 18*ms, 8*ms, f.via(t, selPeer, 0, selPeer, selA))
+		sm := f.samples[selA]
+		sm.loaded = true
+		f.samples[selA] = sm
+		for range DemoteWindows + 1 {
+			f.pass(t)
+		}
+		if r, _ := f.reported(selA); r.Retiring || f.state(t, selA) != links.StateEstablished {
+			t.Fatalf("the loaded link announced %v, %v; want it kept", r.Retiring, f.state(t, selA))
+		}
+		sm.loaded = false
+		f.samples[selA] = sm
+		for range DemoteWindows {
+			f.pass(t)
+		}
+		if f.state(t, selA) != links.StateRetired {
+			t.Error("the useless link was not retired once no load reached it")
+		}
+	})
+	t.Run("a loaded alternative", func(t *testing.T) {
+		f := newSelFixture(t, selPeer, selA, selB)
+		f.carried(selA, 18*ms, 8*ms, f.via(t, selPeer, 0, selPeer, selA))
+		sm := f.samples[selA]
+		sm.candidates = slices.Clone(sm.candidates)
+		sm.candidates[0].Loaded = true
+		f.samples[selA] = sm
+		for range DemoteWindows + 1 {
+			f.pass(t)
+		}
+		if r, _ := f.reported(selA); r.Retiring || f.state(t, selA) != links.StateEstablished {
+			t.Errorf("the link whose one survivor is loaded announced %v, %v; want it kept",
+				r.Retiring, f.state(t, selA))
+		}
+	})
+}
+
+// TestSelectionCapPassesOverALoadedLink checks that the cap's eviction takes
+// no link load reaches: with the victim the cap would take loaded, the
+// admission evicts another qualifying link.
+func TestSelectionCapPassesOverALoadedLink(t *testing.T) {
+	f := capFixture(t)
+	sm := f.samples[selB]
+	sm.loaded = true
+	f.samples[selB] = sm
+	f.pass(t)
+	f.pass(t)
+	if f.state(t, selB) != links.StateEstablished {
+		t.Fatal("the eviction took the loaded link")
+	}
+	retired := 0
+	for _, ia := range []addr.IA{selPeer, selA, selC} {
+		if f.state(t, ia) == links.StateRetired {
+			retired++
+		}
+	}
+	if len(f.established) != 1 || !f.established[0].Equal(selD) || retired != 1 {
+		t.Errorf("promoted %v with %d links retired; want the candidate admitted over one other link",
+			f.established, retired)
+	}
+}
+
 // TestSelectionCapWeighsGains checks displacement at the cap by worth: a
 // candidate whose gain on its price beats what a link saves by the band, the
 // gain's lower bound against the saving's upper bound, displaces the link
@@ -2594,7 +2690,7 @@ func TestSelectionCapWeighsGains(t *testing.T) {
 			// 20ms or on a 20ms lower bound: each beats the price.
 			viaX := measured(route(-time.Hour, 0, link(selX), link(selD)), tc.price)
 			if tc.low > 0 {
-				viaX.Low, viaX.BoundsEvidence.Lo = &tc.low, tc.low
+				viaX.Low, viaX.BoundsEvidence.Lo, viaX.OfferEvidence.Lo = &tc.low, tc.low, tc.low
 			}
 			f.candidate(selD, 8*ms, 0, viaX)
 			f.pass(t) // its hold begins
@@ -3473,6 +3569,37 @@ func TestProbeReadsTheCandidate(t *testing.T) {
 			t.Errorf("%s: routes = %+v, want the route priced at its reading %v", tc.name, sm.candidates, reading)
 		}
 	}
+}
+
+// TestMeasureReportsALoadedLink checks the window's record of whether load
+// reaches a neighbor's link: loaded while an echo taken while loaded lies
+// within scion.ReadingSpan, its edge included, and not once the echo lies
+// past it, nor for a cool echo.
+func TestMeasureReportsALoadedLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &links.Link{NeighborIA: selA, IfID: 1, State: links.StateEstablished}
+		by := instrument{ia: selA, ifID: l.IfID}
+		now := time.Now()
+		for _, tc := range []struct {
+			name   string
+			age    time.Duration
+			loaded bool
+			want   bool
+		}{
+			{"a loaded echo at the span's edge", scion.ReadingSpan, true, true},
+			{"a loaded echo past the span", scion.ReadingSpan + time.Nanosecond, true, false},
+			{"a cool echo", 0, false, false},
+		} {
+			s := &selection{
+				cfg:     SelectionConfig{Paths: readingPaths{}},
+				history: map[instrument][]heard{by: {{at: now.Add(-tc.age), rtt: time.Millisecond, loaded: tc.loaded}}},
+				last:    map[addr.IA]instrument{selA: by},
+			}
+			if got := s.measure(t.Context(), target{IA: selA}, l); got.loaded != tc.want {
+				t.Errorf("%s: loaded %v, want %v", tc.name, got.loaded, tc.want)
+			}
+		}
+	})
 }
 
 // TestSelectionRendezvousGuard checks the rendezvous establishment's guard:

@@ -368,6 +368,46 @@ func TestWindowTierFacts(t *testing.T) {
 	}
 }
 
+// TestWindowTiersOfferPromotions checks the two prices a tier keeps for a
+// member: its offer, the least of its routes' offers at their prices, read
+// or not, which promotion weighs, beside its price over its read routes'
+// cool probes, which the useless test weighs. A route whose bounds keep
+// their last value under load offers what it delivers, as does one no cool
+// probe has read; a read route without an offer prices no promotion.
+func TestWindowTiersOfferPromotions(t *testing.T) {
+	ms := time.Millisecond
+	s := &selection{cfg: SelectionConfig{IA: selIA, Links: verdictTopic(map[uint16]bool{})}}
+	// A's first route kept its last value of 20ms through a load it
+	// delivers at 60ms; its second is read at 30ms and offers nothing; its
+	// third, probed only under load, is unread and delivers at 50ms, the
+	// least offer.
+	held := measured(route(0, 0, link(selX), link(selA)), 20*ms)
+	held.OfferEvidence = steadyAt(60 * ms)
+	unoffered := measured(route(-time.Minute, 0, link(selB), link(selA)), 30*ms)
+	unoffered.OfferEvidence = evidence.Estimate{}
+	unread := with(route(-2*time.Minute, 0, link(selC), link(selA)), scion.HealthHealthy)
+	unread.OfferEvidence = steadyAt(50 * ms)
+	a := sm(10*ms, held, unoffered, unread)
+	ts := s.windowTiers(nil, map[addr.IA]sample{selA: a})
+	if len(ts) != 1 {
+		t.Fatalf("tiers = %d, want one", len(ts))
+	}
+	offer := evidence.Min(held.OfferEvidence.Add(held.Charge()), unread.OfferEvidence.Add(unread.Charge()))
+	if diff := cmp.Diff(map[addr.IA]evidence.Estimate{selA: offer}, ts[0].offers); diff != "" {
+		t.Errorf("member offers (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(offer, ts[0].offer); diff != "" {
+		t.Errorf("the tier's offer (-want +got):\n%s", diff)
+	}
+	price := evidence.Min(priceBounds(&a.candidates[0]), priceBounds(&a.candidates[1]))
+	if diff := cmp.Diff(map[addr.IA]evidence.Estimate{selA: price}, ts[0].prices); diff != "" {
+		t.Errorf("member prices (-want +got):\n%s", diff)
+	}
+	if beats, weighed := ts[0].beats(selA, steadyAt(40*ms)); beats != evidence.Better || weighed != offer {
+		t.Errorf("beats = %v at %+v, want better at the offer", beats, weighed)
+	}
+}
+
 // TestExcludedCutsOffTheLinksOwnNeighbor checks the excluded measurement of
 // a link whose neighbor no composed route reaches — a fellow core, which
 // only their link routes a core to: without the link the neighbor is cut
@@ -551,26 +591,26 @@ func steadyAt(rtt time.Duration) evidence.Estimate {
 }
 
 // TestTierBeats checks the priced cases' comparisons. A member's direct side
-// beats its own price by the band: better once its upper bound and the band
-// lie at or below the price's lower bound, not better once its lower bound
-// and the band pass the price's upper bound, undecided between and without
+// beats its own offer by the band: better once its upper bound and the band
+// lie at or below the offer's lower bound, not better once its lower bound
+// and the band pass the offer's upper bound, undecided between and without
 // a bound it needs — at most one transit's charge on a long path. A member
-// no route prices weighs the tier's price, one whose routes none read
-// weighs nothing, and an unpriced tier weighs nothing. A tier of one route
-// takes a second under its ceiling, its price scaled by SecondRouteRatio,
-// undecided within the ceiling's bounds.
+// no route offers to weighs the tier's offer, one whose routes none offer
+// weighs nothing, and a tier no route offers to weighs nothing. A tier of
+// one route takes a second under its ceiling, its offer scaled by
+// SecondRouteRatio, undecided within the ceiling's bounds.
 func TestTierBeats(t *testing.T) {
 	ms := time.Millisecond
 	unread := route(0, 30*ms, link(selX), link(selD))
 	priced := tier{
-		estimate: steadyAt(10 * ms),
-		prices: map[addr.IA]evidence.Estimate{
+		offer: steadyAt(10 * ms),
+		offers: map[addr.IA]evidence.Estimate{
 			selA: steadyAt(30 * ms), selB: steadyAt(9 * ms), selE: steadyAt(200 * ms)},
 		cheapest: map[addr.IA]*scion.Candidate{selD: &unread},
 		routes:   2,
 	}
-	single := tier{estimate: steadyAt(20 * ms), routes: 1}
-	spread := tier{estimate: estimateOf(20*ms, 18*ms, 22*ms), routes: 1}
+	single := tier{offer: steadyAt(20 * ms), routes: 1}
+	spread := tier{offer: estimateOf(20*ms, 18*ms, 22*ms), routes: 1}
 	for _, tc := range []struct {
 		name          string
 		tier          tier
@@ -580,35 +620,35 @@ func TestTierBeats(t *testing.T) {
 		price         evidence.Estimate
 	}{
 		{"beating its own price", priced, selA, steadyAt(20 * ms), evidence.Better, evidence.Undecided,
-			priced.prices[selA]},
-		{"at the band", priced, selA, steadyAt(26 * ms), evidence.Better, evidence.Undecided, priced.prices[selA]},
+			priced.offers[selA]},
+		{"at the band", priced, selA, steadyAt(26 * ms), evidence.Better, evidence.Undecided, priced.offers[selA]},
 		{"within the band", priced, selA, steadyAt(27 * ms), evidence.NotBetter, evidence.Undecided,
-			priced.prices[selA]},
+			priced.offers[selA]},
 		{"bounds straddling the band", priced, selA, estimateOf(20*ms, 18*ms, 28*ms), evidence.Undecided,
-			evidence.Undecided, priced.prices[selA]},
+			evidence.Undecided, priced.offers[selA]},
 		{"no upper bound", priced, selA, estimateOf(20*ms, 18*ms, 0), evidence.Undecided, evidence.Undecided,
-			priced.prices[selA]},
+			priced.offers[selA]},
 		{"a fast price within the floor", priced, selB, steadyAt(7100 * time.Microsecond), evidence.NotBetter,
-			evidence.Undecided, priced.prices[selB]},
+			evidence.Undecided, priced.offers[selB]},
 		{"a fast price past the floor", priced, selB, steadyAt(6900 * time.Microsecond), evidence.Better,
-			evidence.Undecided, priced.prices[selB]},
-		{"the tier's price", priced, selC, steadyAt(7 * ms), evidence.Better, evidence.Undecided, priced.estimate},
+			evidence.Undecided, priced.offers[selB]},
+		{"the tier's price", priced, selC, steadyAt(7 * ms), evidence.Better, evidence.Undecided, priced.offer},
 		{"its routes none read", priced, selD, steadyAt(ms), evidence.Undecided, evidence.Undecided,
 			evidence.Estimate{}},
 		{"a long path past the cap", priced, selE, steadyAt(195 * ms), evidence.Better, evidence.Undecided,
-			priced.prices[selE]},
+			priced.offers[selE]},
 		{"a long path within the cap", priced, selE, steadyAt(197 * ms), evidence.NotBetter, evidence.Undecided,
-			priced.prices[selE]},
+			priced.offers[selE]},
 		{"an unpriced tier", tier{routes: 1}, selC, steadyAt(ms), evidence.Undecided, evidence.Undecided,
 			evidence.Estimate{}},
 		{"a second route within the room", single, selC, steadyAt(25 * ms), evidence.NotBetter, evidence.Better,
-			single.estimate},
+			single.offer},
 		{"a second route past it", single, selC, steadyAt(26 * ms), evidence.NotBetter, evidence.NotBetter,
-			single.estimate},
+			single.offer},
 		{"a second route under the ceiling's lower bound", spread, selC, steadyAt(22500 * time.Microsecond),
-			evidence.NotBetter, evidence.Better, spread.estimate},
+			evidence.NotBetter, evidence.Better, spread.offer},
 		{"a second route within the ceiling's bounds", spread, selC, steadyAt(23 * ms), evidence.NotBetter,
-			evidence.Undecided, spread.estimate},
+			evidence.Undecided, spread.offer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			beats, price := tc.tier.beats(tc.ia, tc.direct)
@@ -623,16 +663,16 @@ func TestTierBeats(t *testing.T) {
 	}
 }
 
-// TestTierGain checks what a candidate's direct side gains: the price beats
+// TestTierGain checks what a candidate's direct side gains: the offer beats
 // weighs less the direct side, each bound against the other side's opposite
-// bound; nothing for a member whose routes none read and for an unpriced
-// tier.
+// bound; nothing for a member whose routes none offer and for a tier no
+// route offers to.
 func TestTierGain(t *testing.T) {
 	ms := time.Millisecond
 	unread := route(0, 30*ms, link(selX), link(selD))
 	priced := tier{
-		estimate: estimateOf(10*ms, 9*ms, 11*ms),
-		prices:   map[addr.IA]evidence.Estimate{selA: estimateOf(30*ms, 28*ms, 31*ms)},
+		offer:    estimateOf(10*ms, 9*ms, 11*ms),
+		offers:   map[addr.IA]evidence.Estimate{selA: estimateOf(30*ms, 28*ms, 31*ms)},
 		cheapest: map[addr.IA]*scion.Candidate{selD: &unread},
 	}
 	for _, tc := range []struct {
