@@ -191,28 +191,35 @@ proof**, realized as follows:
         hot node leave it over time; a hot path takes no new lease while
         another serves. Leases still move as round trips rise, as ADR-0035
         has them, and return only by its margin, once the path cools.
-    *   **Slow.** A node whose traffic to a destination stays hot on every
-        path to it, longer than the path policy takes to answer, buys a link
-        that opens a route around the hot hops, announced and staggered as
+    *   **Slow.** The link policy buys a link whose direct round trip beats
+        what the routes to its peer deliver under the load, announced and
+        staggered as
         [ADR-0037](/docs/adrs/0037-coordinate-link-changes-through-the-node-directory.md)
-        has every promotion. A link that carried traffic leaves only after a
-        drain: its leases move off it, and it retires once the paths that
-        took them stay cool through the load it served, or stays if one
-        turns hot. A hot node keeps its links and its routes.
+        has every promotion: a load that outlasts the path policy's answer
+        slows those routes, while one the leases settle, or a stray mark,
+        leaves them. A link that carried traffic leaves only after a drain:
+        its leases move off it, and it retires once the paths that took them
+        stay cool through the load it served, or stays if one turns hot. A
+        hot node keeps its links and its routes: a link whose echoes took a
+        loaded sample within the reading's span stays, and a route that took
+        one is no alternative to a link.
 
     The stages hand the load on. The marks report the brake's queue, and are the
-    only load signal between nodes. Each stage reads them over its own horizon:
-    a source each mark, a lease a path that stays hot, the link policy heat that
-    outlasts the path policy's answer. Each stage that settles the load removes
-    what the slower ones would read: the sources' cuts empty the brake's queue
-    and the marks stop, the leases that leave a hot node cool it, and a new link
-    spreads the load.
-5.  **Prices stay unloaded.** The readings the link policy and the beacon
-    policy decide by take only the samples taken while cool: a sample whose
-    reply came back marked, or taken across a link while its brake held data
-    back, counts for nothing, and a reading with no cool sample keeps its
-    last value. Load then moves leases, which is the path policy's work, and
-    never retires a link or withdraws a route.
+    only load signal between nodes. Each stage reads the load over its own
+    horizon: a source each mark, a lease a path that stays hot, the link policy
+    the delay that a load outlasting the path policy's answer adds to every
+    route to a peer. Each stage that settles the load removes what the slower
+    ones would read: the sources' cuts empty the brake's queue and the marks
+    stop, the leases that leave a hot node cool it, and a new link spreads the
+    load.
+5.  **The prices that remove stay unloaded.** The readings the link policy
+    retires by and the beacon policy declares take only the samples taken
+    while cool: a sample whose reply came back marked, or taken across a link
+    while its brake held data back, counts for nothing, and a reading with no
+    cool sample keeps its last value. A promotion prices the routes at what
+    they deliver, every sample read. Load then moves leases, which is the
+    path policy's work, and adds links where it lasts, and never retires a
+    link or withdraws a route.
 6.  **Load never takes a link down.** Taking down a link the load crosses
     shrinks the capacity the load lacks. When a link's control messages stop
     arriving while the congestion module's echoes still cross it, either way,
@@ -227,7 +234,8 @@ This narrows
 so that the probes carry ECN, and its decision 5, so that a hot path repels
 the leases on it. It narrows
 [ADR-0038](/docs/adrs/0038-read-round-trips-at-their-80th-percentile-over-five-minutes.md)'s
-decision 3, so that readings take cool samples alone. It extends ADR-0039's
+decision 3, so that the readings a link retires by and a beacon declares
+take cool samples alone. It extends ADR-0039's
 principle 2, so that a link is also worth the capacity it adds, and its
 principle 5, so that a link that carried traffic retires on a drain. It narrows
 [ADR-0019](/docs/adrs/0019-give-link-liveness-a-core-package-of-its-own.md)'s
@@ -249,8 +257,7 @@ links stays as ADR-0017 and ADR-0039 set it.
 *   The stages do not fight: transit leaves a hot node over time, returns as
     it cools, and only load that lasts reshapes the links.
 *   A link leaves only once its traffic has fit elsewhere, at the load it
-    served, so a busy hour neither prices links nor retires one bought for
-    it.
+    served, so a busy hour retires no link, even one bought for it.
 *   Once the brakes hold its line, load does not take down a link its
     traffic still crosses.
 
@@ -269,10 +276,11 @@ links stays as ADR-0017 and ADR-0039 set it.
     replies alone.
 *   The control class skips the brake's wait, counted against its rate: a
     burst of control traffic still queues at the line.
-*   A route that stays hot gives the link policy no fresh reading until it
-    cools.
-*   Capacity is bought on marks, not on a measured headroom: the route a new
-    link opens may prove hot too, and leaves by its own drain.
+*   A route that stays hot gives the link policy's retirements and the
+    beacons no fresh reading until it cools.
+*   Capacity is bought on delay, not on a measured headroom: the route a new
+    link opens may prove slow too, and leaves by its own drain, and a queue
+    the marks miss buys links as a marked one does.
 *   A drain that fails moves its leases twice, and a link that served is held
     through its drain, its upkeep paid meanwhile.
 *   A node that does not slow goes unchecked until a breaker stands.
