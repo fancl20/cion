@@ -16,7 +16,10 @@ import (
 // carries.
 const (
 	LinkPromoted        = "Link promoted"
+	LinkDrained         = "Link drained"
 	LinkRetired         = "Link retired"
+	LinkOpened          = "Link opened"
+	LinkProposed        = "Link proposed"
 	PromotionAnnounced  = "Promotion announced"
 	PromotionWithdrawn  = "Promotion withdrawn"
 	RetirementAnnounced = "Retirement announced"
@@ -63,13 +66,13 @@ func reachedVerdict(why string, sm sample) verdict {
 }
 
 // secondRouteVerdict returns the verdict of a candidate promoted as a second
-// route for its tier: the direct side and the tier's ceiling weighed.
-func secondRouteVerdict(t *tier, sm sample) verdict {
+// route for its tier: the direct side and the ceiling it weighed.
+func secondRouteVerdict(p promotion) verdict {
 	return verdict{
 		why: "a second route for its tier",
 		weighed: []evidence.Weighed{
-			{Name: "direct", Estimate: sm.bounds},
-			{Name: "ceiling", Estimate: secondRouteCeiling(t.offer)},
+			{Name: "direct", Estimate: p.direct},
+			{Name: "ceiling", Estimate: p.ceiling},
 		},
 	}
 }
@@ -77,15 +80,21 @@ func secondRouteVerdict(t *tier, sm sample) verdict {
 // beatenVerdict returns the verdict of a member whose direct side beats its
 // own price, the tier's when no route prices the member: the band, and the
 // direct side and the price weighed.
-func beatenVerdict(sm sample, price evidence.Estimate) verdict {
+func beatenVerdict(p promotion) verdict {
 	return verdict{
 		why:  "its direct link beats its own price",
-		line: scion.Band(sm.bounds.Value, price.Value),
+		line: scion.Band(p.direct.Value, p.price.Value),
 		weighed: []evidence.Weighed{
-			{Name: "direct", Estimate: sm.bounds},
-			{Name: "price", Estimate: price},
+			{Name: "direct", Estimate: p.direct},
+			{Name: "price", Estimate: p.price},
 		},
 	}
+}
+
+// trafficVerdict returns the verdict of a proposed link its traffic proves:
+// data crossed it in each of its last windows.
+func trafficVerdict(pr *proposal) verdict {
+	return verdict{why: fmt.Sprintf("data crossed it in each of its last %d windows", pr.carried)}
 }
 
 // evictedVerdict returns the verdict of a link the cap's eviction displaces

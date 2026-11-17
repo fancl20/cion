@@ -58,7 +58,9 @@ var (
 
 // LinkServiceClient is a client for the node.v1.LinkService service.
 type LinkServiceClient interface {
-	// Request admits the caller's link and answers the acceptor's side of it.
+	// Request admits the caller's link, holds it in the mode the caller asks
+	// for as the acceptor's cap allows, and answers the acceptor's side of
+	// it.
 	Request(context.Context, *v1.LinkRequest) (*v1.LinkReply, error)
 	// Punch opens the acceptor's NAT toward the caller for the link the
 	// caller establishes, and answers the acceptor's side.
@@ -97,7 +99,9 @@ func (s LinkServicePunchProbeClientStream) Close() error {
 
 // LinkServiceHandler is an implementation of the node.v1.LinkService service.
 type LinkServiceHandler interface {
-	// Request admits the caller's link and answers the acceptor's side of it.
+	// Request admits the caller's link, holds it in the mode the caller asks
+	// for as the acceptor's cap allows, and answers the acceptor's side of
+	// it.
 	Request(context.Context, *v1.LinkRequest) (*v1.LinkReply, error)
 	// Punch opens the acceptor's NAT toward the caller for the link the
 	// caller establishes, and answers the acceptor's side.

@@ -43,8 +43,8 @@ message Peer {
   // probes give no bound.
   uint32 rtt_low_us = 7;
   uint32 rtt_high_us = 8;
-  // if_id is the node's interface of its established link to the peer
-  // whose verdict is up, zero for none.
+  // if_id is the node's interface of its active link to the peer whose
+  // verdict is up, zero for none: a passive link carries no route.
   uint32 if_id = 3;
   // promoting reports that the node announced establishing a link to the
   // peer.

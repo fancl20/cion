@@ -42,7 +42,7 @@ func newRendezvousFixture(t *testing.T, mutate func(*RendezvousConfig)) *rendezv
 		Bind:        "127.0.0.1:0",
 		MinInterval: 10 * time.Millisecond,
 		Store:       store,
-		MaxLinks:    8,
+		MaxPassive:  8,
 		LinkHost:    netip.MustParseAddr("127.0.0.1"),
 	}
 	if mutate != nil {
@@ -396,11 +396,11 @@ func TestRendezvousRateCap(t *testing.T) {
 	}
 }
 
-// TestRendezvousLinkCap checks the link-count cap: with the store at it, a
+// TestRendezvousLinkCap checks the passive bound: with the store at it, a
 // new peer is refused while a peer already in the table re-answers.
 func TestRendezvousLinkCap(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
-		cfg.MaxLinks = 1
+		cfg.MaxPassive = 1
 	})
 	claim := netip.MustParseAddrPort("127.0.0.1:4242")
 	if err := f.store.Insert(context.Background(), &links.Link{
@@ -872,10 +872,10 @@ func TestRendezvousRecordsTheObservation(t *testing.T) {
 // released port.
 func TestRendezvousRunReleasesOnCancel(t *testing.T) {
 	r, err := NewRendezvous(RendezvousConfig{
-		Bind:     "127.0.0.122:0",
-		Store:    memory.New(),
-		MaxLinks: 8,
-		LinkHost: netip.MustParseAddr("127.0.0.122"),
+		Bind:       "127.0.0.122:0",
+		Store:      memory.New(),
+		MaxPassive: 8,
+		LinkHost:   netip.MustParseAddr("127.0.0.122"),
 	})
 	if err != nil {
 		t.Fatal(err)

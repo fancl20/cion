@@ -41,9 +41,11 @@ func paceMemberships(cfg *services.NodeConfig) {
 
 // coreTrio boots the membership labs' network: a founder, booted again by
 // the returned function on the same state, an authoritative core onboarded
-// through it, its issuer anchored, and a normal node linked to both
-// that pinned the TRC carrying the authoritative core's root, each holding
-// the membership the founder issued it. mutate paces every node.
+// through it, its issuer anchored, and a normal node linked to both that
+// pinned the TRC carrying the authoritative core's root, each holding the
+// membership the founder issued it, the normal node's link to the founder
+// active at both ends, so the founder's beacons cross it. mutate paces
+// every node.
 func coreTrio(t *testing.T, mutate func(*services.NodeConfig)) (bootFounder func() *Node, f, a, n *Node) {
 	t.Helper()
 	wpki := webpkitest.New(t)
@@ -94,6 +96,9 @@ func coreTrio(t *testing.T, mutate func(*services.NodeConfig)) (bootFounder func
 			return m != nil && issuedBy(t, m) == f.app.IA()
 		})
 	}
+	Poll(t, "the normal node's link to the founder to turn active at both ends", func() bool {
+		return activeTo(n, f.app.IA()) && activeTo(f, n.app.IA())
+	})
 	return bootFounder, f, a, n
 }
 

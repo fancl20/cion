@@ -46,9 +46,10 @@ type Config struct {
 // established with its pinned addresses, an entry absent from it retired,
 // every write a data plane generation swap the node's store signals. It
 // runs none of the measured machinery: no rendezvous acceptor, no node
-// directory, no selection loop; the entries arrive named and established —
-// the operator's vouch — so liveness and beaconing treat a static link
-// exactly as a measured one, the drafts' exchanges alone crossing the wire.
+// directory, no selection loop; the entries arrive named, established, and
+// active — the operator's vouch — so liveness and beaconing treat a static
+// link exactly as a measured active one, the drafts' exchanges alone
+// crossing the wire.
 type Provider struct {
 	cfg Config
 	env topology.Environment
@@ -201,8 +202,8 @@ func (f *Provider) Wire(env topology.Environment) {
 
 // Seed reconciles the link-set into the store before the first data plane
 // generation builds: the operator vouches, so a named entry is established
-// outright — no candidate window, no evidence check — with its pinned
-// addresses and optional interface ID.
+// and active outright — no candidate window, no evidence check, no exchange
+// of modes — with its pinned addresses and optional interface ID.
 func (f *Provider) Seed(ctx context.Context) error {
 	if len(f.entries) == 0 && f.modTime.IsZero() {
 		if err := f.load(); err != nil {
@@ -293,6 +294,7 @@ func (f *Provider) reconcile(ctx context.Context) error {
 				Local:      e.local,
 				Remote:     e.remote,
 				State:      links.StateEstablished,
+				Mode:       links.ModeActive,
 			}); err != nil {
 				return err
 			}
@@ -301,7 +303,7 @@ func (f *Provider) reconcile(ctx context.Context) error {
 			continue
 		}
 		if entry.Local == e.local && entry.Remote == e.remote &&
-			entry.State == links.StateEstablished {
+			entry.State == links.StateEstablished && entry.Active() {
 			continue
 		}
 		if e.ifID != 0 && e.ifID != entry.IfID {
@@ -313,6 +315,7 @@ func (f *Provider) reconcile(ctx context.Context) error {
 		entry.Local = e.local
 		entry.Remote = e.remote
 		entry.State = links.StateEstablished
+		entry.Mode = links.ModeActive
 		if err := store.Update(ctx, entry); err != nil {
 			return err
 		}

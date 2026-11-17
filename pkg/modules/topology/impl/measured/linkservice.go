@@ -33,13 +33,17 @@ const LinkMinInterval = time.Second
 // confirm: possession establishes, and a request the entry's own link
 // observed re-aims the entry's locator at the observation. Each end tells
 // the other how it sees the other on the link and whether the other's
-// rendezvous port answered there. Served by the measured provider, mounted
-// behind the peer middleware.
+// rendezvous port answered there. The request names the mode its sender
+// asks the link to hold, and the reply the mode the link holds, so either
+// end changes a link's mode by requesting it again. Served by the measured
+// provider, mounted behind the peer middleware.
 type LinkService struct {
 	// Store is the neighbor table.
 	Store links.DB
-	// MaxLinks caps the live link count.
-	MaxLinks int
+	// MaxLinks caps the active link count, and MaxPassive the passive one,
+	// which bounds the peers a request admits passive.
+	MaxLinks   int
+	MaxPassive int
 	// LinkHost is the host link addresses are allocated on.
 	LinkHost netip.Addr
 	// MinInterval is the least pause between admissions of one peer's
@@ -102,9 +106,11 @@ var _ nodev1connect.LinkServiceHandler = (*LinkService)(nil)
 // request establishes — a candidate it lands on establishes, a live entry's
 // identity and the peer's interface ID refresh — and a request whose
 // arrival the entry's own link observed takes that observation as the
-// entry's locator. The node records what the request reports of it, and the
-// reply tells the requester the entry's locator — how the node sees it —
-// and whether the requester's rendezvous port answered there.
+// entry's locator. The entry takes the mode the request asks for, as record
+// grants it. The node records what the request reports of it, and the reply
+// tells the requester the entry's locator — how the node sees it — whether
+// the requester's rendezvous port answered there, and the mode the link
+// holds.
 func (s *LinkService) Request(
 	ctx context.Context,
 	req *nodev1.LinkRequest,
@@ -131,6 +137,9 @@ func (s *LinkService) Request(
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			"interface ID out of range")
 	}
+	if _, ok := nodev1.LinkMode_name[int32(req.Mode)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "unknown link mode")
+	}
 	mine, err := netip.ParseAddrPort(req.Observed)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
@@ -150,16 +159,16 @@ func (s *LinkService) Request(
 	// either race looks again: it refreshes the winner's entry, or records
 	// its own on a fresh address.
 	s.mtx.Lock()
-	entry, err := s.record(ctx, peer, linkAddr, uint16(req.IfId), arrival)
+	entry, err := s.record(ctx, peer, linkAddr, uint16(req.IfId), arrival, links.Mode(req.Mode))
 	if errors.Is(err, links.ErrDuplicateNeighbor) || errors.Is(err, links.ErrDuplicateLocal) {
-		entry, err = s.record(ctx, peer, linkAddr, uint16(req.IfId), arrival)
+		entry, err = s.record(ctx, peer, linkAddr, uint16(req.IfId), arrival, links.Mode(req.Mode))
 	}
 	s.mtx.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	slog.Info("Link established", "neighbor", peer, "local", entry.Local,
-		"remote", entry.Remote, "interface", entry.IfID)
+		"remote", entry.Remote, "interface", entry.IfID, "mode", entry.Mode)
 	s.Seen(entry.IfID, mine, req.RendezvousAnswered)
 	// The echo runs outside the lock: an unanswered one spends its whole
 	// timeout.
@@ -168,11 +177,16 @@ func (s *LinkService) Request(
 		IfId:               uint32(entry.IfID),
 		Observed:           entry.Remote.String(),
 		RendezvousAnswered: s.Echo(ctx, netip.AddrPortFrom(entry.Remote.Addr(), RendezvousPort)),
+		Mode:               nodev1.LinkMode(entry.Mode),
 	}, nil
 }
 
-// record lands the peer's entry as established: a peer the table lacks is
-// admitted under the cap with a fresh link address and interface ID, its
+// record lands the peer's entry as established, in the mode the request asks
+// for as the node grants it: an activation while the node's active links are
+// fewer than the cap, else the mode the entry held; a passive mode always,
+// for a node may always stop beaconing. A peer the table lacks is admitted —
+// active under the cap, else dormant, and a passive mode as asked, under
+// the passive bound — with a fresh link address and interface ID, its
 // locator the link the request arrived on observed when it arrived over a
 // direct hop, else the request's claim. A peer the table holds keeps its
 // recorded locator unless the request rode the entry's own link — the
@@ -186,6 +200,7 @@ func (s *LinkService) record(
 	linkAddr netip.AddrPort,
 	remoteIfID uint16,
 	arrival uint16,
+	mode links.Mode,
 ) (*links.Link, error) {
 
 	observed := s.arrivalSource(arrival)
@@ -193,6 +208,11 @@ func (s *LinkService) record(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal,
 			"reading the neighbor table").WithCause(err)
+	}
+	entries, err := s.Store.All(ctx)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal,
+			"reading the link store").WithCause(err)
 	}
 	if entry == nil {
 		// A request that arrived over a direct hop names its own locator:
@@ -202,14 +222,12 @@ func (s *LinkService) record(
 		if observed.IsValid() {
 			linkAddr = observed
 		}
-		entries, err := s.Store.All(ctx)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
-				"reading the link store").WithCause(err)
+		if mode == links.ModeActive && activeLinks(entries) >= s.MaxLinks {
+			mode = links.ModeDormant
 		}
-		if live := liveLinks(entries); live >= s.MaxLinks {
+		if passive := passiveLinks(entries); mode != links.ModeActive && passive >= s.MaxPassive {
 			return nil, connect.Errorf(connect.CodeResourceExhausted,
-				"link cap reached (%d)", live)
+				"passive link bound reached (%d)", passive)
 		}
 		local, err := AllocateLinkAddr(s.Sockets, s.LinkHost, entries)
 		if err != nil {
@@ -222,25 +240,29 @@ func (s *LinkService) record(
 			Remote:     linkAddr,
 			RemoteIfID: remoteIfID,
 			State:      links.StateEstablished,
+			Mode:       mode,
 		}
 		if err := s.Store.Insert(ctx, entry); err != nil {
 			return nil, connect.NewError(connect.CodeInternal,
 				"recording the entry").WithCause(err)
 		}
-	} else {
-		// A peer already in the table re-answers with its recorded side; a
-		// re-establishment refreshes the requester's interface ID without a
-		// new one — the cap never blocks a returning neighbor — and the
-		// locator moves only when the request rode this entry's own link.
-		entry.RemoteIfID = remoteIfID
-		entry.State = links.StateEstablished
-		if arrival == entry.IfID && observed.IsValid() {
-			entry.Remote = observed
-		}
-		if err := s.Store.Update(ctx, entry); err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
-				"recording the entry").WithCause(err)
-		}
+		return entry, nil
+	}
+	// A peer already in the table re-answers with its recorded side; a
+	// re-establishment refreshes the requester's interface ID without a new
+	// one — the bounds never block a returning neighbor — and the locator
+	// moves only when the request rode this entry's own link.
+	entry.RemoteIfID = remoteIfID
+	entry.State = links.StateEstablished
+	if arrival == entry.IfID && observed.IsValid() {
+		entry.Remote = observed
+	}
+	if mode != links.ModeActive || activeLinks(entries) < s.MaxLinks {
+		entry.Mode = mode
+	}
+	if err := s.Store.Update(ctx, entry); err != nil {
+		return nil, connect.NewError(connect.CodeInternal,
+			"recording the entry").WithCause(err)
 	}
 	return entry, nil
 }
@@ -256,13 +278,25 @@ func (s *LinkService) arrivalSource(arrival uint16) netip.AddrPort {
 	return s.Links.Latest().Observed(arrival)
 }
 
-// liveLinks counts the live entries, the ones the service's cap bounds.
-func liveLinks(entries []*links.Link) int {
-	live := 0
+// activeLinks counts the live active entries, the ones the link cap bounds.
+func activeLinks(entries []*links.Link) int {
+	n := 0
 	for _, l := range entries {
-		if l.Live() {
-			live++
+		if l.Live() && l.Active() {
+			n++
 		}
 	}
-	return live
+	return n
+}
+
+// passiveLinks counts the live passive entries, the ones the passive bound
+// bounds: the candidates the handshakes seeded among them.
+func passiveLinks(entries []*links.Link) int {
+	n := 0
+	for _, l := range entries {
+		if l.Live() && !l.Active() {
+			n++
+		}
+	}
+	return n
 }

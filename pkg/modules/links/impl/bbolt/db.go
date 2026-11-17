@@ -35,6 +35,7 @@ type storedLink struct {
 	Remote      string `json:"remote,omitempty"`
 	Rendezvous  string `json:"rendezvous,omitempty"`
 	State       int32  `json:"state"`
+	Mode        uint8  `json:"mode,omitempty"`
 	Created     int64  `json:"created"`
 	Updated     int64  `json:"updated"`
 	RetiredUnix int64  `json:"retired,omitempty"`
@@ -49,6 +50,7 @@ func marshalStored(l *links.Link) ([]byte, error) {
 		Remote:      addrStored(l.Remote),
 		Rendezvous:  addrStored(l.Rendezvous),
 		State:       int32(l.State),
+		Mode:        uint8(l.Mode),
 		Created:     l.Created.Unix(),
 		Updated:     l.Updated.Unix(),
 		RetiredUnix: l.Retired.Unix(),
@@ -77,6 +79,7 @@ func unmarshalStored(raw []byte, key uint16) (*links.Link, error) {
 		IfID:       key,
 		RemoteIfID: s.RemoteIfID,
 		State:      links.State(s.State),
+		Mode:       links.Mode(s.Mode),
 		Created:    time.Unix(s.Created, 0),
 		Updated:    time.Unix(s.Updated, 0),
 	}

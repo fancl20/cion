@@ -1,7 +1,6 @@
 package testnetwork
 
 import (
-	"maps"
 	"net/netip"
 	"slices"
 	"testing"
@@ -10,7 +9,6 @@ import (
 	"github.com/fancl20/cion/internal/services"
 	"github.com/fancl20/cion/internal/testnetwork/fabric"
 	"github.com/fancl20/cion/pkg/core/webpki/webpkitest"
-	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/topology/impl/measured"
 )
@@ -167,15 +165,17 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 // full line. A joiner on the flow lab's line holds links to the core and to
 // B, near it, and reaches C directly slower than over any route, so C stays
 // a candidate. A flow twice the line from the joiner to C fills the line,
-// which every probe the joiner sends waits in: through two reading spans no
-// priced case announces or promotes C. The load can still take down the
+// which every probe the joiner sends waits in. Through two reading spans of
+// the load, and two after it, no priced case turns a link between the joiner
+// and C active: a promotion may propose one, but each echo of its pairs
+// waits in the line beside an echo over the route, and the hot joiner marks
+// what comes back over the proposed link, so the flow keeps its cheaper
+// route and carries the link no traffic. The load can still take down the
 // joiner's idle link, whose control messages the full line drops, and the
-// floor then admits C for reachability alone, which the lab leaves to the
-// floor.
+// floor then turns C's link active for reachability alone, which the lab
+// leaves to the floor.
 func TestFullLineBuysNoLink(t *testing.T) {
-	t.Skip("C's direct side reads three binding runs back to back a window, which retry their losses away, " +
-		"beside its samples from before the load, while the routes' probes spread through the brake's swings " +
-		"and count every loss: the joiner can still buy C on price")
+	skipUnderRace(t)
 	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
 		coreHost, joinerHost, bHost, cHost := HostSlot(t), HostSlot(t), HostSlot(t), HostSlot(t)
 		// One way, B lies 5ms from the joiner, its nearest node, and C 50ms,
@@ -203,31 +203,24 @@ func TestFullLineBuysNoLink(t *testing.T) {
 		}
 		joiner, _, c := join(joinerHost), join(bHost), join(cHost)
 		fab.Uplink(flowLabRate, flowLabQueue, joinerHost)
-		holdsC := func() bool {
-			return slices.Contains(slices.Collect(maps.Values(joiner.App().Bus().Links().Latest().Table())),
-				c.App().IA())
-		}
 		time.Sleep(2 * scion.ReadingSpan)
 		restore()
 		time.Sleep(scion.ReadingSpan)
-		if holdsC() {
-			t.Fatal("the joiner linked C before any load")
+		if activeTo(joiner, c.App().IA()) {
+			t.Fatal("the joiner turned a link to C active before any load")
 		}
-		mark := joiner.App().Bus().Changes().Next()
-		StartFlow(t, joiner, c, flowLabPort, 2*flowLabRate, flowLabSize)
+		markJ, markC := joiner.App().Bus().Changes().Next(), c.App().Bus().Changes().Next()
+		flow := StartFlow(t, joiner, c, flowLabPort, 2*flowLabRate, flowLabSize)
 		if !pollUntil(flowLabSettle, func() bool { return braked(joiner) }) {
 			t.Fatalf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
 		}
 		time.Sleep(2 * scion.ReadingSpan)
-		changes, _ := joiner.App().Bus().Changes().Since(mark)
-		for _, ch := range changes {
-			r, ok := ch.(evidence.Record)
-			if !ok || r.Subject != c.App().IA().String() {
-				continue
-			}
+		flow.Stop()
+		time.Sleep(2 * scion.ReadingSpan)
+		for _, r := range pairRecords(joiner, c, markJ, markC) {
 			reached := r.Why == "the redundancy floor" || r.Why == "its stranded tier"
-			if r.Change == measured.PromotionAnnounced || r.Change == measured.LinkPromoted && !reached {
-				t.Errorf("across its own full line the joiner's %s of C: %s", r.Change, r.Why)
+			if r.Change == measured.LinkPromoted && !reached {
+				t.Errorf("across the joiner's full line, the link between it and C promoted: %s", r.Why)
 			}
 		}
 	})

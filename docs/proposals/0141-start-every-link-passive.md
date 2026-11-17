@@ -498,3 +498,110 @@ replies, which read as dormant, so its links stay passive at its peers.
 *   **The directory's floor:** kept, restored, and the fastest reflector
     picked.
 *   **The labs:** as above.
+
+## Implementation history
+
+*   **A link starts active where its node lacks the floor.** With every
+    seed passive until its node's first window, a node joining through the
+    authoritative core in the site lab never bootstrapped: the core's own
+    link to the founder stayed passive until its second window, so it had no
+    founder's route to offer, the joiner's candidate expired at the core
+    after its minute, and the joiner, whose probes of the core still
+    answered, never dialed again. A candidate's confirm now asks for the
+    link active below the floor, and a joiner's links carry beacons from its
+    handshake, as before this proposal.
+*   **The dialing end closes a passive link.** With both ends counting a
+    span, the crowd lab's dialable node closed the floor links of the nodes
+    behind NATs at the end of its own span, and each of them dialed it again
+    a window later, every six minutes. A passive link a peer dialed is now
+    the peer's to close, and its verdict retires it once the peer has.
+*   **The trial delayed every priced link.** A first design linked a
+    candidate passive at the first window its screen read better, announced
+    the promotion only once the trial's verdict read better, and ran one
+    undecided trial at a time. Against proposal 0140, the hub benchmarks'
+    links turned active at a median 4.4 minutes into the steady load, against
+    3.1, and 3.3 minutes after the rate fell, against 1.9, and the settled
+    benchmarks of the regions and the metros took 10.1 and 9.6 minutes to
+    settle, against 7.6 and 5.8. A promotion now proposes its link where
+    proposal 0140 bought one, with paths, and its pairs and traffic decide
+    only whether the link keeps them.
+*   **Initial beaconing registers.** The registration pass, a minute apart,
+    took only the routes whose latest beacon arrived within the last fifteen
+    seconds, as the propagation does, so the initial beaconing, sent once,
+    was registered one pass in four. A registration pass now takes every
+    route that arrived since the pass before.
+*   **Initial beaconing declares the link's delay.** The node declared the
+    delays of its active links alone, so the entries of its initial
+    beaconing declared none for the passive link they crossed. A path with
+    an undeclared edge ranks below the declared ones until probed, and the
+    leases requested no probe of it while a declared path served beside it:
+    in the pairs lab's topology, the joiner's flow never took the proposed
+    link's path before the promotion. Each end now declares the delay of its
+    passive links too, the proposer from the proposal on, and sends its
+    initial beaconing once it does; the flow then took the link's path about
+    a minute after the proposal, in half the runs before the pairs promoted
+    the link.
+*   **No traffic lab.** Traffic proves a proposed link once its paths
+    serve, about a minute after the proposal, and two windows more: about
+    when its pairs' hold stands. A lab in which traffic proves what the pairs
+    cannot needs a route slow on its offers until the proposal and quick on
+    the pairs after, beside a flow that leaves the route for the link and
+    stays. A delay lifted once the promotion is announced lets the offers
+    drop, and the hold break, before the proposal; one lifted at the
+    proposal reaches the far end's first pairs, whose window falls where it
+    will. The unit tests judge the traffic's proof, and the hub benchmarks
+    count the promotions each proof made.
+*   **A proposal's promotion took the window's change.** Promoting a
+    proposed link made the window's one change, so a window promoted one
+    proven link at most, and the priced cases waited behind each promotion.
+    In the hub benchmarks, 18 of 55 links turned active more than five
+    minutes after the rate fell, against none of proposal 0140's 51. A
+    promotion that moves no path its initial beaconing did not bring now
+    takes none of the window's change: 11 of 47 then.
+*   **The far end knew no proposal.** The link request named only whether
+    the link was active, so the far end of a proposal held the link as
+    dormant, and that of a drain as any passive link: it announced the peer
+    as a dormant link's promotion, withdrew the announcement whenever its
+    pairs' verdict lapsed, and paired the drain. In the hub benchmarks the
+    nodes announced 103 and 117 promotions under the steady load and after
+    the rate fell, 47 of them withdrawn as no longer beating their price,
+    against 63 and 80 in proposal 0140's. The request now names the mode in
+    full, and the far end holds the mode asked for: it announces nothing for
+    a proposed link, promotes it unannounced on its own pairs or traffic,
+    and pairs no drain. The announcements fell to 62 and 92, 8 withdrawn so.
+*   **Both ends promoted one link.** Weighing a proposed link at both ends,
+    the two often reached their verdict in one window, and both asked the
+    link active: 14 of the 99 links the hub benchmarks promoted. A node now
+    reads the link's entry again before it promotes it, and leaves a link
+    its peer turned active since the window read the table: no link was
+    asked active from both ends in the reruns.
+*   **The labs' budget.** The crowd lab, nine nodes behind NATs sharing one
+    dialable node, runs with the benchmarks (`TestBenchNATCrowd`): its three
+    minutes would push two counts of the behavior labs past their twenty.
+    The dialable node leaving is the last phase of `TestNATNetworkRecovers`.
+    The pairs, drain, and full-line labs run without the race detector,
+    under which they take eight minutes a count.
+*   **The crowd benchmark,** two runs: the founder held 3 and 2 active links
+    and 6 and 7 passive ones, one to each node behind a NAT.
+*   **The benchmarks,** five runs of each against proposal 0140's. In the hub
+    benchmarks a promotion proposed its link at a median 2.7 minutes into the
+    steady load and 2.0 minutes after the rate fell, where proposal 0140 bought
+    its link at 3.1 and 1.9, and the link turned active 1.7 minutes after the
+    proposal, every one on its pairs; in runs of an earlier build without the
+    marks, traffic proved 2 links of 99, and the delivery and the wait read
+    within the marked runs' spread. The transits delivered 90.3% under the
+    steady load and 95.4% after the rate fell, against 91.5% and 97.4%, and the
+    uplink waited 47.2 and 38.9 ms on average, against 39.6 and 30.1; one run
+    after the rate fell delivered 88.9% at a 66.4 ms wait, the other four within
+    proposal 0140's spread. The regions and the metros settled in 9.9 and 7.1
+    minutes, against 7.6 and 5.8, with 19.8 and 9.2 link changes, against 18.8
+    and 9.4.
+*   Mutations: 158 of 158 killed across the link service's modes, the
+    client's and the confirm's, the counts, the proposals and the far end's,
+    the pairs, the traffic, the closes and the backoff, the drains, the
+    reconciliation, the floor, the initial beaconing and the beaconer's
+    windows, the declared delays, the store, the file provider, the marks,
+    the data plane's record, the brake, and the leases.
+*   The pipeline passed: two counts of the race suite, of the behavior labs,
+    and of the labs that run without the race detector, golangci-lint,
+    goimports, `go fix`, and `go vet`.

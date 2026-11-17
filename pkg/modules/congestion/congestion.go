@@ -53,4 +53,9 @@ type Policy interface {
 	// latest arrival of a reply to one of the method's echoes and of a
 	// request the neighbor sent; zero when none did.
 	Echoed(ifID uint16) time.Time
+	// Hot reports whether a link's rate held data back within
+	// scion.ReadingSpan before now: the span the readings keep a loaded
+	// sample for. The data plane marks what comes back over a passive link
+	// while the node runs hot.
+	Hot(now time.Time) bool
 }

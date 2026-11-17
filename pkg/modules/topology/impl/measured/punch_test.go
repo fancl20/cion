@@ -387,9 +387,9 @@ func TestPunchRefusals(t *testing.T) {
 		req:    valid,
 		want:   connect.CodeAborted,
 	}, {
-		name: "the link cap",
+		name: "the passive bound",
 		mutate: func(s *LinkService) {
-			s.MaxLinks = 1
+			s.MaxPassive = 1
 			if err := s.Store.Insert(context.Background(), liveLink(linkIA2, 40002)); err != nil {
 				t.Fatal(err)
 			}
@@ -541,7 +541,7 @@ func TestEstablishmentPunchesUnansweredCandidates(t *testing.T) {
 		ControlAddr:    netip.MustParseAddrPort("192.0.2.9:30042"),
 		RendezvousAddr: netip.MustParseAddrPort("192.0.2.9:30043"),
 		Reach:          bus.Reach{BehindNAT: true, RendezvousUnanswered: true}}
-	if s.establishLink(context.Background(), e, "the test") == nil {
+	if s.establishLink(context.Background(), e, "the test", links.ModeDormant) == nil {
 		t.Fatal("the establishment failed")
 	}
 	if want := []addr.IA{selB}; !slices.Equal(punch.established, want) {
@@ -565,7 +565,7 @@ func TestEstablishmentPunchesUnansweredCandidates(t *testing.T) {
 	punch.reflexive = netip.AddrPort{}
 	other := e
 	other.IA = selA
-	if s.establishLink(context.Background(), other, "the test") != nil {
+	if s.establishLink(context.Background(), other, "the test", links.ModeDormant) != nil {
 		t.Error("an establishment whose punch failed landed")
 	}
 	if l, err := store.ByNeighbor(context.Background(), selA); err != nil || l == nil ||

@@ -41,10 +41,16 @@ const (
 	SelectionInterval = 30 * time.Second
 	// SelectionJitter spreads the windows of a network's nodes.
 	SelectionJitter = 3 * time.Second
-	// NeighborFloor is the least up links a node keeps.
+	// NeighborFloor is the least active up links a node keeps.
 	NeighborFloor = 2
-	// MaxNeighbors caps the neighbor count.
+	// MaxNeighbors caps the active links: the links that carry beacons,
+	// whose count bounds beaconing's fan-out.
 	MaxNeighbors = 8
+	// PassiveBound bounds the passive links a node holds — its proposals,
+	// its drains, the directory's floor, and the candidates a handshake
+	// seeded — apart from the cap: a passive link costs its liveness and the
+	// directory's traffic, not beaconing's fan-out.
+	PassiveBound = 2 * MaxNeighbors
 	// PromotionRatio and MarginFloor are what the coordination reads another
 	// node's pair by on the round trips the nodes report: a direct link
 	// beats the path between its ends by the ratio and by at least the
@@ -97,9 +103,10 @@ const (
 // channel.
 type LinkRequester interface {
 	// Link asks the peer to admit the entry's link, offering the
-	// requester's link address and interface ID, and answers the peer's
-	// side of it.
-	Link(ctx context.Context, peer *scion.Addr, l *links.Link) (*nodev1.LinkReply, error)
+	// requester's link address and interface ID, asks the peer to hold it
+	// in the mode, and answers the peer's side of it, the mode the peer
+	// holds it in among them.
+	Link(ctx context.Context, peer *scion.Addr, l *links.Link, mode links.Mode) (*nodev1.LinkReply, error)
 }
 
 // SelectionPaths is the path resolution the selection loop calls: the
@@ -145,6 +152,10 @@ type SelectionConfig struct {
 	// throttled at or after it went counts for nothing in the direct side's
 	// reading. Nil throttles none.
 	Throttles *bus.Topic[bus.LinkThrottles]
+	// Crossed returns when a data packet last crossed the link of an
+	// interface, either way: the traffic that proves a proposed link. Nil
+	// proves none by its traffic.
+	Crossed func(ifID uint16) time.Time
 	// Conn carries the neighbors' SCMP echo probes and the service
 	// resolution that names each neighbor's host for them; its port is the
 	// reply address.
@@ -186,6 +197,14 @@ type SelectionConfig struct {
 	Window   time.Duration
 }
 
+// newSelection returns the topology loop's state, which has run no window.
+func newSelection(cfg SelectionConfig) *selection {
+	return &selection{
+		cfg:     cfg,
+		backoff: loops.Attempts[addr.IA]{Backoff: loops.Backoff{Base: ProposalBackoff, Max: ProposalBackoffMax}},
+	}
+}
+
 // RunSelection runs the topology loop until the context is canceled: each
 // evaluation window it sweeps the candidates, measures every peer the
 // directory names by its direct side — a candidate the clustering holds in
@@ -196,7 +215,7 @@ type SelectionConfig struct {
 // store — each change a data plane generation swap the node assembly's
 // supervisor performs.
 func RunSelection(ctx context.Context, cfg SelectionConfig) {
-	s := &selection{cfg: cfg}
+	s := newSelection(cfg)
 	interval := cfg.Interval
 	if interval == 0 {
 		interval = SelectionInterval
@@ -245,9 +264,20 @@ type selection struct {
 	// members alone, from which the next walk keeps each peer's side.
 	tiers []tier
 	// reflectors holds the neighbors whose links the window keeps as the
-	// node's last reflectors, which no retirement but a down verdict's
-	// takes.
+	// node's last reflectors: a drain leaves such a link passive, and only
+	// a down verdict closes it.
 	reflectors map[addr.IA]bool
+	// spans holds each passive link's span; pairs each passive link's pairs
+	// but a draining one's; and proposals the proposed links' traffic.
+	spans     map[addr.IA]span
+	pairs     map[addr.IA]*pairs
+	proposals map[addr.IA]*proposal
+	// backoff holds off proposing again each candidate whose proposed link
+	// closed without turning active.
+	backoff loops.Attempts[addr.IA]
+	// activeSince holds when the window first found each active link
+	// active.
+	activeSince map[addr.IA]time.Time
 	// upLeft records that an up link left this window, by retirement or
 	// eviction: each departure changes the routes every other exclusion was
 	// measured against, so one up link leaves per window.
@@ -276,14 +306,15 @@ type selection struct {
 	// failed holds each candidate's last establishment failure, so a
 	// failure repeating window after window warns once.
 	failed map[addr.IA]string
-	// probeFn, aliveFn, establishFn, and rendezvousFn override the
-	// measurement, the candidate-grace probe, the establishment, and the
-	// binding request to a rendezvous socket in tests; nil uses the real
-	// ones.
+	// probeFn, aliveFn, establishFn, rendezvousFn, and pairFn override the
+	// measurement, the candidate-grace probe, the establishment, the
+	// binding request to a rendezvous socket, and a link's pairs in tests;
+	// nil uses the real ones.
 	probeFn      func(context.Context, target, *links.Link) sample
 	aliveFn      func(*links.Link) bool
-	establishFn  func(context.Context, target, string) *links.Link
+	establishFn  func(context.Context, target, string, links.Mode) *links.Link
 	rendezvousFn func(context.Context, netip.AddrPort) (time.Duration, error)
+	pairFn       func(*links.Link, sample) (link, route []heard, charge time.Duration)
 }
 
 // instrument names what probes a peer: the echoes over the link of the
@@ -356,13 +387,18 @@ type peerStreak struct {
 }
 
 // promotion is what a window found of a candidate's priced cases: the
-// beaten price's verdict and the price it weighed, and whether the hold of
-// each case stands.
+// direct side and the price they weighed, each case's verdict, and whether
+// the hold of each stands. A candidate the node holds a passive link to is
+// weighed on the link's pairs, and paired says so; one it holds no link to,
+// on its binding requests against its offer. Ceiling is what the second
+// route's verdict weighed the direct side against.
 type promotion struct {
-	beaten     evidence.Verdict
-	price      evidence.Estimate
-	beatenHeld bool
-	secondHeld bool
+	direct, price  evidence.Estimate
+	ceiling        evidence.Estimate
+	beaten, second evidence.Verdict
+	beatenHeld     bool
+	secondHeld     bool
+	paired         bool
 }
 
 // uselessness is what a window found of an established link's useless test:
@@ -420,7 +456,10 @@ func (s *selection) pass(ctx context.Context) {
 	}
 	s.sweep(ctx, entries)
 
-	neighbors := s.neighbors(entries) // established, by IA
+	neighbors := s.neighbors(entries) // established and active, by IA
+	passive := s.passive(entries)     // established and passive, by IA
+	s.track(passive)
+	s.carry(passive)
 	peers := s.peers()
 	belowFloor := s.upCount(neighbors) < NeighborFloor
 
@@ -428,8 +467,9 @@ func (s *selection) pass(ctx context.Context) {
 	// comparator never stops at admission) — each by its own carrier: the
 	// neighbor's direct side over the one-hop path, the candidate's by
 	// rendezvous echo at the address chosen among the ones its entries name.
-	// A candidate the window probes sparsely is read from its history
-	// between its runs.
+	// A candidate the node holds a passive link to is probed over the link,
+	// and its pairs sent. A candidate the window probes sparsely is read from
+	// its history between its runs.
 	samples := make(map[addr.IA]sample)
 	candidates := make([]target, 0, len(peers))
 	for _, p := range peers {
@@ -439,6 +479,13 @@ func (s *selection) pass(ctx context.Context) {
 		if l, ok := neighbors[p.IA]; ok {
 			delete(s.runs, p.IA)
 			samples[p.IA] = s.measure(ctx, p.targets[0], l)
+			continue
+		}
+		if l, ok := passive[p.IA]; ok {
+			delete(s.runs, p.IA)
+			candidates = append(candidates, p.targets[0])
+			samples[p.IA] = s.measure(ctx, p.targets[0], l)
+			s.pair(ctx, l, samples[p.IA])
 			continue
 		}
 		if t, ok := s.sparse(p, belowFloor); ok {
@@ -456,15 +503,9 @@ func (s *selection) pass(ctx context.Context) {
 		return
 	}
 	s.request(samples, ts)
-	s.declare(neighbors, samples)
+	s.declare(neighbors, passive, samples)
 	if s.cfg.Stranded != nil {
-		reachable := false
-		for _, e := range candidates {
-			if samples[e.IA].direct > 0 {
-				reachable = true
-				break
-			}
-		}
+		reachable := slices.ContainsFunc(candidates, func(e target) bool { return s.reaches(e.IA, samples, passive) })
 		// Below the floor, a node no directory candidate answers dials what
 		// it knows.
 		s.cfg.Stranded.Store(s.upCount(neighbors) < NeighborFloor && !reachable)
@@ -474,6 +515,7 @@ func (s *selection) pass(ctx context.Context) {
 		directory = s.cfg.Directory.Latest()
 	}
 	v := newCoordView(directory)
+	s.reconcile(ctx, neighbors, directory)
 	s.reflectors = s.lastReflectors(entries, directory)
 	if joined, why := joinCluster(v, s.cfg.IA, s.cluster); joined != s.cluster {
 		change := ClusterJoined
@@ -486,15 +528,16 @@ func (s *selection) pass(ctx context.Context) {
 	v.units = newUnits(v, s.cfg.IA, s.cluster)
 	s.reserve = s.reserved(v, samples)
 	s.tagGroups(v)
-	s.count(v, neighbors, samples, ts)
+	s.count(v, neighbors, passive, samples, ts)
 	s.promotions = make(map[addr.IA]promotion, len(candidates))
 	for _, e := range candidates {
-		s.weighPromotion(e.IA, samples, ts)
+		s.weighPromotion(e.IA, passive, samples, ts)
 	}
 	s.coord.observe(v, time.Now())
 	s.upLeft = false
-	s.promote(ctx, entries, neighbors, candidates, samples, ts, v)
-	s.prune(ctx, entries, samples, ts, v)
+	s.promote(ctx, entries, neighbors, passive, candidates, samples, ts, v)
+	s.prune(ctx, entries, passive, samples, ts, v)
+	s.restoreFloor(ctx, candidates, samples, directory)
 	s.report(directory, peers, neighbors, candidates, samples)
 }
 
@@ -576,19 +619,21 @@ func (s *selection) probeRendezvous(ctx context.Context, socket netip.AddrPort) 
 	return rtt, err
 }
 
-// neighbors maps the established entries by their neighbor ISD-AS.
+// neighbors maps the established active entries by their neighbor ISD-AS:
+// the links that carry routes, which the tiers, the floor, and the
+// retirements read.
 func (s *selection) neighbors(entries []*links.Link) map[addr.IA]*links.Link {
 	out := make(map[addr.IA]*links.Link)
 	for _, l := range entries {
-		if l.State == links.StateEstablished {
+		if l.State == links.StateEstablished && l.Active() {
 			out[l.NeighborIA] = l
 		}
 	}
 	return out
 }
 
-// upCount counts the established neighbors whose verdicts are up — the
-// count the floor reads.
+// upCount counts the active neighbors whose verdicts are up — the count the
+// floor reads.
 func (s *selection) upCount(neighbors map[addr.IA]*links.Link) int {
 	up := 0
 	for _, l := range neighbors {
@@ -599,24 +644,6 @@ func (s *selection) upCount(neighbors map[addr.IA]*links.Link) int {
 	return up
 }
 
-// named reports whether the entry is live and names its neighbor — the
-// entries the link cap bounds, since only they carry beacons. Unnamed
-// candidates, the joiners' first claims, retire with the candidate window.
-func named(l *links.Link) bool {
-	return l.Live() && !l.NeighborIA.IsZero()
-}
-
-// namedLive counts the entries the link cap bounds.
-func namedLive(entries []*links.Link) int {
-	n := 0
-	for _, l := range entries {
-		if named(l) {
-			n++
-		}
-	}
-	return n
-}
-
 // liveNeighbor reports whether a live entry names the neighbor.
 func liveNeighbor(entries []*links.Link, ia addr.IA) bool {
 	for _, l := range entries {
@@ -625,6 +652,17 @@ func liveNeighbor(entries []*links.Link, ia addr.IA) bool {
 		}
 	}
 	return false
+}
+
+// reaches reports whether the window reached the candidate: its direct side
+// answered, or the node holds an up passive link to it, whose liveness
+// answers whatever round trip its echoes read.
+func (s *selection) reaches(ia addr.IA, samples map[addr.IA]sample, passive map[addr.IA]*links.Link) bool {
+	if samples[ia].direct > 0 {
+		return true
+	}
+	l, ok := passive[ia]
+	return ok && s.linkUp(l.IfID)
 }
 
 // linkUp reports the interface's verdict; a loop without the link state
@@ -917,13 +955,14 @@ func (s *selection) establishFailed(ia addr.IA, msg string, err error) {
 	slog.Warn(msg, "neighbor", ia, "err", err)
 }
 
-// establish lands a promotion, through the test seam when set, and returns
-// the entry it seeded; nil when the promotion did not land.
-func (s *selection) establish(ctx context.Context, e target, why string) *links.Link {
+// establish lands a promotion, through the test seam when set, its link
+// request asking the peer for the mode, and returns the entry it seeded;
+// nil when the promotion did not land.
+func (s *selection) establish(ctx context.Context, e target, why string, mode links.Mode) *links.Link {
 	if s.establishFn != nil {
-		return s.establishFn(ctx, e, why)
+		return s.establishFn(ctx, e, why, mode)
 	}
-	return s.establishLink(ctx, e, why)
+	return s.establishLink(ctx, e, why, mode)
 }
 
 // probe measures one peer by the directory's own distinction: an established
@@ -1131,17 +1170,20 @@ func (s *selection) tagGroups(v *coordView) {
 }
 
 // declare publishes the window's per-link one-way estimates, which the
-// beaconer's entries declare: each neighbor's direct reading halved — half
-// a round trip is the node's estimate of the one-way delay the extension
-// defines — so a link whose echoes ran loaded declares its last value. A
-// link the window did not measure declares nothing.
-func (s *selection) declare(neighbors map[addr.IA]*links.Link, samples map[addr.IA]sample) {
+// beaconer's entries declare: each established link's direct reading
+// halved, active or passive — half a round trip is the node's estimate of
+// the one-way delay the extension defines — so a link whose echoes ran
+// loaded declares its last value, and a passive link's initial beaconing
+// its delay. A link the window did not measure declares nothing.
+func (s *selection) declare(neighbors, passive map[addr.IA]*links.Link, samples map[addr.IA]sample) {
 	if s.cfg.Latencies == nil {
 		return
 	}
-	estimates := make(map[uint16]time.Duration, len(neighbors))
-	for ia, l := range neighbors {
-		estimates[l.IfID] = samples[ia].direct / 2
+	estimates := make(map[uint16]time.Duration, len(neighbors)+len(passive))
+	for _, established := range []map[addr.IA]*links.Link{neighbors, passive} {
+		for ia, l := range established {
+			estimates[l.IfID] = samples[ia].direct / 2
+		}
 	}
 	s.cfg.Latencies.Publish(bus.NewLinkLatencies(estimates))
 }
@@ -1199,26 +1241,35 @@ func (s *selection) tally(got *outcomes, ifID uint16, sent time.Time, rtt time.D
 	}
 }
 
-// promote applies the four admission cases in order, the first
-// that fires establishing one link — every link change reshapes segments
-// network-wide, so the window's budget is one establishment, as today.
-// Below the floor of up links, reachability alone admits, the fastest
-// reachable candidate the clustering allows, else the fastest. A stranded
-// tier admits a reachable member at once, no hold, by the same
-// preference — the clause that keeps every cut transient, for no up link
-// reaches the tier and the measurements doubt every route into it, and the
-// establishment rides the rendezvous exchange that reaches where no path
-// does. A single-route tier admits a second member whose direct side beats
-// the price by the room the second-route ratio leaves, and a candidate
-// whose direct side beats its own price by the band is admitted — each
-// priced case once its hold stands, the winner the fastest direct sample
-// among those, and only among the candidates the clustering allows. At the
-// cap every case requires an eviction that qualifies against the candidate,
-// the floor and stranded cases included.
+// promote applies the admission cases in order, a change that lands making
+// the window's one change — every link change reshapes segments
+// network-wide. Below the floor of active up links, reachability alone turns
+// a link active, the fastest reachable candidate's the clustering allows,
+// else the fastest's, and the next one's where an activation fails, as at a
+// peer whose active links fill its cap. A stranded tier turns a reachable
+// member's link active at once, no hold, by the same preference — the clause
+// that keeps every cut transient, for no up link reaches the tier and the
+// measurements doubt every route into it, and the establishment rides the
+// rendezvous exchange that reaches where no path does. Both link the
+// candidate first where the node holds no link to it. Then each proposed
+// link, whichever end proposed it, turns active once it proves itself, the
+// fastest first: a promotion moves no path but those its initial beaconing
+// brought, so it takes none of the window's change, but one whose eviction
+// takes an up link, which is the window's change. The priced cases follow,
+// among the candidates the clustering allows: a single-route tier's second
+// member whose direct side beats the ceiling the second-route ratio leaves,
+// and a candidate whose direct side beats its own price by the band, each
+// once its hold stands, the fastest first; a beaten price is announced
+// first. Where the node holds a dormant link to the candidate, the link's
+// pairs weigh it and the link turns active; where it holds none, its binding
+// requests weigh it, and the link policy proposes the link where its backoff
+// allows. At the cap every activation requires an eviction that qualifies
+// against the candidate, the floor and stranded cases included, and a
+// proposal one that would.
 func (s *selection) promote(
 	ctx context.Context,
 	entries []*links.Link,
-	neighbors map[addr.IA]*links.Link,
+	neighbors, passive map[addr.IA]*links.Link,
 	candidates []target,
 	samples map[addr.IA]sample,
 	ts []tier,
@@ -1229,7 +1280,7 @@ func (s *selection) promote(
 	// Rank the reachable candidates: fastest first.
 	var reachable []target
 	for _, e := range candidates {
-		if samples[e.IA].direct > 0 {
+		if s.reaches(e.IA, samples, passive) {
 			reachable = append(reachable, e)
 		}
 	}
@@ -1249,96 +1300,161 @@ func (s *selection) promote(
 			}
 			return
 		}
-		e := s.preferAllowed(v, reachable, nil)
-		s.admit(ctx, entries, neighbors, ts, samples, v, e, reachedVerdict("the redundancy floor", samples[e.IA]))
+		for _, e := range s.preferred(v, reachable, nil) {
+			if s.activate(ctx, entries, neighbors, ts, samples, v, e, reachedVerdict("the redundancy floor", samples[e.IA])) {
+				break
+			}
+		}
 		return
 	}
 
 	// A stranded tier: its fastest reachable member, at once — the fastest
-	// the clustering allows, else the fastest. The fastest candidate
-	// overall that a stranded tier holds is that member, for the ranking is
-	// global.
+	// the clustering allows, else the fastest, and the next where one's
+	// activation fails. The fastest candidate overall that a stranded tier
+	// holds is that member, for the ranking is global.
 	stranded := func(e target) bool {
 		t := tierOf(ts, e.IA)
 		return t != nil && t.stranded
 	}
 	if slices.ContainsFunc(reachable, stranded) {
-		e := s.preferAllowed(v, reachable, stranded)
-		s.admit(ctx, entries, neighbors, ts, samples, v, e, reachedVerdict("its stranded tier", samples[e.IA]))
+		for _, e := range s.preferred(v, reachable, stranded) {
+			if s.activate(ctx, entries, neighbors, ts, samples, v, e, reachedVerdict("its stranded tier", samples[e.IA])) {
+				break
+			}
+		}
 		return
 	}
 
-	// The priced cases, among the candidates the clustering allows — a
-	// second route for a single-route tier first, redundancy purchased at a
-	// bounded latency price, held for the pair's drawn windows, then any
-	// beaten price — the fastest winner either way.
-	for _, e := range reachable {
-		t := tierOf(ts, e.IA)
-		if t == nil || !s.allowed(v, e.IA) || !s.promotions[e.IA].secondHeld {
-			continue
-		}
-		s.admit(ctx, entries, neighbors, ts, samples, v, e, secondRouteVerdict(t, samples[e.IA]))
+	if s.promoteProposed(ctx, entries, neighbors, reachable, samples, ts, v) {
 		return
 	}
-	// The beaten prices: the fastest candidate whose direct side beats its
-	// price and that waits on no other node's change is announced, and
-	// promoted at a later window once its hold stands — every node reading
-	// the announcement first.
+
+	// The priced cases, among the candidates the clustering allows that no
+	// proposed link reaches — a second route for a single-route tier first,
+	// redundancy purchased at a bounded latency price, held for the pair's
+	// drawn windows, then any beaten price — the fastest winner either way.
+	now := time.Now()
+	priced := func(e target) bool {
+		_, proposed := s.proposals[e.IA]
+		return s.allowed(v, e.IA) && !proposed && (passive[e.IA] != nil || s.backoff.Due(e.IA, now))
+	}
 	for _, e := range reachable {
 		p := s.promotions[e.IA]
-		if !s.allowed(v, e.IA) || p.beaten != evidence.Better {
+		if !priced(e) || !p.secondHeld {
 			continue
 		}
-		if s.coord.waitsToPromote(v, s.cfg.IA, e.IA, samples[e.IA].candidates, time.Now()) {
+		if s.advance(ctx, entries, neighbors, passive, ts, samples, v, e, secondRouteVerdict(p)) {
+			return
+		}
+		break
+	}
+	// The beaten prices: the fastest candidate whose direct side beats its
+	// price and that waits on no other node's change is announced, and at a
+	// later window, once its hold stands, its passive link turned active or
+	// its link proposed — every node reading the announcement first.
+	var announced addr.IA
+	for _, e := range reachable {
+		p := s.promotions[e.IA]
+		if !priced(e) || p.beaten != evidence.Better {
+			continue
+		}
+		if s.coord.waitsToPromote(v, s.cfg.IA, e.IA, samples[e.IA].candidates, now) {
 			slog.Debug("Promotion waits on another node's change", "neighbor", e.IA)
 			continue
 		}
-		beaten := beatenVerdict(samples[e.IA], p.price)
-		if s.coord.promote != e.IA {
+		beaten := beatenVerdict(p)
+		switch {
+		case s.coord.promote != e.IA:
 			s.withdrawPromotion(neighbors, reachable, samples, v, e.IA)
 			s.coord.promote = e.IA
 			s.record(PromotionAnnounced, e.IA.String(), "", "", beaten)
+		case p.beatenHeld && s.advance(ctx, entries, neighbors, passive, ts, samples, v, e, beaten):
 			return
 		}
-		if p.beatenHeld {
-			s.admit(ctx, entries, neighbors, ts, samples, v, e, beaten)
-		}
-		return
+		announced = e.IA
+		break
 	}
-	s.withdrawPromotion(neighbors, reachable, samples, v, 0)
-	s.coord.promote = 0
+	if announced == 0 {
+		s.withdrawPromotion(neighbors, reachable, samples, v, 0)
+		s.coord.promote = 0
+	}
 }
 
-// weighPromotion weighs a candidate's priced cases this window: its direct
-// side against its own offer by the band, and against a single-route tier's
-// offer by the second-route room. A verdict better holds the candidate's
-// promotion — the beaten price's for PromoteWindows windows, the second
-// route's for the pair's drawn windows — on the direct side and the offer
-// it weighed; a window better in neither case releases it. An unmeasured or
-// unclassed candidate weighs nothing.
-func (s *selection) weighPromotion(ia addr.IA, samples map[addr.IA]sample, ts []tier) {
+// advance lands a priced case: a passive link to the candidate turns
+// active, and a candidate the node holds no link to is proposed.
+func (s *selection) advance(
+	ctx context.Context,
+	entries []*links.Link,
+	neighbors, passive map[addr.IA]*links.Link,
+	ts []tier,
+	samples map[addr.IA]sample,
+	v *coordView,
+	e target,
+	why verdict,
+) bool {
+
+	if passive[e.IA] != nil {
+		return s.activate(ctx, entries, neighbors, ts, samples, v, e, why)
+	}
+	return s.propose(ctx, entries, neighbors, ts, samples, v, e, why)
+}
+
+// weighPromotion weighs a candidate's priced cases this window. A candidate
+// the node holds a passive link to is weighed on the link's pairs: the
+// link's estimate against the route's, over the pairs, its own price by the
+// band and, for a single-route tier, the ceiling the second-route room
+// leaves above that price; where no route but the link reaches it, the
+// link's echoes against its tier's price. A candidate the node holds no
+// link to is weighed on its binding requests: its direct side against its
+// own offer by the band, and against a single-route tier's ceiling. A
+// verdict better holds the candidate's promotion — the beaten price's for
+// PromoteWindows windows, the second route's for the pair's drawn windows,
+// but a proposed link's for PromoteWindows, its stagger run before its
+// proposal — on the two estimates; a window better in neither case
+// releases it. An unmeasured or unclassed candidate weighs nothing, nor one
+// whose link drains.
+func (s *selection) weighPromotion(ia addr.IA, passive map[addr.IA]*links.Link, samples map[addr.IA]sample, ts []tier) {
 	sm, t := samples[ia], tierOf(ts, ia)
 	var p promotion
-	second := evidence.Undecided
-	if sm.direct > 0 && t != nil {
-		p.beaten, p.price = t.beats(ia, sm.bounds)
-		second = t.secondRoute(sm.bounds)
-	}
 	defer func() { s.promotions[ia] = p }()
-	if p.beaten != evidence.Better && second != evidence.Better {
+	if sm.direct == 0 || t == nil || passive[ia] != nil && passive[ia].Mode == links.ModeDraining {
 		delete(s.promotionHolds, ia)
 		return
 	}
-	price := p.price
-	if price.Answered == 0 {
-		price = t.offer
+	pr, paired := s.pairs[ia]
+	p.paired = paired
+	var held evidence.Estimate
+	switch {
+	case paired && !pr.unrouted:
+		p.direct, p.price = pr.estimates(time.Now())
+		p.beaten, p.ceiling = byBand(p.direct, p.price), secondRouteCeiling(p.price)
+		if t.routes == 1 {
+			p.second = compare(p.direct, p.ceiling, 0)
+		}
+		held = p.price
+	default:
+		p.direct = sm.bounds
+		p.beaten, p.price = t.beats(ia, sm.bounds)
+		p.second, p.ceiling = t.secondRoute(sm.bounds), secondRouteCeiling(t.offer)
+		held = p.price
+		if held.Answered == 0 {
+			held = t.offer
+		}
+	}
+	if p.beaten != evidence.Better && p.second != evidence.Better {
+		delete(s.promotionHolds, ia)
+		return
 	}
 	h := hold(&s.promotionHolds, ia)
 	if p.beaten == evidence.Better {
-		p.beatenHeld = h.Stands(ia.String(), sm.bounds, price, windowsOf(PromoteWindows-1), s.clock())
+		p.beatenHeld = h.Stands(ia.String(), p.direct, held, windowsOf(PromoteWindows-1), s.clock())
 	}
-	if second == evidence.Better {
-		p.secondHeld = h.Stands(ia.String(), sm.bounds, price, windowsOf(promoteWindows(s.cfg.IA, ia)-1), s.clock())
+	if p.second == evidence.Better {
+		windows := promoteWindows(s.cfg.IA, ia)
+		if _, proposed := s.proposals[ia]; proposed {
+			windows = PromoteWindows
+		}
+		p.secondHeld = h.Stands(ia.String(), p.direct, held, windowsOf(windows-1), s.clock())
 	}
 }
 
@@ -1370,7 +1486,8 @@ func windowsOf(n int) time.Duration {
 // announced, for one of next or for none, beside what ended it: its peer no
 // longer a reachable candidate, its link no longer allowed, its price no
 // longer beaten, a wait on another node's change, or a faster candidate. A
-// promotion that landed, its peer now a neighbor, ends without a record.
+// promotion that landed, its peer now a neighbor or its link proposed, ends
+// without a record.
 func (s *selection) withdrawPromotion(
 	neighbors map[addr.IA]*links.Link,
 	reachable []target,
@@ -1384,6 +1501,9 @@ func (s *selection) withdrawPromotion(
 		return
 	}
 	if _, ok := neighbors[old]; ok {
+		return
+	}
+	if _, ok := s.proposals[old]; ok {
 		return
 	}
 	var why string
@@ -1420,23 +1540,20 @@ func (s *selection) reserved(v *coordView, samples map[addr.IA]sample) map[addr.
 	return out
 }
 
-// preferAllowed returns the first candidate that takes, among those the
-// clustering allows, else among all; nil takes every candidate. The
-// candidates are ranked and at least one takes.
-func (s *selection) preferAllowed(v *coordView, ranked []target, takes func(target) bool) target {
-	first := -1
-	for i, e := range ranked {
-		if takes != nil && !takes(e) {
-			continue
-		}
-		if s.allowed(v, e.IA) {
-			return e
-		}
-		if first < 0 {
-			first = i
+// preferred returns the candidates that take, those the clustering allows
+// first, each in rank order; nil takes every candidate.
+func (s *selection) preferred(v *coordView, ranked []target, takes func(target) bool) []target {
+	var allowed, others []target
+	for _, e := range ranked {
+		switch {
+		case takes != nil && !takes(e):
+		case s.allowed(v, e.IA):
+			allowed = append(allowed, e)
+		default:
+			others = append(others, e)
 		}
 	}
-	return ranked[first]
+	return append(allowed, others...)
 }
 
 // judge reads an up link's useless test, the neighbor's direct side given:
@@ -1479,54 +1596,14 @@ func promoteWindows(self, peer addr.IA) int {
 	return PromoteWindows + int(binary.BigEndian.Uint64(sum[:8])%uint64(PromoteJitter+1))
 }
 
-// admit lands a promotion, evicting at the cap first: the victim is the
-// neighbor qualifying against what the candidate's direct round trip gains
-// on its price, whose exclusion moves its tier's price least, and none
-// qualifying means no promotion: the cap bounds the set at every instant.
-// The cap counts the named live entries, as the acceptor's does, so a
-// candidate in flight holds its place — the candidate's own included: an
-// establishment its far end has not answered yet evicts nothing more when
-// it runs again. A promotion that lands is recorded beside its verdict.
-func (s *selection) admit(
-	ctx context.Context,
-	entries []*links.Link,
-	neighbors map[addr.IA]*links.Link,
-	ts []tier,
-	samples map[addr.IA]sample,
-	v *coordView,
-	e target,
-	admitted verdict,
-) {
-
-	cap := s.cfg.MaxLinks
-	if cap == 0 {
-		cap = MaxNeighbors
-	}
-	if namedLive(entries) >= cap && !liveNeighbor(entries, e.IA) {
-		gain := tierOf(ts, e.IA).gain(e.IA, samples[e.IA].bounds)
-		victim := s.evict(neighbors, ts, samples, v, gain)
-		if victim == nil {
-			return
-		}
-		up := s.linkUp(victim.IfID)
-		if !s.retire(ctx, victim, evictedVerdict(e, admitted, victim, ts)) {
-			return
-		}
-		s.upLeft = s.upLeft || up
-	}
-	if l := s.establish(ctx, e, admitted.why); l != nil {
-		s.record(LinkPromoted, e.IA.String(), "", linkName(l.IfID), admitted)
-	}
-}
-
 // evict returns the cap's victim among the qualifying neighbors: a down
 // link whose down count reached DemoteWindows, at no harm, and, while up
 // links exceed the floor, an up link this window decides yields to a
 // candidate gaining gain on its price — one that would not earn its place
 // today, one whose every saving the gain beats by the band, and one the
 // clustering does not allow that the clustering's test judges useless —
-// unless the window keeps it as the node's last reflector, or load reaches
-// it.
+// unless load reaches it. The victim drains, so a last reflector stays a
+// passive one.
 // The victim is the one whose exclusion moves its tier's price least, ties
 // to the slower direct sample. Nil when none qualifies — no promotion
 // happens and the cap stands, so displacement cannot evict a link the
@@ -1554,7 +1631,7 @@ func (s *selection) evict(
 			if up <= NeighborFloor {
 				continue // an up link leaves only while up links exceed the floor
 			}
-			if s.reflectors[ia] || samples[ia].loaded {
+			if samples[ia].loaded {
 				continue
 			}
 			t := tierOf(ts, ia)
@@ -1587,11 +1664,24 @@ func slower(a, b time.Duration) bool {
 
 // count weighs each established link's retirement by the window's
 // evidence. The down count grows in a window whose verdict is down and
-// resets in one whose verdict is up. The useless test's verdict better
-// holds the link's useless retirement for DemoteWindows windows, on the
-// direct side and the survivors; any other window releases the hold, a down
-// one included, which weighs nothing. A link load reaches reads not better.
-func (s *selection) count(v *coordView, neighbors map[addr.IA]*links.Link, samples map[addr.IA]sample, ts []tier) {
+// resets in one whose verdict is up, a passive link's as an active one's.
+// The useless test's verdict better holds an active link's drain for
+// DemoteWindows windows, on the direct side and the survivors; any other
+// window releases the hold, a down one included, which weighs nothing. A
+// link load reaches reads not better.
+func (s *selection) count(
+	v *coordView,
+	neighbors, passive map[addr.IA]*links.Link,
+	samples map[addr.IA]sample,
+	ts []tier,
+) {
+	for ia, l := range passive {
+		st := s.streak(ia)
+		st.down++
+		if s.linkUp(l.IfID) {
+			st.down = 0
+		}
+	}
 	s.useless = make(map[addr.IA]uselessness, len(neighbors))
 	for ia, l := range neighbors {
 		st := s.streak(ia)
@@ -1617,32 +1707,32 @@ func (s *selection) count(v *coordView, neighbors map[addr.IA]*links.Link, sampl
 	}
 }
 
-// prune applies the two retirement rules. A link whose verdict stayed down
-// for DemoteWindows windows retires, with no guard: a down link carries no
-// route and is no redundancy. Then at most one up link retires as useless —
-// none in a window whose eviction took an up link, for each departure
-// changes the routes every other exclusion was measured against — and only
-// while the up links this node dialed exceed the floor. Meanwhile each
-// dialed link a window found useless is announced until a window finds it
-// useful, with the links the routes its last useless window judged it by
-// cross. Of the links announced since an earlier window whose useless hold
-// stands, and whose judgment no other node's announced retirement would
-// undo, the one whose exclusion moves its tier's price least retires, ties
-// to the slower direct sample. A link a peer dialed is the peer's to judge,
-// so the two ends' tiers never disagree over one link: at this end only its
-// verdict or the cap's eviction retires it, and it never counts toward the
-// floor this retirement guards, so a link a node accepted cannot free it to
-// shed a link it dialed for its own floor. The useless test is measured
-// each window and decides only when a route avoiding the link answered, so
-// a cut-critical link never retires as useless; it weighs the prices
-// promotion's priced cases weigh, against the line to keep rather than the
-// line to buy. A link the clustering does not allow is judged by the
-// clustering's test instead, whatever its prices. A link the window keeps as
-// the node's last reflector is neither announced nor retired as useless,
-// and a retirement of it announced before is withdrawn.
+// prune applies the retirement rules. A link whose verdict stayed down for
+// DemoteWindows windows retires, active or passive, with no guard: a down link
+// carries no route and is no redundancy. A passive link the node dialed closes
+// once its span ends, but the directory's last reflector. Then at most one
+// active up link drains as useless — none in a window whose eviction took an
+// up link, for each departure changes the routes every other exclusion was
+// measured against — and only while the active up links this node dialed
+// exceed the floor. Meanwhile each dialed link a window found useless is
+// announced until a window finds it useful, with the links the routes its last
+// useless window judged it by cross. Of the links announced since an earlier
+// window whose useless hold stands, and whose judgment no other node's
+// announced retirement would undo, the one whose exclusion moves its tier's
+// price least drains, ties to the slower direct sample. A link a peer dialed
+// is the peer's to judge, so the two ends' tiers never disagree over one link:
+// at this end only its verdict or the cap's eviction takes it, and it never
+// counts toward the floor this retirement guards, so a link a node accepted
+// cannot free it to shed a link it dialed for its own floor. The useless test
+// is measured each window and decides only when a route avoiding the link
+// answered, so a cut-critical link never drains as useless; it weighs the
+// prices promotion's priced cases weigh, against the line to keep rather than
+// the line to buy. A link the clustering does not allow is judged by the
+// clustering's test instead, whatever its prices.
 func (s *selection) prune(
 	ctx context.Context,
 	entries []*links.Link,
+	passive map[addr.IA]*links.Link,
 	samples map[addr.IA]sample,
 	ts []tier,
 	v *coordView,
@@ -1654,7 +1744,7 @@ func (s *selection) prune(
 			continue
 		}
 		if s.linkUp(l.IfID) {
-			if dialed(l) {
+			if dialed(l) && l.Active() {
 				dialedUp++
 			}
 			continue
@@ -1663,6 +1753,7 @@ func (s *selection) prune(
 			s.retire(ctx, l, verdict{why: "its verdict stayed down"})
 		}
 	}
+	s.close(ctx, passive)
 	if dialedUp <= NeighborFloor {
 		s.withdrawRetirements(entries, nil, "the dialed links stand at the floor")
 		clear(s.coord.retiring)
@@ -1673,14 +1764,7 @@ func (s *selection) prune(
 	var worstHarm, worstDirect time.Duration
 	for _, l := range entries {
 		ia := l.NeighborIA
-		if l.State != links.StateEstablished || !dialed(l) {
-			continue
-		}
-		if s.reflectors[ia] {
-			if _, ok := s.coord.retiring[ia]; ok {
-				s.record(RetirementWithdrawn, ia.String(), "", "", verdict{why: "its link is the node's last reflector"})
-				delete(s.coord.retiring, ia)
-			}
+		if l.State != links.StateEstablished || !l.Active() || !dialed(l) {
 			continue
 		}
 		u := s.useless[ia]
@@ -1723,7 +1807,7 @@ func (s *selection) prune(
 		if !s.allowed(v, ia) {
 			retired = verdict{why: "the clusters link its units elsewhere"}
 		}
-		if s.retire(ctx, worst, retired) {
+		if s.drain(ctx, worst, retired) {
 			s.upLeft = true
 			delete(announced, ia)
 		}
@@ -1733,15 +1817,15 @@ func (s *selection) prune(
 }
 
 // withdrawRetirements records the withdrawal of each retirement the node
-// announced that kept leaves out, beside why it ended; a link retired
-// meanwhile, its entry no longer established, ends without a record.
+// announced that kept leaves out, beside why it ended; a link drained or
+// retired meanwhile, its entry no longer active, ends without a record.
 func (s *selection) withdrawRetirements(entries []*links.Link, kept map[addr.IA]ownRetirement, why string) {
 	for _, ia := range slices.Sorted(maps.Keys(s.coord.retiring)) {
 		if _, ok := kept[ia]; ok {
 			continue
 		}
 		if !slices.ContainsFunc(entries, func(l *links.Link) bool {
-			return l.NeighborIA == ia && l.State == links.StateEstablished
+			return l.NeighborIA == ia && l.State == links.StateEstablished && l.Active()
 		}) {
 			continue
 		}
@@ -1845,7 +1929,7 @@ func (s *selection) retire(ctx context.Context, l *links.Link, v verdict) bool {
 // its remote — seeded by an earlier window or the joiner's own dial — skips
 // the exchange: the seed taught both sides already. It returns the entry it
 // seeded; nil where no seed landed.
-func (s *selection) establishLink(ctx context.Context, e target, why string) *links.Link {
+func (s *selection) establishLink(ctx context.Context, e target, why string, mode links.Mode) *links.Link {
 	entry, err := s.ownEntry(ctx, e)
 	if err != nil {
 		slog.Error("Recording the local side of a promoted candidate",
@@ -1866,7 +1950,7 @@ func (s *selection) establishLink(ctx context.Context, e target, why string) *li
 	delete(s.failed, e.IA)
 	slog.Debug("Link seeded", "neighbor", e.IA, "why", why, "punched", punched,
 		"interface", entry.IfID, "local", entry.Local, "remote", entry.Remote)
-	s.confirm(ctx, e, entry, why)
+	s.confirm(ctx, e, entry, why, mode)
 	return entry
 }
 
@@ -1955,19 +2039,20 @@ func (s *selection) lastReflectors(entries []*links.Link, view bus.Directory) ma
 // is the peer's link socket and not a transit's address. The destination is
 // the peer's control service: the receiving AS's own resolution names the
 // endpoint, so the dial names no host of the peer it could spell wrong. The
-// generation serves the seeded entry once the store write's signal has
-// swapped it in, so the dial retries inside the establishment's bound; a
-// confirm that never lands leaves the candidate to the window, the next
-// window's promotion re-running it.
+// request asks the peer to hold the link in the mode. The generation serves
+// the seeded entry once the store write's signal has swapped it in, so the
+// dial retries inside the establishment's bound; a confirm that never lands
+// leaves the candidate to the window, the next window's promotion
+// re-running it.
 func (s *selection) confirm(
-	ctx context.Context, e target, entry *links.Link, why string,
+	ctx context.Context, e target, entry *links.Link, why string, mode links.Mode,
 ) bool {
 
 	rpcCtx, cancel := context.WithTimeout(ctx, EstablishTimeout)
 	defer cancel()
 	peer := &scion.Addr{IA: e.IA, Service: addr.SvcCS}
 	for {
-		reply, err := s.cfg.Link.Link(rpcCtx, peer, entry)
+		reply, err := s.cfg.Link.Link(rpcCtx, peer, entry, mode)
 		if err == nil {
 			return s.landConfirm(rpcCtx, e.IA, entry, reply, e.ControlAddr.Addr(), why)
 		}
@@ -1985,7 +2070,8 @@ func (s *selection) confirm(
 // observes the acceptor at — the reply rode that link, the authenticated
 // channel proving who sent it — else the acceptor's claimed link address
 // under the claim rule, beside the established state, the requester's
-// answer to the possession the acceptor just recorded.
+// answer to the possession the acceptor just recorded, and the mode the
+// acceptor holds the link in.
 func (s *selection) landConfirm(
 	ctx context.Context,
 	ia addr.IA,
@@ -2004,12 +2090,13 @@ func (s *selection) landConfirm(
 		recordedLinkAddr(remote, netip.AddrPortFrom(published, remote.Port())))
 	entry.RemoteIfID = uint16(reply.IfId)
 	entry.State = links.StateEstablished
+	entry.Mode = links.Mode(reply.Mode)
 	if err := s.cfg.Store.Update(ctx, entry); err != nil {
 		slog.Error("Establishing a link", "neighbor", ia, "err", err)
 		return false
 	}
 	slog.Info("Link established", "neighbor", ia, "why", why,
-		"interface", entry.IfID, "local", entry.Local, "remote", entry.Remote)
+		"interface", entry.IfID, "local", entry.Local, "remote", entry.Remote, "mode", entry.Mode)
 	return true
 }
 

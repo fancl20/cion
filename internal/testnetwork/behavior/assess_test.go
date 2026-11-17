@@ -306,7 +306,9 @@ type iface struct {
 }
 
 // formed holds a network's formed links: each interface established and up
-// with the node it leads to, and the pairs whose link is up at both ends.
+// with the node it leads to, active or passive, for the data plane forwards
+// over both, and the pairs whose link is active and up at both ends, the
+// links the paths cross.
 type formed struct {
 	up    map[iface]int
 	edges map[[2]int]bool
@@ -333,7 +335,9 @@ func formedLinks(t *testing.T, n *network) formed {
 				continue
 			}
 			f.up[iface{i, l.IfID}] = j
-			directed[[2]int{i, j}] = true
+			if l.Active() {
+				directed[[2]int{i, j}] = true
+			}
 		}
 	}
 	for ends := range directed {

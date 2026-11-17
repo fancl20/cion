@@ -121,8 +121,8 @@ type Peer struct {
 	// probes give no bound.
 	RttLowUs  uint32 `protobuf:"varint,7,opt,name=rtt_low_us,json=rttLowUs,proto3" json:"rtt_low_us,omitempty"`
 	RttHighUs uint32 `protobuf:"varint,8,opt,name=rtt_high_us,json=rttHighUs,proto3" json:"rtt_high_us,omitempty"`
-	// if_id is the node's interface of its established link to the peer
-	// whose verdict is up, zero for none.
+	// if_id is the node's interface of its active link to the peer whose
+	// verdict is up, zero for none: a passive link carries no route.
 	IfId uint32 `protobuf:"varint,3,opt,name=if_id,json=ifId,proto3" json:"if_id,omitempty"`
 	// promoting reports that the node announced establishing a link to the
 	// peer.

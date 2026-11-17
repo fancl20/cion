@@ -1,16 +1,16 @@
-// Package congestiontest is the congestion module's contract suite: what
-// every method keeps. A fresh policy brakes no link; a link whose echoes
-// come back at their least is not braked, however much it writes; a link
-// whose egress queue is empty marks nothing, whatever it owed before; a link
-// that writes calls for echoes across it; a link's last echo is the latest
-// reply to its echoes or request of the neighbor's; a link is throttled from
-// a write its rate held data back until it writes a while without one, its
-// throttle ending at the last such write; and the data plane's processors
-// and senders, the loop that hands the policy its echoes' outcomes, the
-// responder, and the BFD sessions may call the methods at once. When a
-// method brakes a link, how far, how many replies it marks, how often it
-// calls for echoes, and how long a throttle outlasts its last write that
-// held data back are its own tests'.
+// Package congestiontest is the congestion module's contract suite: what every
+// method keeps. A fresh policy brakes no link; a link whose echoes come back at
+// their least is not braked, however much it writes; a link whose egress queue
+// is empty marks nothing, whatever it owed before; a link that writes calls for
+// echoes across it; a link's last echo is the latest reply to its echoes or
+// request of the neighbor's; a link is throttled from a write its rate held
+// data back until it writes a while without one, its throttle ending at the
+// last such write; the node runs hot for the reading span after any link's
+// write that held data back; and the data plane's processors and senders, the
+// loop that hands the policy its echoes' outcomes, the responder, and the BFD
+// sessions may call the methods at once. When a method brakes a link, how far,
+// how many replies it marks, how often it calls for echoes, and how long a
+// throttle outlasts its last write that held data back are its own tests'.
 package congestiontest
 
 import (
@@ -21,6 +21,7 @@ import (
 
 	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
+	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 )
 
@@ -222,6 +223,31 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 		})
 	})
 
+	t.Run("the node runs hot for the reading span after a write that held data back", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newPolicy(newEchoes().call, new(bus.Topic[bus.LinkThrottles]))
+			if p.Hot(time.Now()) {
+				t.Fatal("a fresh policy runs hot")
+			}
+			p.Wrote(1, 10, 10*packetSize, false)
+			if p.Hot(time.Now()) {
+				t.Fatal("hot after a write that held nothing back")
+			}
+			time.Sleep(tick)
+			held := time.Now()
+			p.Wrote(2, 10, 10*packetSize, true)
+			if !p.Hot(held) {
+				t.Fatal("not hot at a write that held data back")
+			}
+			if !p.Hot(held.Add(scion.ReadingSpan - time.Nanosecond)) {
+				t.Error("not hot within the reading span of a write that held data back")
+			}
+			if p.Hot(held.Add(scion.ReadingSpan)) {
+				t.Error("hot a reading span after the last write that held data back")
+			}
+		})
+	})
+
 	t.Run("the methods may be called at once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			throttles := new(bus.Topic[bus.LinkThrottles])
@@ -268,6 +294,7 @@ func Run(t *testing.T, newPolicy NewPolicy) {
 						time.Sleep(tick)
 						p.Requested(l.ifID, time.Now())
 						p.Echoed(l.ifID)
+						p.Hot(time.Now())
 						throttles.Latest().Throttled(l.ifID, time.Now())
 					}
 				})

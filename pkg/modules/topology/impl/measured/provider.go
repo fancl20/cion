@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,10 @@ type Config struct {
 	// band probes construct through, and the founding core's domain
 	// resolves through; the zero value is the kernel's.
 	Sockets underlay.Sockets
+	// Crossed returns when a data packet last crossed the link of an
+	// interface, either way, as the data plane records it: the traffic
+	// that proves a proposed link. Nil proves none by its traffic.
+	Crossed func(ifID uint16) time.Time
 
 	// Pacing shortens the loops' periods; zero values keep the production
 	// constants. The daemon never sets it — the integration tests do.
@@ -531,7 +536,7 @@ func (z *Provider) assemble() error {
 		IA:          z.env.IA,
 		MinInterval: z.cfg.Pacing.RendezvousRate,
 		Store:       z.env.Store,
-		MaxLinks:    MaxNeighbors,
+		MaxPassive:  PassiveBound,
 		LinkHost:    z.cfg.ControlHost,
 		Sockets:     z.cfg.Sockets,
 	})
@@ -559,6 +564,7 @@ func (z *Provider) assemble() error {
 	z.links = &LinkService{
 		Store:       z.env.Store,
 		MaxLinks:    MaxNeighbors,
+		MaxPassive:  PassiveBound,
 		LinkHost:    z.cfg.ControlHost,
 		MinInterval: z.cfg.Pacing.RendezvousRate,
 		Sockets:     z.cfg.Sockets,
@@ -654,35 +660,54 @@ func (z *Provider) Run(ctx context.Context) {
 var errNoReflector = errors.New("no neighbor whose link of the directory is up reports itself dialable")
 
 // reflector returns a rendezvous address of a neighbor in the directory the
-// ID names whose link there is up and whose own report says it answers
-// there: a node the directory's peers reach as the punch's target does,
-// whose acceptor echoes a socket's reflexive address as those peers see it.
+// ID names whose link there is up, active or passive, and whose own report
+// says it answers there: a node the directory's peers reach as the punch's
+// target does, whose acceptor echoes a socket's reflexive address as those
+// peers see it. Of several, the one with the least round trip the
+// selection last reported there.
 func (z *Provider) reflector(ctx context.Context, id bus.DirectoryID) (netip.AddrPort, error) {
 	entries, err := z.env.Store.All(ctx)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("reading the link store: %w", err)
 	}
+	z.reportMtx.Lock()
+	rtts := make(map[addr.IA]time.Duration)
+	for _, r := range z.reports[id] {
+		rtts[r.IA] = r.RTT
+	}
+	z.reportMtx.Unlock()
 	state := z.linkState.Latest()
-	if ap, ok := pickReflector(entries, state.Up, z.directoryState.Latest(), id); ok {
+	if ap, ok := pickReflector(entries, state.Up, z.directoryState.Latest(), id, rtts); ok {
 		return ap, nil
 	}
 	return netip.AddrPort{}, errNoReflector
 }
 
-// pickReflector returns the first answering rendezvous address of the first
-// reflector the node holds in the directory the ID names.
+// pickReflector returns the first answering rendezvous address of the
+// reflector the node holds in the directory the ID names with the least
+// round trip rtts holds, one it holds none of last, ties in the directory's
+// order.
 func pickReflector(
-	entries []*links.Link, linkUp func(ifID uint16) bool, view bus.Directory, id bus.DirectoryID,
+	entries []*links.Link,
+	linkUp func(ifID uint16) bool,
+	view bus.Directory,
+	id bus.DirectoryID,
+	rtts map[addr.IA]time.Duration,
 ) (netip.AddrPort, bool) {
 
+	var best netip.AddrPort
+	var bestRTT time.Duration
+	found := false
 	for _, e := range reflectors(entries, linkUp, view, id) {
-		for _, a := range e.Addresses {
-			if !a.Reach.RendezvousUnanswered {
-				return a.RendezvousAddr, true
-			}
+		i := slices.IndexFunc(e.Addresses, func(a bus.Address) bool { return !a.Reach.RendezvousUnanswered })
+		if i < 0 {
+			continue
+		}
+		if rtt := rtts[e.IA]; !found || slower(bestRTT, rtt) {
+			best, bestRTT, found = e.Addresses[i].RendezvousAddr, rtt, true
 		}
 	}
-	return netip.AddrPort{}, false
+	return best, found
 }
 
 // reflectors returns, in the directory's order, the entries of the nodes
@@ -761,6 +786,7 @@ func (z *Provider) selectionConfig() SelectionConfig {
 		Paths:       z.env.Paths,
 		Requests:    z.env.Bus.PathRequests(),
 		Throttles:   z.env.Bus.Throttles(),
+		Crossed:     z.cfg.Crossed,
 		Conn:        z.probeConn,
 		ControlHost: z.cfg.ControlHost,
 		LinkHost:    z.cfg.ControlHost,
@@ -794,10 +820,10 @@ func (z *Provider) cluster() addr.IA {
 }
 
 // peers returns the node's reports in the directory the ID names, each
-// naming the node's established link to the peer whose verdict is up — the
+// naming the node's active link to the peer whose verdict is up — the
 // lowest interface where several reach it — as the link state stands at
 // the signing, so a link's gain or loss travels before the selection's next
-// window.
+// window. A passive link carries no route, so no report names one.
 func (z *Provider) peers(id bus.DirectoryID) []*nodev1.Peer {
 	z.reportMtx.Lock()
 	reports := z.reports[id]
@@ -805,7 +831,7 @@ func (z *Provider) peers(id bus.DirectoryID) []*nodev1.Peer {
 	state := z.linkState.Latest()
 	linked := make(map[addr.IA]uint16)
 	for ifID, ia := range state.Usable() {
-		if cur, ok := linked[ia]; state.Established(ifID) && (!ok || ifID < cur) {
+		if cur, ok := linked[ia]; state.Active(ifID) && (!ok || ifID < cur) {
 			linked[ia] = ifID
 		}
 	}
@@ -1086,13 +1112,22 @@ func (z *Provider) runConfirmPass(ctx context.Context) {
 // path — the peer's control service addressed by it, the dial naming the
 // entry's own interface so the link's verdict gates nothing — and lands the
 // reply's side: the address the link observes the peer at, else the peer's
-// recorded addresses under the claim rule, and the established state a
-// candidate was waiting on.
+// recorded addresses under the claim rule, the established state a
+// candidate was waiting on, and the mode the peer holds the link in, so a
+// restart finds both ends in one mode. The request asks for the mode an
+// established entry holds; for a candidate — a joiner's seed, a revived
+// entry — it asks for the link active while the node's active up links are
+// fewer than the floor, the floor's activation at once, so a joiner's first
+// links carry the beacons it serves its own joiners from its handshake on.
 func (z *Provider) confirmEntry(ctx context.Context, l *links.Link) bool {
 	rpcCtx, cancel := context.WithTimeout(ctx, EstablishTimeout)
 	defer cancel()
 	peer := &scion.Addr{IA: l.NeighborIA, Service: addr.SvcCS}
-	reply, err := z.linker.Link(rpcCtx, peer, l)
+	mode := l.Mode
+	if l.State == links.StateCandidate && z.belowFloor(ctx) {
+		mode = links.ModeActive
+	}
+	reply, err := z.linker.Link(rpcCtx, peer, l, mode)
 	if err != nil {
 		slog.Debug("The confirm pass did not answer", "neighbor", l.NeighborIA, "err", err)
 		return false
@@ -1106,19 +1141,39 @@ func (z *Provider) confirmEntry(ctx context.Context, l *links.Link) bool {
 	// established entry whose side already matches writes nothing.
 	state := z.linkState.Latest()
 	if recorded := observedOr(state, l.IfID, recordedLinkAddr(remote, claimFallback(l))); recorded != l.Remote ||
-		uint16(reply.IfId) != l.RemoteIfID || l.State != links.StateEstablished {
+		uint16(reply.IfId) != l.RemoteIfID || l.State != links.StateEstablished || links.Mode(reply.Mode) != l.Mode {
 
 		l.Remote = recorded
 		l.RemoteIfID = uint16(reply.IfId)
 		l.State = links.StateEstablished
+		l.Mode = links.Mode(reply.Mode)
 		if err := z.env.Store.Update(ctx, l); err != nil {
 			slog.Error("Recording a confirmed entry", "neighbor", l.NeighborIA, "err", err)
 			return false
 		}
 	}
 	slog.Info("Confirmed a held entry", "neighbor", l.NeighborIA,
-		"local", l.Local, "remote", l.Remote, "interface", l.IfID)
+		"local", l.Local, "remote", l.Remote, "interface", l.IfID, "mode", l.Mode)
 	return true
+}
+
+// belowFloor reports whether the node's active links whose verdicts are up
+// are fewer than NeighborFloor, by the table as it stands; a table it cannot
+// read reports false.
+func (z *Provider) belowFloor(ctx context.Context) bool {
+	entries, err := z.env.Store.All(ctx)
+	if err != nil {
+		slog.Error("Reading the link store", "err", err)
+		return false
+	}
+	state := z.linkState.Latest()
+	up := 0
+	for _, l := range entries {
+		if l.State == links.StateEstablished && l.Active() && state.Up(l.IfID) {
+			up++
+		}
+	}
+	return up < NeighborFloor
 }
 
 // repunch punches a down link again, within the directory the link joins,
@@ -1194,9 +1249,9 @@ func observedOr(state bus.LinkState, ifID uint16, fallback netip.AddrPort) netip
 // revival never doubles a live neighbor. An unnamed entry is re-dialed only
 // when it records the rendezvous address it was seeded with: the entries a
 // joiner's first claim mints on the acceptor name no peer. Either waits
-// while the named live entries fill the cap.
+// while the passive entries fill their bound: a revived entry is passive.
 func revivable(entries []*links.Link, l *links.Link) bool {
-	if namedLive(entries) >= MaxNeighbors {
+	if passiveLinks(entries) >= PassiveBound {
 		return false
 	}
 	if l.NeighborIA.IsZero() {
@@ -1243,13 +1298,14 @@ type linkClient struct {
 
 var _ LinkRequester = (*linkClient)(nil)
 
-// Link asks the peer to admit the entry's link, offering the requester's
-// link address and interface ID beside how it sees the peer on the link —
-// the link's observation, else the entry's locator — and whether the
-// peer's rendezvous port answered at that host, and answers the peer's side
-// of it once it recorded what the reply reports of the node.
+// Link asks the peer to admit the entry's link and to hold it in the mode,
+// offering the requester's link address and interface ID beside how it sees
+// the peer on the link — the link's observation, else the entry's locator —
+// and whether the peer's rendezvous port answered at that host, and answers
+// the peer's side of it, the mode the peer holds it in among them, once it
+// recorded what the reply reports of the node.
 func (c *linkClient) Link(
-	ctx context.Context, peer *scion.Addr, l *links.Link,
+	ctx context.Context, peer *scion.Addr, l *links.Link, mode links.Mode,
 ) (*nodev1.LinkReply, error) {
 
 	theirs := c.links.Latest().Observed(l.IfID)
@@ -1281,9 +1337,13 @@ func (c *linkClient) Link(
 		IfId:               uint32(l.IfID),
 		Observed:           theirs.String(),
 		RendezvousAnswered: c.echo(ctx, netip.AddrPortFrom(theirs.Addr(), RendezvousPort)),
+		Mode:               nodev1.LinkMode(mode),
 	})
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := nodev1.LinkMode_name[int32(reply.Mode)]; !ok {
+		return nil, fmt.Errorf("the peer's reply names an unknown link mode %d", reply.Mode)
 	}
 	mine, err := netip.ParseAddrPort(reply.Observed)
 	if err != nil {

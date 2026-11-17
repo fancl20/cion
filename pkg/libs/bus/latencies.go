@@ -26,3 +26,13 @@ func NewLinkLatencies(m map[uint16]time.Duration) LinkLatencies {
 func (l LinkLatencies) Of(ifID uint16) time.Duration {
 	return l.m[ifID]
 }
+
+// With returns a copy of the latencies holding d as the link's estimate.
+func (l LinkLatencies) With(ifID uint16, d time.Duration) LinkLatencies {
+	m := maps.Clone(l.m)
+	if m == nil {
+		m = make(map[uint16]time.Duration)
+	}
+	m[ifID] = d
+	return NewLinkLatencies(m)
+}

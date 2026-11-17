@@ -165,8 +165,9 @@ func TestFileLinkSetParsing(t *testing.T) {
 }
 
 // TestFileSeedEstablishes checks the initial reconciliation: a named entry
-// is established with its pinned addresses and optional interface ID, the
-// operator vouching with no candidate window and no evidence check.
+// is established and active with its pinned addresses and optional
+// interface ID, the operator vouching with no candidate window, no evidence
+// check, and no exchange of modes.
 func TestFileSeedEstablishes(t *testing.T) {
 	ifID := uint16(7)
 	f := newFileFixture(t,
@@ -180,10 +181,10 @@ func TestFileSeedEstablishes(t *testing.T) {
 		t.Errorf("writes = %d, want one for each of the file's two entries", f.writes)
 	}
 	e := f.entry(t, fileIA)
-	if e == nil || e.State != links.StateEstablished ||
+	if e == nil || e.State != links.StateEstablished || !e.Active() ||
 		e.Local != netip.MustParseAddrPort("192.0.2.7:5001") ||
 		e.Remote != netip.MustParseAddrPort("192.0.2.8:5001") {
-		t.Errorf("the unnamed-ID entry = %+v, want established with the pinned addresses", e)
+		t.Errorf("the unnamed-ID entry = %+v, want established and active with the pinned addresses", e)
 	}
 	if e2 := f.entry(t, fileIA2); e2 == nil || e2.IfID != ifID {
 		t.Errorf("the named-ID entry = %+v, want interface %d", e2, ifID)
@@ -278,6 +279,29 @@ func TestFileReconcileChanges(t *testing.T) {
 	}
 	if old := f.entry(t, fileIA2); old == e2 {
 		t.Error("the reappearing entry reused the retired holdback")
+	}
+}
+
+// TestFileReconcileActivates checks the vouch's mode: an entry the store
+// holds passive at the file's addresses turns active at the next pass, in
+// one write.
+func TestFileReconcileActivates(t *testing.T) {
+	f := newFileFixture(t,
+		Entry{IA: fileIA.String(), Local: "192.0.2.7:5001", Remote: "192.0.2.8:5001"})
+	if err := f.Seed(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e := f.entry(t, fileIA)
+	e.Mode = links.ModeDormant
+	if err := f.store.Update(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	written := f.writes
+	if err := f.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.entry(t, fileIA); !e.Active() || f.writes != written+1 {
+		t.Errorf("the passive entry is %v after %d writes, want active after one", e.Mode, f.writes-written)
 	}
 }
 

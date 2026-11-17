@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/scionproto/scion/pkg/addr"
 
@@ -23,6 +24,7 @@ import (
 var (
 	linkIA  = addr.MustIAFrom(20, 0xfd0000000031)
 	linkIA2 = addr.MustIAFrom(20, 0xfd0000000032)
+	linkIA3 = addr.MustIAFrom(20, 0xfd0000000033)
 )
 
 // acceptorSeen is where the tests' requesters see the acceptor.
@@ -35,6 +37,7 @@ func newLinkService(t *testing.T, mutate func(*LinkService)) *LinkService {
 	svc := &LinkService{
 		Store:       memory.New(),
 		MaxLinks:    8,
+		MaxPassive:  16,
 		LinkHost:    netip.MustParseAddr("127.0.0.1"),
 		MinInterval: time.Second,
 		Echo:        func(context.Context, netip.AddrPort) bool { return true },
@@ -240,9 +243,9 @@ func TestLinkServiceAdmits(t *testing.T) {
 	})
 }
 
-// TestLinkServiceRefusals checks the admission policy: a channel that
-// verified no chain serves no identity, and so does a request past the link
-// cap refuse — while a returning neighbor never is.
+// TestLinkServiceRefusals checks the admission policy: a request over a
+// channel that verified no chain, a new peer's past the passive bound, and
+// a malformed one are refused — while a returning neighbor never is.
 func TestLinkServiceRefusals(t *testing.T) {
 	// No authenticated peer.
 	svc := newLinkService(t, nil)
@@ -250,9 +253,9 @@ func TestLinkServiceRefusals(t *testing.T) {
 		t.Error("a request without an authenticated ISD-AS was admitted")
 	}
 
-	// The link cap.
+	// The passive bound, which a new peer's link counts against.
 	svc = newLinkService(t, func(s *LinkService) {
-		s.MaxLinks = 1
+		s.MaxPassive = 1
 	})
 	if err := svc.Store.Insert(context.Background(), &links.Link{
 		NeighborIA: linkIA2,
@@ -263,26 +266,32 @@ func TestLinkServiceRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := linkRequest(context.Background(), svc, linkIA, "127.0.0.1:4242", 1); err == nil {
-		t.Error("a request past the link cap was admitted")
+		t.Error("a request past the passive bound was admitted")
 	}
-	// A returning neighbor is never blocked by the cap.
+	// A returning neighbor is never blocked by the bound.
 	if _, err := linkRequest(context.Background(), svc, linkIA2, "127.0.0.1:4243", 2); err != nil {
 		t.Errorf("a returning neighbor was refused at the cap: %v", err)
 	}
 
-	// A malformed address and an out-of-range interface ID.
-	svc = newLinkService(t, nil)
-	if _, err := linkRequest(context.Background(), svc, linkIA, "not-an-address", 1); err == nil {
-		t.Error("a request with a malformed address was admitted")
+	// A malformed address, an out-of-range interface ID, a malformed
+	// observation, and an unknown mode, each past the rate cap.
+	svc = newLinkService(t, func(s *LinkService) { s.MinInterval = time.Nanosecond })
+	if _, err := linkRequest(context.Background(), svc, linkIA, "not-an-address", 1); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("a request with a malformed address = %v, want an invalid argument", err)
 	}
-	if _, err := linkRequest(context.Background(), svc, linkIA, "127.0.0.1:4242", 1<<20); err == nil {
-		t.Error("a request with an out-of-range interface ID was admitted")
+	if _, err := linkRequest(context.Background(), svc, linkIA, "127.0.0.1:4242", 1<<20); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("a request with an out-of-range interface ID = %v, want an invalid argument", err)
 	}
 	sctx := context.WithValue(context.Background(), peeria.AuthenticatedIAContextKey(), linkIA)
 	if _, err := svc.Request(sctx, &nodev1.LinkRequest{
 		LocalAddr: "127.0.0.1:4242", IfId: 1, Observed: "nowhere",
-	}); err == nil {
-		t.Error("a request with a malformed observation was admitted")
+	}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("a request with a malformed observation = %v, want an invalid argument", err)
+	}
+	if _, err := svc.Request(sctx, &nodev1.LinkRequest{
+		LocalAddr: "127.0.0.1:4242", IfId: 1, Observed: acceptorSeen, Mode: 4,
+	}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("a request with an unknown mode = %v, want an invalid argument", err)
 	}
 }
 
@@ -466,4 +475,74 @@ func TestLinkServiceConfirmInstallsObservation(t *testing.T) {
 				entry.Remote, observed)
 		}
 	})
+}
+
+// modeRequest requests the link as the peer, its own side the given link
+// address and interface ID, asking the handler to hold it in the mode.
+func modeRequest(svc *LinkService, peer addr.IA, local string, ifID uint32, mode links.Mode) (*nodev1.LinkReply, error) {
+	ctx := context.WithValue(context.Background(), peeria.AuthenticatedIAContextKey(), peer)
+	return svc.Request(ctx, &nodev1.LinkRequest{
+		LocalAddr: local, IfId: ifID, Observed: acceptorSeen, Mode: nodev1.LinkMode(mode),
+	})
+}
+
+// TestLinkServiceModes checks the mode a link request carries: the entry
+// takes a passive mode as asked; an activation is granted while the
+// acceptor's active links are under its cap, or the link is active already,
+// and past the cap the entry keeps its mode, a new peer's admitted dormant;
+// and the reply names the mode the entry holds. A new peer asking for an
+// active link the cap grants is admitted past the passive bound.
+func TestLinkServiceModes(t *testing.T) {
+	svc := newLinkService(t, func(s *LinkService) {
+		s.MaxLinks = 1
+		s.MaxPassive = 1
+		s.MinInterval = time.Nanosecond
+	})
+	const first, second = "127.0.0.1:4242", "127.0.0.1:4243"
+	for _, step := range []struct {
+		what  string
+		peer  addr.IA
+		local string
+		ifID  uint32
+		ask   links.Mode
+		want  links.Mode
+	}{
+		{"a new peer's proposal", linkIA, first, 1, links.ModeProposed, links.ModeProposed},
+		{"an activation under the cap", linkIA, first, 1, links.ModeActive, links.ModeActive},
+		{"an active link's activation at the cap", linkIA, first, 1, links.ModeActive, links.ModeActive},
+		// A second peer, at the cap of one.
+		{"a new peer's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModeDormant},
+		{"a proposal at the cap", linkIA2, second, 2, links.ModeProposed, links.ModeProposed},
+		{"a proposed link's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModeProposed},
+		{"a drain", linkIA, first, 1, links.ModeDraining, links.ModeDraining},
+		{"an activation under the cap again", linkIA2, second, 2, links.ModeActive, links.ModeActive},
+		{"a reservation", linkIA, first, 1, links.ModeDormant, links.ModeDormant},
+	} {
+		reply, err := modeRequest(svc, step.peer, step.local, step.ifID, step.ask)
+		if err != nil {
+			t.Fatalf("%s: %v", step.what, err)
+		}
+		if got, held := links.Mode(reply.Mode), linkEntry(t, svc, step.peer).Mode; got != step.want || held != step.want {
+			t.Errorf("%s answered %v and recorded %v, want %v", step.what, got, held, step.want)
+		}
+	}
+
+	// A third peer, its passive links at the bound and its active ones at
+	// the cap: refused, until the second peer's link retires and frees the
+	// cap's slot, and the third, asking for an active link, is admitted
+	// active past the passive bound the first's link fills.
+	if _, err := modeRequest(svc, linkIA3, "127.0.0.1:4244", 3, links.ModeActive); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Errorf("a new peer at both bounds = %v, want refused", err)
+	}
+	retired := linkEntry(t, svc, linkIA2)
+	retired.State = links.StateRetired
+	if err := svc.Store.Update(context.Background(), retired); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := modeRequest(svc, linkIA3, "127.0.0.1:4244", 3, links.ModeActive); err != nil ||
+		links.Mode(reply.Mode) != links.ModeActive {
+
+		t.Errorf("a new peer asking for an active link under the cap answered %v, %v; want it admitted active",
+			reply, err)
+	}
 }

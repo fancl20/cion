@@ -8,7 +8,9 @@ option go_package = "github.com/fancl20/cion/proto/node/v1;nodev1";
 // riding the control endpoint's authenticated channel: the requester is
 // named by its verified certificate chain, never by a claim. It tells the
 // acceptor how the requester sees it on the link, and whether the
-// acceptor's rendezvous port answered there.
+// acceptor's rendezvous port answered there, and names the mode the
+// requester asks the link to hold: the requester's whole side, so that
+// either end sends the request again to change the link's mode.
 message LinkRequest {
   // local_addr is the requester's link local underlay address, "host:port".
   string local_addr = 1;
@@ -21,12 +23,14 @@ message LinkRequest {
   // rendezvous_answered reports whether the acceptor's rendezvous port
   // answered the requester's binding request at the observed host.
   bool rendezvous_answered = 4;
+  // mode is the mode the requester asks the link to hold.
+  LinkMode mode = 5;
 }
 
 // LinkReply carries the acceptor's side of the link — the address and
 // interface ID the requester sends to — and tells the requester how the
-// acceptor sees it on the link, and whether the requester's rendezvous port
-// answered there.
+// acceptor sees it on the link, whether the requester's rendezvous port
+// answered there, and the mode the link holds.
 message LinkReply {
   // local_addr is the acceptor's link local underlay address, "host:port".
   string local_addr = 1;
@@ -39,6 +43,28 @@ message LinkReply {
   // rendezvous_answered reports whether the requester's rendezvous port
   // answered the acceptor's binding request at the observed host.
   bool rendezvous_answered = 4;
+  // mode is the mode the acceptor holds the link in once it handled the
+  // request, which the requester holds it in too: the one asked for, but
+  // where an activation found the acceptor's active links at its cap, the
+  // mode the link held before, dormant for a new link.
+  LinkMode mode = 5;
+}
+
+// LinkMode is a link's mode, which both ends hold alike: active, carrying
+// beacons and taking a slot of each end's link cap, or one of the passive
+// modes, which carry no beacons but a proposed link's initial beaconing.
+enum LinkMode {
+  // LINK_MODE_DORMANT is a passive link no promotion proposed and no
+  // retirement drained, which carries no paths: the mode a link starts in.
+  LINK_MODE_DORMANT = 0;
+  // LINK_MODE_PROPOSED is a passive link a promotion proposed: each end
+  // sends its initial beaconing over it once.
+  LINK_MODE_PROPOSED = 1;
+  // LINK_MODE_DRAINING is an active link the link policy retired, whose
+  // paths go stale before it closes.
+  LINK_MODE_DRAINING = 2;
+  // LINK_MODE_ACTIVE is a link that carries beacons.
+  LINK_MODE_ACTIVE = 3;
 }
 
 // PunchRequest asks the peer to open its NAT toward the requester for the
@@ -92,13 +118,17 @@ message PunchProbeReply {
 
 // LinkService establishes links bilaterally between nodes that composed
 // paths already reach. The acceptor applies its admission policy — the
-// allowlist, the link-count cap, and the rate cap — records the link on its
-// side, and answers with its own addresses. Each end tells the other the
+// allowlist, the link-count bounds, and the rate cap — records the link on
+// its side, and answers with its own addresses. Each end tells the other the
 // host it sees the other at on the link and whether the other's rendezvous
 // port answered there. A punch opens both sides' NATs first, for a link
-// neither side's published address admits.
+// neither side's published address admits. Every link starts passive;
+// either end requests the link again with the mode it asks for, and both
+// ends hold the mode the reply names.
 service LinkService {
-  // Request admits the caller's link and answers the acceptor's side of it.
+  // Request admits the caller's link, holds it in the mode the caller asks
+  // for as the acceptor's cap allows, and answers the acceptor's side of
+  // it.
   rpc Request(LinkRequest) returns (LinkReply);
   // Punch opens the acceptor's NAT toward the caller for the link the
   // caller establishes, and answers the acceptor's side.

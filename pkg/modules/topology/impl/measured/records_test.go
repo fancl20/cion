@@ -72,15 +72,25 @@ func boundsAt(name string, rtt time.Duration, answered int) weighedAt {
 	return w
 }
 
+// pairsAt returns the weighed estimate a link's steady pairs give, read
+// over the passive span, with the bounds boundsAt gives.
+func pairsAt(name string, rtt time.Duration, answered int) weighedAt {
+	w := boundsAt(name, rtt, answered)
+	w.Span = passiveSpan
+	return w
+}
+
 // TestSelectionRecordsPromotions checks the record of each promotion: the
 // link promoted for each reason, at the interface it took, beside what its
 // decision weighed — the direct side's bounds alone where reaching the peer
-// decides, the price's beside them and the line where a price does — and an
-// announcement before a beaten price's promotion, which landing ends without
-// a withdrawal.
+// decides, the price's beside them and the line where a price does, on the
+// link's pairs — after the record of the link's proposal, on its binding
+// requests' estimates, and an announcement before a beaten price's
+// proposal, which landing ends without a withdrawal.
 func TestSelectionRecordsPromotions(t *testing.T) {
 	ms := time.Millisecond
 	beats := "its direct link beats its own price"
+	second := "a second route for its tier"
 	direct := func(rtt time.Duration) weighedAt { return boundsAt("direct", rtt, scion.BoundSamples) }
 	for _, tc := range []struct {
 		name      string
@@ -123,19 +133,24 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			for _, ia := range []addr.IA{selB, selC} {
 				f.samples[ia].candidates[0].OfferEvidence = steadyAt(18 * ms)
 			}
-			for range promoteWindows(selIA, selB) {
+			for range proposalLead(promoteWindows(selIA, selB)) + PromoteWindows {
 				f.pass(t)
 			}
 			return selB
 		},
 		want: func(promoted string) []recorded {
-			// The tier's ceiling: its 18ms offer, the least of what B's and
-			// C's routes deliver, scaled by the ratio.
-			return []recorded{{Change: LinkPromoted, Subject: selB.String(), To: promoted,
-				Why: "a second route for its tier", Weighed: []weighedAt{
-					direct(22 * ms),
-					boundsAt("ceiling", 22500*time.Microsecond, 2*steadyBounds),
-				}}}
+			// The proposal's ceiling: the tier's 18ms offer, the least of
+			// what B's and C's routes deliver, scaled by the ratio; the
+			// pairs': B's own route's pairs at 18ms, so scaled.
+			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
+			return []recorded{
+				{Change: LinkProposed, Subject: selB.String(), To: promoted, Why: second, Weighed: []weighedAt{
+					direct(22 * ms), boundsAt("ceiling", 22500*time.Microsecond, 2*steadyBounds),
+				}},
+				{Change: LinkPromoted, Subject: selB.String(), To: promoted, Why: second, Weighed: []weighedAt{
+					pairsAt("direct", 22*ms, pairs), pairsAt("ceiling", 22500*time.Microsecond, pairs),
+				}},
+			}
 		},
 	}, {
 		name:      "a beaten price",
@@ -143,19 +158,21 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 		run: func(t *testing.T, f *selFixture) addr.IA {
 			f.candidate(selB, 8*ms, 20*ms)
 			f.candidate(selC, 18*ms, 20*ms)
-			for range PromoteWindows + 1 {
+			for range proposalLead(PromoteWindows) + PromoteWindows + 1 {
 				f.pass(t)
 			}
 			return selB
 		},
 		want: func(promoted string) []recorded {
 			// The band of 8ms and the 20ms price is its floor.
-			price := boundsAt("price", 20*ms, steadyBounds)
+			binding := []weighedAt{direct(8 * ms), boundsAt("price", 20*ms, steadyBounds)}
+			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
 			return []recorded{
-				{Change: PromotionAnnounced, Subject: selB.String(), Why: beats, Line: 2 * ms,
-					Weighed: []weighedAt{direct(8 * ms), price}},
+				{Change: PromotionAnnounced, Subject: selB.String(), Why: beats, Line: 2 * ms, Weighed: binding},
+				{Change: LinkProposed, Subject: selB.String(), To: promoted, Why: beats, Line: 2 * ms,
+					Weighed: binding},
 				{Change: LinkPromoted, Subject: selB.String(), To: promoted, Why: beats, Line: 2 * ms,
-					Weighed: []weighedAt{direct(8 * ms), price}},
+					Weighed: []weighedAt{pairsAt("direct", 8*ms, pairs), pairsAt("price", 20*ms, pairs)}},
 			}
 		},
 	}, {
@@ -166,16 +183,22 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			// 12ms beside its transit's charge.
 			f.carried(selPeer, 10*ms, 12*ms, f.via(t, selA, 0, selA, selPeer))
 			f.candidate(selB, 8*ms, 0)
-			for range PromoteWindows {
+			// Proposed once its announcement's hold stands, its link's
+			// echoes then hold the verdict anew.
+			for range 2 * PromoteWindows {
 				f.pass(t)
 			}
 			return selB
 		},
 		want: func(promoted string) []recorded {
-			// The least of the tier's two read routes.
+			// The least of the tier's two read routes; no route reaches B
+			// to pair its link with, so its link's echoes weigh against
+			// that price.
 			price := boundsAt("price", 16*ms, 2*steadyBounds)
 			return []recorded{
 				{Change: PromotionAnnounced, Subject: selB.String(), Why: beats, Line: 2 * ms,
+					Weighed: []weighedAt{direct(8 * ms), price}},
+				{Change: LinkProposed, Subject: selB.String(), To: promoted, Why: beats, Line: 2 * ms,
 					Weighed: []weighedAt{direct(8 * ms), price}},
 				{Change: LinkPromoted, Subject: selB.String(), To: promoted, Why: beats, Line: 2 * ms,
 					Weighed: []weighedAt{direct(8 * ms), price}},
@@ -191,21 +214,24 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			f.candidate(selD, 185*ms, 200*ms,
 				route(-time.Hour, 0, link(selX), link(selC), link(selD)),
 				measured(route(-time.Hour, 0, link(selE), segment.LinkID{IA: selD, IfID: 2}), 210*ms))
-			for range 15 {
+			for range 14 + proposalLead(PromoteWindows) + PromoteWindows - 1 {
 				f.pass(t)
 			}
 			return selD
 		},
 		want: func(promoted string) []recorded {
-			// The comparison decides once fourteen samples bound the direct
-			// side from above.
+			// The binding requests decide once fourteen samples bound the
+			// direct side from above.
 			line := scion.Band(185*ms, 204*ms)
 			price := boundsAt("price", 204*ms, 2*steadyBounds)
+			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
 			return []recorded{
 				{Change: PromotionAnnounced, Subject: selD.String(), Why: beats, Line: line,
 					Weighed: []weighedAt{boundsAt("direct", 185*ms, 14), price}},
-				{Change: LinkPromoted, Subject: selD.String(), To: promoted, Why: beats, Line: line,
+				{Change: LinkProposed, Subject: selD.String(), To: promoted, Why: beats, Line: line,
 					Weighed: []weighedAt{boundsAt("direct", 185*ms, 15), price}},
+				{Change: LinkPromoted, Subject: selD.String(), To: promoted, Why: beats, Line: line,
+					Weighed: []weighedAt{pairsAt("direct", 185*ms, pairs), pairsAt("price", 204*ms, pairs)}},
 			}
 		},
 	}} {
@@ -220,11 +246,11 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 }
 
 // TestSelectionRecordsRetirements checks the record of each retirement: the
-// link retired by each rule, from its interface, beside what its decision
-// weighed — the eviction the candidate's estimates and its tier's price with
-// and without the link, the useless test the direct side's bounds and the
-// survivors' — and an announcement before a useless retirement, which the
-// retirement ends without a withdrawal.
+// link drained or retired by each rule, from its interface, beside what its
+// decision weighed — the eviction the candidate's estimates and its tier's
+// price with and without the link, the useless test the direct side's
+// bounds and the survivors' — and an announcement before a useless drain,
+// which the drain ends without a withdrawal.
 func TestSelectionRecordsRetirements(t *testing.T) {
 	ms := time.Millisecond
 	useless := "a window found its link useless"
@@ -261,8 +287,9 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 		name: "the cap's eviction",
 		run: func(t *testing.T) *selFixture {
 			f := capFixture(t)
-			f.pass(t)
-			f.pass(t)
+			for range capLead {
+				f.pass(t)
+			}
 			return f
 		},
 		want: func(t *testing.T, f *selFixture) []recorded {
@@ -273,17 +300,17 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 			// without their links: useless from the first window. B's
 			// exclusion leaves the tier's price.
 			beaten := "its direct link beats its own price"
-			direct := boundsAt("direct", 24*ms, scion.BoundSamples)
-			price := boundsAt("price", 44*ms, steadyBounds)
 			tierPrice := func(name string) weighedAt { return boundsAt(name, 16*ms+transitCost, 5*steadyBounds) }
+			pairs := capLead * PairsPerWindow
+			direct, price := pairsAt("direct", 24*ms, pairs), pairsAt("price", 44*ms, pairs)
 			return []recorded{
-				{Change: PromotionAnnounced, Subject: selD.String(), Why: beaten, Line: 2 * scion.TransitPenalty,
-					Weighed: []weighedAt{direct, price}},
 				{Change: RetirementAnnounced, Subject: selB.String(), Why: useless,
 					Weighed: []weighedAt{boundsAt("direct", 36*ms, scion.BoundSamples), tierPrice("survivors")}},
 				{Change: RetirementAnnounced, Subject: selC.String(), Why: useless,
 					Weighed: []weighedAt{boundsAt("direct", 30*ms, scion.BoundSamples), tierPrice("survivors")}},
-				{Change: LinkRetired, Subject: selB.String(), From: linkName(f.ifID(t, selB)),
+				{Change: PromotionAnnounced, Subject: selD.String(), Why: beaten, Line: 2 * scion.TransitPenalty,
+					Weighed: []weighedAt{pairsAt("direct", 24*ms, 2*PairsPerWindow), pairsAt("price", 44*ms, 2*PairsPerWindow)}},
+				{Change: LinkDrained, Subject: selB.String(), From: linkName(f.ifID(t, selB)),
 					Why:     "displaced by the least-harm eviction for " + selD.String(),
 					Weighed: []weighedAt{direct, price, tierPrice("with"), tierPrice("without")}},
 				{Change: LinkPromoted, Subject: selD.String(), To: linkName(f.ifID(t, selD)), Why: beaten,
@@ -328,7 +355,7 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 			return []recorded{
 				{Change: RetirementAnnounced, Subject: selA.String(), Why: useless,
 					Weighed: []weighedAt{direct, crossing, survivors}},
-				{Change: LinkRetired, Subject: selA.String(), From: linkName(f.ifID(t, selA)),
+				{Change: LinkDrained, Subject: selA.String(), From: linkName(f.ifID(t, selA)),
 					Why:     "its tier served no worse without it",
 					Weighed: []weighedAt{direct, crossing, survivors}},
 			}
@@ -349,7 +376,7 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 				{Change: RetirementAnnounced, Subject: selA.String(), Why: useless,
 					Weighed: []weighedAt{boundsAt("direct", 18*ms, scion.BoundSamples),
 						boundsAt("survivors", 10*ms+transitCost, 3*steadyBounds)}},
-				{Change: LinkRetired, Subject: selA.String(), From: linkName(f.ifID(t, selA)),
+				{Change: LinkDrained, Subject: selA.String(), From: linkName(f.ifID(t, selA)),
 					Why: "the clusters link its units elsewhere"},
 			}
 		},
@@ -380,11 +407,11 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 func TestSelectionRecordsWithdrawals(t *testing.T) {
 	ms := time.Millisecond
 	beaten := "its direct link beats its own price"
-	// beating returns the announcement of a candidate's round trip beating
-	// its 20ms price by the band's floor.
+	// beating returns the announcement of a candidate's link beating its
+	// 20ms price by the band's floor, on its first fourteen pairs.
 	beating := func(ia addr.IA, rtt time.Duration) recorded {
 		return recorded{Change: PromotionAnnounced, Subject: ia.String(), Why: beaten, Line: 2 * ms,
-			Weighed: []weighedAt{boundsAt("direct", rtt, scion.BoundSamples), boundsAt("price", 20*ms, steadyBounds)}}
+			Weighed: []weighedAt{pairsAt("direct", rtt, 2*PairsPerWindow), pairsAt("price", 20*ms, 2*PairsPerWindow)}}
 	}
 	// announcedB is the announcement of B's 8ms beating its price.
 	announcedB := beating(selB, 8*ms)
@@ -396,13 +423,17 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 	withdrawn := func(change string, ia addr.IA, why string) recorded {
 		return recorded{Change: change, Subject: ia.String(), Why: why}
 	}
-	// promoting returns a fixture at the floor whose first window announced
-	// B's promotion, the establishments failing.
+	// viaX is a candidate's route through X.
+	viaX := func(ia addr.IA) scion.Candidate { return route(-time.Hour, 0, link(selX), link(ia)) }
+	// promoting returns a fixture at the floor holding a passive link B's
+	// own proposal opened, whose pairs' verdict the second window announced.
 	promoting := func(t *testing.T) *selFixture {
 		f := newSelFixture(t, selPeer, selA)
-		f.sel.establishFn = func(context.Context, target, string) *links.Link { return nil }
 		f.candidate(selB, 8*ms, 20*ms)
-		f.pass(t)
+		f.opened(t, selB, links.ModeDormant)
+		for range pairsLead {
+			f.pass(t)
+		}
 		return f
 	}
 	// retiring returns a fixture above the floor whose first window
@@ -422,6 +453,7 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 		run: func(t *testing.T) *selFixture {
 			f := promoting(t)
 			f.samples[selB] = sm(0)
+			f.down[selB] = true
 			f.pass(t)
 			return f
 		},
@@ -431,9 +463,11 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 		name: "a link the clusters no longer allow",
 		run: func(t *testing.T) *selFixture {
 			f := newSelFixture(t, selPeer, selB)
-			f.sel.establishFn = func(context.Context, target, string) *links.Link { return nil }
 			f.candidate(selA, 5*ms, 20*ms)
-			f.pass(t)
+			f.opened(t, selA, links.ModeDormant)
+			for range pairsLead {
+				f.pass(t)
+			}
 			f.clustered(false)
 			f.pass(t)
 			return f
@@ -446,7 +480,7 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 		name: "a price no longer beaten",
 		run: func(t *testing.T) *selFixture {
 			f := promoting(t)
-			f.carried(selB, 30*ms, 20*ms)
+			f.carried(selB, 30*ms, 20*ms, viaX(selB))
 			f.pass(t)
 			return f
 		},
@@ -470,8 +504,14 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 	}, {
 		name: "a faster candidate",
 		run: func(t *testing.T) *selFixture {
-			f := promoting(t)
+			f := newSelFixture(t, selPeer, selA)
+			f.candidate(selB, 8*ms, 20*ms)
+			f.opened(t, selB, links.ModeDormant)
+			f.pass(t)
+			// D dials its link a window after B dials its own.
 			f.candidate(selD, 5*ms, 20*ms)
+			f.opened(t, selD, links.ModeDormant)
+			f.pass(t)
 			f.pass(t)
 			return f
 		},

@@ -19,6 +19,7 @@ package dataplane
 
 import (
 	"context"
+	"time"
 
 	"github.com/gopacket/gopacket/layers"
 	"github.com/scionproto/scion/pkg/addr"
@@ -90,6 +91,12 @@ type Link interface {
 	EgressFill() float64
 	// EgressCapacity returns how many packets the link's egress queues hold.
 	EgressCapacity() int
+	// Passive reports whether the link is passive: what comes back over it
+	// is marked while the node runs hot. False for the internal link.
+	Passive() bool
+	// Carried records a data packet crossing the link, either way, at now.
+	// The internal link records nothing.
+	Carried(now time.Time)
 }
 
 // UnderlayProvider is a provider of connectivity over some underlay implementation. It owns the

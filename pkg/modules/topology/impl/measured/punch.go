@@ -367,8 +367,8 @@ func (s *LinkService) punchEntry(ctx context.Context, peer addr.IA, remoteIfID u
 		return nil, connect.NewError(connect.CodeInternal, "reading the link store").WithCause(err)
 	}
 	if entry == nil {
-		if live := liveLinks(entries); live >= s.MaxLinks {
-			return nil, connect.Errorf(connect.CodeResourceExhausted, "link cap reached (%d)", live)
+		if passive := passiveLinks(entries); passive >= s.MaxPassive {
+			return nil, connect.Errorf(connect.CodeResourceExhausted, "passive link bound reached (%d)", passive)
 		}
 	}
 	local, err := AllocateLinkAddr(s.Sockets, s.LinkHost, entries)

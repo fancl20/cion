@@ -55,11 +55,21 @@ type selFixture struct {
 	// alive holds the candidates whose rendezvous socket answers the
 	// sweep's probe, keyed by neighbor ISD-AS.
 	alive map[addr.IA]bool
-	// probed holds the peers the last pass measured, and probedAt the
-	// address each was measured at.
+	// probed holds the peers the last pass measured, probedAt the address
+	// each was measured at, and overLink whether over a link it holds.
 	probed      map[addr.IA]bool
 	probedAt    map[addr.IA]netip.AddrPort
-	established []addr.IA // the promoted candidates, in order
+	overLink    map[addr.IA]bool
+	established []addr.IA // the candidates the loop linked, in order
+	// activated and drained hold the links the loop turned active and
+	// passive, in order, refused the peers that refuse an activation,
+	// holding the link in the mode their entry holds — the node's entry's,
+	// but where held names another — silent the peers that answer no link
+	// request, and unreachable the candidates no establishment reaches.
+	activated, drained []addr.IA
+	refused, silent    map[addr.IA]bool
+	held               map[addr.IA]links.Mode
+	unreachable        map[addr.IA]bool
 	// reports holds the last window's reports, by directory, and cluster
 	// the cluster it named.
 	reports map[bus.DirectoryID][]bus.PeerReport
@@ -67,10 +77,27 @@ type selFixture struct {
 	// writes counts the loop's own writes, signaled through its store as
 	// the node's store signals them; the fixture's writes bypass it.
 	writes int
-	// historic reads the direct side from the passes' probes, and unprobed
-	// leaves the routes' estimates as they were made.
-	historic, unprobed bool
-	sel                *selection
+	// historic reads the direct side from the passes' probes.
+	historic bool
+	// carrying holds the peers whose links data crosses each window, which
+	// crossedAt reads as the data plane's record of them.
+	carrying map[addr.IA]bool
+	sel      *selection
+}
+
+// crossedAt returns when data last crossed the interface's link: now where
+// the fixture's peer carries data, else never.
+func (f *selFixture) crossedAt(ifID uint16) time.Time {
+	entries, err := f.store.All(context.Background())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, l := range entries {
+		if l.IfID == ifID && l.Live() && f.carrying[l.NeighborIA] {
+			return time.Now().Add(time.Millisecond)
+		}
+	}
+	return time.Time{}
 }
 
 // steadyDirect returns the direct side's estimates of a steady round trip: a
@@ -136,6 +163,9 @@ func neighborLink(ia addr.IA, state links.State) *links.Link {
 	l := liveLink(ia, uint16(41000+2*(uint64(ia.AS())&0xff)))
 	l.Rendezvous = entryOf(ia).Addresses[0].RendezvousAddr
 	l.State = state
+	if state == links.StateEstablished {
+		l.Mode = links.ModeActive
+	}
 	return l
 }
 
@@ -165,6 +195,12 @@ func newSelFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 		alive:          make(map[addr.IA]bool),
 		probed:         make(map[addr.IA]bool),
 		probedAt:       make(map[addr.IA]netip.AddrPort),
+		overLink:       make(map[addr.IA]bool),
+		refused:        make(map[addr.IA]bool),
+		silent:         make(map[addr.IA]bool),
+		held:           make(map[addr.IA]links.Mode),
+		unreachable:    make(map[addr.IA]bool),
+		carrying:       make(map[addr.IA]bool),
 	}
 	for _, ia := range neighbors {
 		if err := f.store.Insert(context.Background(),
@@ -176,38 +212,52 @@ func newSelFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 		f.directory = append(f.directory, entryOf(ia))
 		f.samples[ia] = f.priced(ia, 10*time.Millisecond, 20*time.Millisecond)
 	}
-	f.sel = &selection{
-		cfg: SelectionConfig{
-			IA:          selIA,
-			Store:       links.Notifying(f.store, func() { f.writes++ }),
-			Window:      time.Hour, // the candidate sweep never retires in these
-			ControlHost: netip.MustParseAddr("127.0.0.1"),
-			Changes:     new(bus.Journal[bus.Change]),
-		},
-		streaks: make(map[addr.IA]*peerStreak),
-		probeFn: func(_ context.Context, e target, _ *links.Link) sample {
-			f.probed[e.IA] = true
-			f.probedAt[e.IA] = e.RendezvousAddr
-			sm := f.samples[e.IA]
-			sm.baseline = f.sel.freshest(sm.candidates)
-			if !f.unprobed {
-				probedNow(sm.candidates)
-			}
-			if !f.historic {
-				sm.reading, sm.bounds = steadyDirect(sm.direct)
-			}
-			return sm
-		},
-		establishFn: func(_ context.Context, e target, _ string) *links.Link {
-			l := neighborLink(e.IA, links.StateEstablished)
-			if err := f.store.Insert(context.Background(), l); err != nil {
-				t.Error(err)
-				return nil
-			}
-			f.established = append(f.established, e.IA)
-			return l
-		},
+	f.sel = newSelection(SelectionConfig{
+		IA:          selIA,
+		Store:       links.Notifying(f.store, func() { f.writes++ }),
+		Window:      time.Hour, // the candidate sweep never retires in these
+		ControlHost: netip.MustParseAddr("127.0.0.1"),
+		Changes:     new(bus.Journal[bus.Change]),
+	})
+	f.sel.streaks = make(map[addr.IA]*peerStreak)
+	f.sel.probeFn = func(_ context.Context, e target, l *links.Link) sample {
+		f.probed[e.IA] = true
+		f.probedAt[e.IA] = e.RendezvousAddr
+		f.overLink[e.IA] = l != nil
+		sm := f.samples[e.IA]
+		sm.baseline = f.sel.freshest(sm.candidates)
+		probedNow(sm.candidates)
+		if !f.historic {
+			sm.reading, sm.bounds = steadyDirect(sm.direct)
+		}
+		return sm
 	}
+	f.sel.establishFn = func(_ context.Context, e target, _ string, mode links.Mode) *links.Link {
+		if f.unreachable[e.IA] {
+			return nil
+		}
+		// A silent peer's seed lands, its link request unanswered: the
+		// entry stays the candidate the confirm waits on.
+		state := links.StateEstablished
+		if f.silent[e.IA] {
+			state = links.StateCandidate
+		}
+		l := neighborLink(e.IA, state)
+		if state == links.StateEstablished {
+			l.Mode = f.grants(e.IA, links.ModeDormant, mode)
+		}
+		if err := f.store.Insert(context.Background(), l); err != nil {
+			t.Error(err)
+			return nil
+		}
+		if state == links.StateEstablished {
+			f.established = append(f.established, e.IA)
+		}
+		return l
+	}
+	f.sel.pairFn = f.pairs
+	f.sel.cfg.Crossed = f.crossedAt
+	f.sel.cfg.Link = fixtureLinker{f}
 	f.sel.cfg.Directory = f.directoryTopic
 	f.sel.cfg.Links = f.links
 	f.sel.cfg.Paths = fixturePaths{f}
@@ -215,6 +265,59 @@ func newSelFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 	f.sel.aliveFn = func(l *links.Link) bool { return f.alive[l.NeighborIA] }
 	f.refresh()
 	return f
+}
+
+// grants answers the mode the peer holds a link in once asked for one,
+// recording each activation: the one asked for, but the mode the peer's
+// entry held where a refusing peer is asked for an activation.
+func (f *selFixture) grants(ia addr.IA, held, asked links.Mode) links.Mode {
+	if asked != links.ModeActive {
+		return asked
+	}
+	if f.refused[ia] {
+		if m, ok := f.held[ia]; ok {
+			return m
+		}
+		return held
+	}
+	f.activated = append(f.activated, ia)
+	return asked
+}
+
+// fixtureLinker is the fixture's link service for the links it holds
+// already: a request again answers the mode the fixture's peer grants,
+// recording each change, and a silent peer answers nothing.
+type fixtureLinker struct{ f *selFixture }
+
+func (l fixtureLinker) Link(_ context.Context, _ *scion.Addr, e *links.Link, mode links.Mode) (*nodev1.LinkReply, error) {
+	if l.f.silent[e.NeighborIA] {
+		return nil, errors.New("the fixture's peer is silent")
+	}
+	if mode != links.ModeActive && e.Active() {
+		l.f.drained = append(l.f.drained, e.NeighborIA)
+	}
+	return &nodev1.LinkReply{Mode: nodev1.LinkMode(l.f.grants(e.NeighborIA, e.Mode, mode))}, nil
+}
+
+// pairs answers a passive link's pairs as the peer's sample has it:
+// PairsPerWindow pairs at its direct round trip over the link and, over its
+// paired route, at the route's offer, else at its cost, now; none where no
+// route serves.
+func (f *selFixture) pairs(l *links.Link, sm sample) (link, route []heard, charge time.Duration) {
+	r := f.sel.pairedRoute(sm.candidates, l.IfID)
+	if r == nil || sm.direct == 0 || r.OfferEvidence.Answered == 0 && r.Cost == nil {
+		return nil, nil, 0
+	}
+	rtt := r.OfferEvidence.Value
+	if r.OfferEvidence.Answered == 0 {
+		rtt = *r.Cost
+	}
+	now := time.Now()
+	for range PairsPerWindow {
+		link = append(link, heard{at: now, rtt: sm.direct})
+		route = append(route, heard{at: now, rtt: rtt})
+	}
+	return link, route, r.Charge()
 }
 
 // fixturePaths answers each enumeration with the routes of the peer's
@@ -306,6 +409,22 @@ func (f *selFixture) hasEntry(t *testing.T, ia addr.IA) bool {
 	return false
 }
 
+// proposalLead is the windows a priced case's proposal adds ahead of its
+// link's pairs' hold: the windows its binding requests hold for, the last
+// one proposing the link, and the pairs' lead.
+func proposalLead(windows int) int { return windows + pairsLead - 1 }
+
+// active reports whether the neighbor's live entry is established and
+// active.
+func (f *selFixture) active(t *testing.T, ia addr.IA) bool {
+	t.Helper()
+	l, err := f.store.ByNeighbor(context.Background(), ia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l != nil && l.State == links.StateEstablished && l.Active()
+}
+
 // priced returns a sample of the direct round trip whose routes carry the
 // price: the first route measured at it, else — none given — the stalest
 // route measured at it, over the peer's own link for a neighbor and through
@@ -390,19 +509,26 @@ func (f *selFixture) ifID(t *testing.T, ia addr.IA) uint16 {
 }
 
 // TestSelectionDeclaresLatency checks the window's declarations: each
-// neighbor's echo round trip halved lands in the latency topic the
-// beaconer's entries read, and a link the next window does not measure
-// declares nothing again.
+// established link's echo round trip halved, active or passive, lands in
+// the latency topic the beaconer's entries read, and a link the next window
+// does not measure declares nothing again. A proposal declares its link's
+// delay at once, from the candidate's direct side, for its initial
+// beaconing carries it.
 func TestSelectionDeclaresLatency(t *testing.T) {
 	f := newSelFixture(t, selPeer)
 	latencies := new(bus.Topic[bus.LinkLatencies])
 	f.sel.cfg.Latencies = latencies
 	ifID := f.ifID(t, selPeer)
+	f.candidate(selA, 12*time.Millisecond, 20*time.Millisecond)
+	f.opened(t, selA, links.ModeDormant)
 
 	f.samples[selPeer] = f.priced(selPeer, 10*time.Millisecond, 20*time.Millisecond)
 	f.pass(t)
 	if got := latencies.Latest().Of(ifID); got != 5*time.Millisecond {
 		t.Errorf("declared one-way delay = %v, want the halved round trip 5ms", got)
+	}
+	if got := latencies.Latest().Of(f.ifID(t, selA)); got != 6*time.Millisecond {
+		t.Errorf("declared one-way delay of the passive link = %v, want the halved round trip 6ms", got)
 	}
 
 	// A window the link goes unanswered declares nothing: the next entries
@@ -411,6 +537,20 @@ func TestSelectionDeclaresLatency(t *testing.T) {
 	f.pass(t)
 	if got := latencies.Latest().Of(ifID); got != 0 {
 		t.Errorf("declared one-way delay past an unanswered window = %v, want 0", got)
+	}
+
+	// B beats its price: the window that proposes its link declares it.
+	g := newSelFixture(t, selPeer, selA) // at the floor
+	g.sel.cfg.Latencies = latencies
+	g.candidate(selB, 8*time.Millisecond, 20*time.Millisecond)
+	for range PromoteWindows {
+		g.pass(t)
+	}
+	if g.entryOfPeer(t, selB).Mode != links.ModeProposed {
+		t.Fatal("B's link was not proposed")
+	}
+	if got := latencies.Latest().Of(g.ifID(t, selB)); got != 4*time.Millisecond {
+		t.Errorf("declared one-way delay of the proposed link = %v, want its direct side halved, 4ms", got)
 	}
 }
 
@@ -652,32 +792,35 @@ func TestPromoteWindows(t *testing.T) {
 
 // TestSelectionPricedPromotion checks the beaten-baseline case: a candidate
 // no route prices, whose direct round trip beats its tier's price by the
-// promotion ratio, is announced in its first window and promoted on the
-// PromoteWindows-th, never before, and a candidate that beats no price never
-// is — however cheap the declarations its unreachable self would price.
+// promotion ratio, is announced in its first window, its link proposed once
+// the announcement's hold stands, and turned active once the link's pairs
+// hold their verdict, never before, and a candidate that beats no price
+// never is — however cheap the declarations its unreachable self would
+// price.
 func TestSelectionPricedPromotion(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA)                        // at the floor
 	f.candidate(selB, 8*time.Millisecond, 20*time.Millisecond)  // beats 0.8 of the 20ms price
 	f.candidate(selC, 18*time.Millisecond, 20*time.Millisecond) // does not
 
-	for range PromoteWindows - 1 {
-		f.pass(t)
-	}
-	if len(f.established) != 0 {
-		t.Fatal("a candidate was promoted short of its windows")
-	}
+	f.pass(t)
 	if r, ok := f.reported(selB); !ok || !r.Promoting {
 		t.Fatalf("the report of %v = %+v, want its promotion announced", selB, r)
 	}
 	if r, _ := f.reported(selC); r.Promoting {
 		t.Errorf("the report announces %v, which beats no price", selC)
 	}
+	for range proposalLead(PromoteWindows) + PromoteWindows - 2 {
+		f.pass(t)
+	}
+	if len(f.activated) != 0 {
+		t.Fatal("a candidate was promoted short of its windows")
+	}
 	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the sustained winner %v", f.established, selB)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the sustained winner %v", f.activated, selB)
 	}
 	if f.hasEntry(t, selC) {
-		t.Error("a candidate that beats no price was promoted")
+		t.Error("a candidate that beats no price was linked")
 	}
 
 	// A candidate that answers no probe is never promoted, however
@@ -693,11 +836,15 @@ func TestSelectionPricedPromotion(t *testing.T) {
 
 // TestSelectionPromotionWaits checks the beaten price's coordination: a
 // candidate another node's lighter announced promotion would serve is
-// neither announced nor promoted while that announcement holds, then is
-// announced, and promoted a window later.
+// neither announced nor proposed while that announcement holds; then its
+// beaten price is announced, and its link proposed a window later.
 func TestSelectionPromotionWaits(t *testing.T) {
-	f := newSelFixture(t, selPeer, selA)                        // at the floor
-	f.candidate(selB, 25*time.Millisecond, 40*time.Millisecond) // beats 0.8 of the 40ms price
+	f := newSelFixture(t, selPeer, selA) // at the floor
+	// B beats 0.8 of the 40ms price; two routes into its tier, apart all
+	// the way, leave no second route to buy.
+	f.candidate(selB, 25*time.Millisecond, 40*time.Millisecond,
+		route(-time.Hour, 0, link(selX), link(selB)),
+		route(-time.Hour, 0, link(selE), segment.LinkID{IA: selB, IfID: 2}))
 	// Peer, linked to the node at 1ms, announces its promotion of B at 5ms:
 	// the path to B over it would cost the node 16ms with Peer's transit,
 	// against the 25ms B measures it at.
@@ -707,17 +854,17 @@ func TestSelectionPromotionWaits(t *testing.T) {
 	for window := 1; window <= runnerUpWindows+1; window++ {
 		f.pass(t)
 		if r, _ := f.reported(selB); r.Promoting || len(f.established) != 0 {
-			t.Fatalf("window %d: B announced or promoted while Peer's announcement holds", window)
+			t.Fatalf("window %d: B announced or proposed while Peer's announcement holds", window)
 		}
 	}
 	f.pass(t)
 	if r, _ := f.reported(selB); !r.Promoting || len(f.established) != 0 {
-		t.Fatalf("once Peer's announcement lapsed: report %+v, established %v; want B announced alone",
+		t.Fatalf("once Peer's announcement lapsed: report %+v, linked %v; want B announced alone",
 			r, f.established)
 	}
 	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("established = %v, want B a window after its announcement", f.established)
+	if !slices.Equal(f.established, []addr.IA{selB}) || f.entryOfPeer(t, selB).Mode != links.ModeProposed {
+		t.Fatalf("linked = %v, want B proposed a window after its announcement", f.established)
 	}
 }
 
@@ -792,21 +939,22 @@ func TestSelectionOwnPricePromotion(t *testing.T) {
 	// C's 6.3ms is within the ratio of the tier's 8ms, short of the floor.
 	f.candidate(selC, 6300*time.Microsecond, 0)
 
-	for range PromoteWindows {
+	for range proposalLead(PromoteWindows) + PromoteWindows {
 		f.pass(t)
 	}
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the candidate its own route detours %v", f.established, selB)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the candidate its own route detours %v", f.activated, selB)
 	}
 	f.pass(t)
 	if f.hasEntry(t, selC) {
-		t.Error("a candidate within the margin floor of its price was promoted")
+		t.Error("a candidate within the margin floor of its price was linked")
 	}
 }
 
 // TestSelectionSingleRoutePromotion checks the redundancy purchase: a
-// single-route tier admits a second member within SecondRouteRatio of the
-// price, on the last of its pair's windows, and rejects one outside it.
+// single-route tier proposes a second member within SecondRouteRatio of the
+// price on the last of its pair's windows, admits it once the link's pairs
+// hold their verdict, and rejects one outside it.
 func TestSelectionSingleRoutePromotion(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA) // at the floor
 	// A slow tier of one member, its single route the clean path to it:
@@ -814,46 +962,68 @@ func TestSelectionSingleRoutePromotion(t *testing.T) {
 	f.candidate(selB, 22*time.Millisecond, 20*time.Millisecond, cand(link(selX)))
 	f.candidate(selC, 26*time.Millisecond, 20*time.Millisecond, cand(link(selX)))
 
-	for range promoteWindows(selIA, selB) - 1 {
+	for range proposalLead(promoteWindows(selIA, selB)) + PromoteWindows - 1 {
 		f.pass(t)
 	}
-	if len(f.established) != 0 {
+	if len(f.activated) != 0 {
 		t.Fatal("the second route was purchased short of its pair's windows")
 	}
 	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the member within the ratio %v", f.established, selB)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the member within the ratio %v", f.activated, selB)
 	}
 	if f.hasEntry(t, selC) {
-		t.Error("a member outside SecondRouteRatio of the price was admitted")
+		t.Error("a member outside SecondRouteRatio of the price was linked")
 	}
 }
 
-// TestSelectionSecondRouteRestartsItsHold checks the second route's hold: a
-// window that finds the member past the ratio's room releases it, so the
-// purchase waits its pair's windows again from the next window within it.
+// TestSelectionSecondRouteRestartsItsHold checks the second route's holds:
+// its binding requests hold the verdict for the pair's drawn windows before
+// its link is proposed, and a window whose pairs take the proposed link's
+// verdict off better releases its hold, the link standing, so it turns
+// active PromoteWindows windows after its verdict reads better once more.
 func TestSelectionSecondRouteRestartsItsHold(t *testing.T) {
 	ms := time.Millisecond
-	windows := promoteWindows(selIA, selB)
 	f := newSelFixture(t, selPeer, selA) // at the floor
 	// 22ms is within SecondRouteRatio of the tier's 20ms price; 26ms is
 	// past it.
 	f.candidate(selB, 22*ms, 20*ms, cand(link(selX)))
-	for range windows - 1 {
+	for range promoteWindows(selIA, selB) - 1 {
 		f.pass(t)
+	}
+	if len(f.established) != 0 {
+		t.Fatalf("linked %v short of the pair's windows", f.established)
+	}
+	f.pass(t)
+	if f.entryOfPeer(t, selB).Mode != links.ModeProposed {
+		t.Fatal("B's link was not proposed once its hold stood")
+	}
+	for range pairsLead {
+		f.pass(t)
+	}
+	if p := f.sel.promotions[selB]; p.second != evidence.Better {
+		t.Fatalf("the pairs' second route reads %v, want better", p.second)
 	}
 	f.carried(selB, 26*ms, 20*ms, cand(link(selX)))
 	f.pass(t)
+	if p := f.sel.promotions[selB]; p.second == evidence.Better || len(f.activated) != 0 ||
+		f.state(t, selB) != links.StateEstablished {
+		t.Fatalf("a window past the room read %v, %s's link %v; want the hold released, the link on",
+			p.second, selB, f.state(t, selB))
+	}
 	f.carried(selB, 22*ms, 20*ms, cand(link(selX)))
-	for range windows - 1 {
-		f.pass(t)
-		if len(f.established) != 0 {
-			t.Fatalf("promoted %v before its hold stood again", f.established)
+	for n := 0; f.sel.promotions[selB].second != evidence.Better; n++ {
+		if n > int(passiveSpan/SelectionInterval) {
+			t.Fatal("the pairs' second route never read better again")
 		}
+		f.pass(t)
+	}
+	if len(f.activated) != 0 {
+		t.Fatalf("promoted %v before its hold stood again", f.activated)
 	}
 	f.pass(t)
-	if !slices.Equal(f.established, []addr.IA{selB}) {
-		t.Fatalf("promoted %v, want the member once its hold stood again", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the member once its hold stood again", f.activated)
 	}
 }
 
@@ -868,18 +1038,19 @@ func TestSelectionSecondRouteAtItsPrice(t *testing.T) {
 	// at 16ms, 20ms at its price: 24ms is within SecondRouteRatio of 20ms,
 	// not of 16ms.
 	f.candidate(selB, 24*ms, 16*ms, route(-time.Hour, 0, link(selX), link(selE), link(selB)))
-	for range promoteWindows(selIA, selB) {
+	for range proposalLead(promoteWindows(selIA, selB)) + PromoteWindows {
 		f.pass(t)
 	}
-	if !slices.Equal(f.established, []addr.IA{selB}) {
-		t.Fatalf("promoted %v, want the member within the ratio of its route's price", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the member within the ratio of its route's price", f.activated)
 	}
 }
 
 // TestSelectionSecondRouteUnderLoad checks the second-route rule on a tier
 // whose one route load reaches: unread, for no cool probe reads it, the
 // route still offers what it delivers, and a member whose own route offers
-// nothing holds on the tier's offer and is admitted within the ratio of it.
+// nothing is proposed on the tier's offer, and promoted once its pairs,
+// which measure that route themselves, find it within the ratio.
 func TestSelectionSecondRouteUnderLoad(t *testing.T) {
 	ms := time.Millisecond
 	f := newSelFixture(t, selPeer, selA) // at the floor
@@ -893,31 +1064,46 @@ func TestSelectionSecondRouteUnderLoad(t *testing.T) {
 	}
 	f.samples[selC].candidates[0].Loaded = true
 	f.samples[selB].candidates[0].OfferEvidence = evidence.Estimate{}
-	for range promoteWindows(selIA, selB) {
+	for range proposalLead(promoteWindows(selIA, selB)) + PromoteWindows {
 		f.pass(t)
 	}
-	if !slices.Equal(f.established, []addr.IA{selB}) {
-		t.Fatalf("promoted %v, want the member within the ratio of the tier's offer", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the member within the ratio of the tier's offer", f.activated)
+	}
+}
+
+// opened inserts an established link to the peer in the passive mode, as
+// the peer's own dial leaves one at this end: recording no rendezvous
+// address.
+func (f *selFixture) opened(t *testing.T, ia addr.IA, mode links.Mode) {
+	t.Helper()
+	l := neighborLink(ia, links.StateEstablished)
+	l.Mode, l.Rendezvous = mode, netip.AddrPort{}
+	if err := f.store.Insert(context.Background(), l); err != nil {
+		t.Fatal(err)
 	}
 }
 
 // TestSelectionSecondRouteFirst checks the priced cases' order: a second
 // route for a single-route tier goes ahead of a faster candidate whose
-// beaten price falls due in the same window.
+// beaten price falls due in the same window, each on the pairs of a passive
+// link its peer dialed.
 func TestSelectionSecondRouteFirst(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA) // at the floor
 	f.candidate(selB, 22*time.Millisecond, 20*time.Millisecond, cand(link(selX)))
-	// D beats its price in the fast tier, its streak ending in B's last
+	f.opened(t, selB, links.ModeDormant)
+	// D beats its price in the fast tier, its hold ending in B's last
 	// window.
 	for range promoteWindows(selIA, selB) - promoteWindows(selIA, selD) {
 		f.pass(t)
 	}
 	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-	for range promoteWindows(selIA, selD) {
+	f.opened(t, selD, links.ModeDormant)
+	for range promoteWindows(selIA, selD) + 1 {
 		f.pass(t)
 	}
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the second route %v first", f.established, selB)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("activated %v, want the second route %v first", f.activated, selB)
 	}
 }
 
@@ -942,30 +1128,32 @@ func TestSelectionUnpricedTier(t *testing.T) {
 
 // TestSelectionFlappingCandidate checks the damping: a candidate whose good
 // windows an unanswered one breaks short of PromoteWindows starts over, and
-// is promoted once that many good windows run unbroken.
+// is proposed once that many good windows run unbroken.
 func TestSelectionFlappingCandidate(t *testing.T) {
+	ms := time.Millisecond
 	f := newSelFixture(t, selPeer, selA)
-	f.candidate(selB, 8*time.Millisecond, 20*time.Millisecond)
+	f.candidate(selB, 8*ms, 20*ms)
+	routes := slices.Clone(f.samples[selB].candidates)
 	windows := PromoteWindows
 
 	for range windows - 1 {
-		f.pass(t) // good
+		f.pass(t) // good: announced
 	}
-	f.samples[selB] = f.priced(selB, 0, 20*time.Millisecond)
+	f.carried(selB, 0, 20*ms, routes...)
 	f.pass(t) // unanswered: the streak resets
 	if r, _ := f.reported(selB); r.Promoting {
 		t.Fatal("the bad window kept the flapper's promotion announced")
 	}
-	f.samples[selB] = f.priced(selB, 8*time.Millisecond, 20*time.Millisecond)
+	f.carried(selB, 8*ms, 20*ms, routes...)
 	for range windows - 1 {
 		f.pass(t) // good again
 	}
 	if len(f.established) != 0 {
-		t.Fatalf("promoted %v short of its windows since the bad one", f.established)
+		t.Fatalf("proposed %v short of its windows since the bad one", f.established)
 	}
 	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the flapper only after sustained evidence", f.established)
+	if !slices.Equal(f.established, []addr.IA{selB}) {
+		t.Fatalf("proposed %v, want the flapper only after sustained evidence", f.established)
 	}
 }
 
@@ -1319,7 +1507,7 @@ func TestSelectionOneEstablishment(t *testing.T) {
 // TestSelectionUselessRetirement checks the useless rule: an up link whose
 // exclusion leaves its tier's route count and price unchanged, and every
 // member a route no dearer than its own price, is announced at the first
-// window that finds it useless and retires once that verdict has stood for
+// window that finds it useless and drains once that verdict has stood for
 // DemoteWindows windows, the survivor answering each — and never at the
 // floor of up links.
 func TestSelectionUselessRetirement(t *testing.T) {
@@ -1344,18 +1532,18 @@ func TestSelectionUselessRetirement(t *testing.T) {
 	for range DemoteWindows - 2 {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a neighbor was retired before its useless verdict stood its windows")
+	if !f.active(t, selA) {
+		t.Fatal("a neighbor drained before its useless verdict stood its windows")
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("a durably useless neighbor was not retired")
+	if f.active(t, selA) || f.state(t, selA) != links.StateEstablished || !slices.Equal(f.drained, []addr.IA{selA}) {
+		t.Fatalf("drained %v, A's link %v; want the durably useless link drained", f.drained, f.state(t, selA))
 	}
 	if r, _ := f.reported(selA); r.Retiring {
-		t.Error("the retired link's retirement is still announced")
+		t.Error("the drained link's retirement is still announced")
 	}
 
-	// At the floor, the same useless evidence retires nothing: B's baseline
+	// At the floor, the same useless evidence drains nothing: B's baseline
 	// rides Peer's link as A's did, and a route through a third interface
 	// keeps the tier's two routes without B's link.
 	f.carried(selB, 18*time.Millisecond, 8*time.Millisecond,
@@ -1364,14 +1552,14 @@ func TestSelectionUselessRetirement(t *testing.T) {
 	for range 5 {
 		f.pass(t)
 	}
-	if f.state(t, selPeer) != links.StateEstablished || f.state(t, selB) != links.StateEstablished {
-		t.Error("an up link retired at the floor")
+	if !f.active(t, selPeer) || !f.active(t, selB) {
+		t.Error("an up link drained at the floor")
 	}
 }
 
 // TestSelectionStableState checks the state between the two lines: a link
 // that helps its neighbor, though by less than promotion's fifth, never
-// retires as useless, yet at the cap yields its slot to a candidate that
+// drains as useless, yet at the cap yields its slot to a candidate that
 // earns one.
 func TestSelectionStableState(t *testing.T) {
 	neighbors := []addr.IA{selPeer, selA, selB}
@@ -1382,8 +1570,8 @@ func TestSelectionStableState(t *testing.T) {
 	for range 2 * DemoteWindows {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a link that helps its neighbor retired as useless")
+	if !f.active(t, selA) {
+		t.Fatal("a link that helps its neighbor drained as useless")
 	}
 	if r, _ := f.reported(selA); r.Retiring {
 		t.Fatal("a link that helps its neighbor was announced retiring")
@@ -1393,14 +1581,14 @@ func TestSelectionStableState(t *testing.T) {
 	// A's slot: Peer's and B's links each carry their neighbor's one route.
 	f.sel.cfg.MaxLinks = len(neighbors)
 	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-	for range PromoteWindows {
+	for range proposalLead(PromoteWindows) + PromoteWindows {
 		f.pass(t)
 	}
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the candidate that earns a slot", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("promoted %v, want the candidate that earns a slot", f.activated)
 	}
-	if f.state(t, selA) != links.StateRetired {
-		t.Error("the cap's eviction passed over the link that helps by less than a fifth")
+	if !slices.Equal(f.drained, []addr.IA{selA}) || f.active(t, selA) {
+		t.Errorf("drained %v; the cap's eviction passed over the link that helps by less than a fifth", f.drained)
 	}
 }
 
@@ -1601,7 +1789,7 @@ func TestSelectionFloorPrefersChosenPairs(t *testing.T) {
 
 // TestSelectionRetiresLinksOutsideTheClusters checks a link the clustering
 // does not allow: A's helps, its route through Peer slower than its round
-// trip, yet it retires once Peer's link to A joins the units, and stands
+// trip, yet it drains once Peer's link to A joins the units, and stands
 // while none does.
 func TestSelectionRetiresLinksOutsideTheClusters(t *testing.T) {
 	for _, linked := range []bool{false, true} {
@@ -1611,11 +1799,11 @@ func TestSelectionRetiresLinksOutsideTheClusters(t *testing.T) {
 		for range 2 * DemoteWindows {
 			f.pass(t)
 		}
-		if got := f.state(t, selA) == links.StateRetired; got != linked {
-			t.Errorf("with Peer's link to A reported %v: A's link retired %v, want %v", linked, got, linked)
+		if got := !f.active(t, selA); got != linked {
+			t.Errorf("with Peer's link to A reported %v: A's link drained %v, want %v", linked, got, linked)
 		}
-		if f.state(t, selPeer) != links.StateEstablished || f.state(t, selB) != links.StateEstablished {
-			t.Errorf("with Peer's link to A reported %v: a link inside the cluster retired", linked)
+		if !f.active(t, selPeer) || !f.active(t, selB) {
+			t.Errorf("with Peer's link to A reported %v: a link inside the cluster drained", linked)
 		}
 	}
 }
@@ -1634,10 +1822,10 @@ func TestSelectionEvictsOutsideLinksFirst(t *testing.T) {
 	for range 8 {
 		f.pass(t)
 	}
-	if !slices.Equal(f.established, []addr.IA{selD}) {
-		t.Errorf("promoted %v, want D", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Errorf("activated %v, want D", f.activated)
 	}
-	if f.state(t, selA) != links.StateRetired {
+	if f.active(t, selA) {
 		t.Error("the cap's eviction passed over the link the clustering does not allow")
 	}
 }
@@ -1686,12 +1874,13 @@ func TestLastReflectors(t *testing.T) {
 
 // TestSelectionKeepsTheLastReflector checks the link every punch needs:
 // with Peer reporting itself undialable, A's link, which the clustering
-// does not allow, retires beside B's, both dialable, but stands as the
-// node's one link to a dialable neighbor once B reports itself undialable
-// too — its announced retirement withdrawn — and the cap's eviction passes
-// over it.
+// does not allow, drains beside B's, both dialable, and closes once its
+// passive span ends; once B reports itself undialable too, A's link is the
+// node's one link to a dialable neighbor, which drains all the same, as
+// useless or at the cap's eviction, and stays past its span, dormant.
 func TestSelectionKeepsTheLastReflector(t *testing.T) {
 	ms := time.Millisecond
+	span := int(passiveSpan / SelectionInterval)
 	outside := func(t *testing.T) *selFixture {
 		f := newSelFixture(t, selPeer, selA, selB)
 		f.carried(selA, 18*ms, 10*ms, f.via(t, selPeer, 0, selPeer, selA))
@@ -1704,41 +1893,28 @@ func TestSelectionKeepsTheLastReflector(t *testing.T) {
 		for range 2 * DemoteWindows {
 			f.pass(t)
 		}
+		if f.active(t, selA) {
+			t.Fatal("A's link stood active beside B's, both dialable")
+		}
+		for range span + 1 {
+			f.pass(t)
+		}
 		if f.state(t, selA) != links.StateRetired {
-			t.Error("A's link stood beside B's, both dialable")
+			t.Error("A's drained link stood past its span beside B's")
 		}
 	})
 	t.Run("the last", func(t *testing.T) {
 		f := outside(t)
 		f.undialable(selB)
-		for range 2 * DemoteWindows {
+		for range 2*DemoteWindows + span + 1 {
 			f.pass(t)
 		}
-		if f.state(t, selA) != links.StateEstablished {
-			t.Error("the node's last reflector retired")
-		}
-		if recs := f.records(t); len(recs) != 0 {
-			t.Errorf("records = %+v, want none", recs)
-		}
-	})
-	t.Run("the last once announced", func(t *testing.T) {
-		f := outside(t)
-		f.pass(t)
-		f.undialable(selB)
-		for range 2 * DemoteWindows {
-			f.pass(t)
-		}
-		if f.state(t, selA) != links.StateEstablished {
-			t.Error("the node's last reflector retired")
-		}
-		var got []string
-		for _, r := range f.records(t) {
-			got = append(got, r.Change+": "+r.Why)
-		}
-		want := []string{RetirementAnnounced + ": a window found its link useless",
-			RetirementWithdrawn + ": its link is the node's last reflector"}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Errorf("records (-want +got):\n%s", diff)
+		if l, changes := f.entryOfPeer(t, selA), f.changesOf(selA); l.State != links.StateEstablished ||
+			l.Mode != links.ModeDormant || !slices.Contains(changes, LinkDrained) ||
+			slices.Contains(changes, LinkRetired) {
+
+			t.Errorf("the node's last reflector is %v and %v, recorded %v; want it drained, then kept dormant",
+				l.State, l.Mode, changes)
 		}
 	})
 	t.Run("at the cap", func(t *testing.T) {
@@ -1748,12 +1924,15 @@ func TestSelectionKeepsTheLastReflector(t *testing.T) {
 		f.carried(selA, 18*ms, 30*ms, f.via(t, selPeer, 0, selPeer, selA))
 		f.candidate(selD, 6*ms, 30*ms)
 		f.clustered(true)
-		f.undialable(selPeer, selB)
-		for range 8 {
+		f.undialable(selPeer, selB, selD)
+		for range 8 + span {
 			f.pass(t)
 		}
-		if f.state(t, selA) != links.StateEstablished {
-			t.Error("the cap evicted the node's last reflector")
+		if l := f.entryOfPeer(t, selA); !slices.Equal(f.activated, []addr.IA{selD}) ||
+			l.State != links.StateEstablished || l.Mode != links.ModeDormant {
+
+			t.Errorf("activated %v, the last reflector %v and %v; want D in its slot, it kept dormant",
+				f.activated, l.State, l.Mode)
 		}
 	})
 }
@@ -1768,7 +1947,7 @@ func sparseFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 	f.candidate(selA, 18*time.Millisecond, 30*time.Millisecond)
 	f.candidate(selD, 9*time.Millisecond, 30*time.Millisecond)
 	f.clustered(false)
-	f.sel.establishFn = func(context.Context, target, string) *links.Link { return nil }
+	f.sel.establishFn = func(context.Context, target, string, links.Mode) *links.Link { return nil }
 	f.pass(t)
 	clear(f.probed)
 	return f
@@ -1948,16 +2127,16 @@ func TestSelectionRetirementWaitsForTheHistory(t *testing.T) {
 	f.carried(selA, 20*time.Millisecond, 14*time.Millisecond-transitCost, f.via(t, selPeer, 0, selPeer, selA))
 	for window := 1; window <= 10+DemoteWindows-1; window++ {
 		f.pass(t)
-		if f.state(t, selA) != links.StateEstablished {
-			t.Fatalf("the link retired in window %d, before its verdict stood its windows", window)
+		if !f.active(t, selA) {
+			t.Fatalf("the link drained in window %d, before its verdict stood its windows", window)
 		}
 		if r, _ := f.reported(selA); r.Retiring != (window >= 11) {
 			t.Fatalf("window %d announced A's retirement %v, want from the eleventh", window, r.Retiring)
 		}
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("the link stayed once its useless verdict stood its windows")
+	if f.active(t, selA) {
+		t.Fatal("the link stayed active once its useless verdict stood its windows")
 	}
 }
 
@@ -1984,21 +2163,22 @@ func TestSelectionConfidentPromotion(t *testing.T) {
 				route(-time.Hour, 0, link(selX), link(selD)),
 				measured(route(-time.Hour, 0, link(selE), segment.LinkID{IA: selD, IfID: 2}), 210*ms))
 			// Fourteen samples bound a round trip from above: until then
-			// the candidate's comparison decides nothing, and it is not
-			// announced.
+			// the candidate's comparison decides nothing, and it is neither
+			// proposed nor announced.
 			for window := 1; window <= 13; window++ {
 				f.pass(t)
 				if len(f.established) != 0 {
-					t.Fatalf("promoted %v in window %d, before the history bounds the round trip", f.established, window)
+					t.Fatalf("linked %v in window %d, before the history bounds the round trip", f.established, window)
 				}
 				if r, _ := f.reported(selD); r.Promoting || f.sel.promotions[selD].beaten == evidence.Better {
 					t.Fatalf("window %d weighed or announced D before the history bounds its round trip", window)
 				}
 			}
-			f.pass(t) // announced
-			f.pass(t)
-			if promoted := len(f.established) == 1 && f.established[0].Equal(selD); promoted != tc.promotes {
-				t.Errorf("promoted %v, want the candidate %v", f.established, tc.promotes)
+			for range proposalLead(PromoteWindows) + PromoteWindows {
+				f.pass(t)
+			}
+			if promoted := slices.Equal(f.activated, []addr.IA{selD}); promoted != tc.promotes {
+				t.Errorf("activated %v, want the candidate %v", f.activated, tc.promotes)
 			}
 		})
 	}
@@ -2016,20 +2196,20 @@ func TestSelectionWaitsForReadPrices(t *testing.T) {
 		f.pass(t)
 	}
 	if len(f.established) != 0 {
-		t.Fatalf("promoted %v on a declared price", f.established)
+		t.Fatalf("linked %v on a declared price", f.established)
 	}
 	f.carried(selB, 8*time.Millisecond, 0, measured(declared, 40*time.Millisecond))
-	for range PromoteWindows {
+	for range proposalLead(PromoteWindows) + PromoteWindows {
 		f.pass(t)
 	}
-	if len(f.established) != 1 || !f.established[0].Equal(selB) {
-		t.Fatalf("promoted %v, want the candidate once its route is read", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v, want the candidate once its route is read", f.activated)
 	}
 }
 
 // TestSelectionRetirementWaits checks the useless retirement's
 // coordination: a link whose judgment rests on a link another node
-// announced to retire stands while that announcement holds, and retires
+// announced to retire stands while that announcement holds, and drains
 // once it is withdrawn.
 func TestSelectionRetirementWaits(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
@@ -2039,39 +2219,43 @@ func TestSelectionRetirementWaits(t *testing.T) {
 	for range 2 * DemoteWindows {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a link retired resting on another node's announced retirement")
+	if !f.active(t, selA) {
+		t.Fatal("a link drained resting on another node's announced retirement")
 	}
 	f.report(selPeer, bus.PeerReport{IA: selA, RTT: 3 * time.Millisecond, IfID: 1})
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
+	if f.active(t, selA) {
 		t.Fatal("the useless link stood past the announcement's withdrawal")
 	}
 }
 
-// TestSelectionHoldAsksFreshProbes checks a promotion's hold: a candidate
-// that beats its price window after window is not promoted while no probe
-// of its price answers anew, and is once one does.
+// TestSelectionHoldAsksFreshProbes checks a promotion's hold: a proposed
+// link whose pairs beat its price window after window is not promoted while
+// no pair answers anew, and is once one does.
 func TestSelectionHoldAsksFreshProbes(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA) // at the floor
-	f.unprobed = true
 	f.candidate(selB, 8*time.Millisecond, 20*time.Millisecond)
+	for range proposalLead(PromoteWindows) + 1 {
+		f.pass(t) // proposed, and its pairs' verdict better
+	}
+	pairs := f.sel.pairFn
+	f.sel.pairFn = func(*links.Link, sample) ([]heard, []heard, time.Duration) { return nil, nil, 0 }
 	for range 3 * PromoteWindows {
 		f.pass(t)
 	}
-	if len(f.established) != 0 {
-		t.Fatalf("promoted %v while no probe of the price answered anew", f.established)
+	if len(f.activated) != 0 {
+		t.Fatalf("promoted %v while no pair answered anew", f.activated)
 	}
-	f.unprobed = false
+	f.sel.pairFn = pairs
 	f.pass(t)
-	if !slices.Equal(f.established, []addr.IA{selB}) {
-		t.Fatalf("promoted %v once the price's probe answered, want B", f.established)
+	if !slices.Equal(f.activated, []addr.IA{selB}) {
+		t.Fatalf("promoted %v once its pairs answered, want B", f.activated)
 	}
 }
 
 // TestSelectionRetirementSurvivesAnUndecidedWindow checks a retirement's
 // announcement through a window that decides nothing: the announcement
-// stands, unwithdrawn, while the hold starts over, and the link retires once
+// stands, unwithdrawn, while the hold starts over, and the link drains once
 // its verdict has stood through DemoteWindows windows again.
 func TestSelectionRetirementSurvivesAnUndecidedWindow(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
@@ -2090,12 +2274,12 @@ func TestSelectionRetirementSurvivesAnUndecidedWindow(t *testing.T) {
 	survivor.HasHi = true
 	for window := 1; window < DemoteWindows; window++ {
 		f.pass(t)
-		if f.state(t, selA) != links.StateEstablished {
-			t.Fatalf("the link retired %d windows after its hold started over", window-1)
+		if !f.active(t, selA) {
+			t.Fatalf("the link drained %d windows after its hold started over", window-1)
 		}
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
+	if f.active(t, selA) {
 		t.Fatal("the link stood once its verdict stood again")
 	}
 	for _, r := range f.records(t) {
@@ -2106,10 +2290,10 @@ func TestSelectionRetirementSurvivesAnUndecidedWindow(t *testing.T) {
 }
 
 // TestSelectionAcceptedLinkStands checks the useless retirement's owner: a
-// link a peer dialed stands through the windows that retire a dialed one
+// link a peer dialed stands through the windows that drain a dialed one
 // under the same measurements, for the peer judges it; its verdict staying
-// down still retires it, and at the cap the least-harm eviction still takes
-// it.
+// down still retires it, and at the cap the least-harm eviction still
+// drains it.
 func TestSelectionAcceptedLinkStands(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
 	f.accept(t, selA)
@@ -2117,8 +2301,8 @@ func TestSelectionAcceptedLinkStands(t *testing.T) {
 	for range 2 * DemoteWindows {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a useless link a peer dialed retired at the accepting end")
+	if !f.active(t, selA) {
+		t.Fatal("a useless link a peer dialed drained at the accepting end")
 	}
 	f.down[selA] = true
 	for range DemoteWindows {
@@ -2132,21 +2316,22 @@ func TestSelectionAcceptedLinkStands(t *testing.T) {
 	// victim that admits D, as in TestSelectionCapEviction.
 	f = capFixture(t)
 	f.accept(t, selB)
-	f.pass(t)
-	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the displacing candidate", f.established)
+	for range capLead {
+		f.pass(t)
 	}
-	if f.state(t, selB) != links.StateRetired {
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the displacing candidate", f.activated)
+	}
+	if f.active(t, selB) {
 		t.Error("the cap's eviction passed over the accepted least-harm link")
 	}
 }
 
 // TestSelectionOwnFloor checks the useless retirement's floor: it counts the
-// up links the node dialed, so a link it accepted never frees it to shed one
-// it dialed — a useless dialed link stands, unannounced, while the dialed
-// links sit at the floor, and once a third dialed link lifts them above it,
-// is announced, then retired a window later.
+// active up links the node dialed, so a link it accepted never frees it to
+// shed one it dialed — a useless dialed link stands, unannounced, while the
+// dialed links sit at the floor, and once a third dialed link lifts them
+// above it, is announced, then drained a window later.
 func TestSelectionOwnFloor(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB) // up links above the floor
 	f.accept(t, selB)
@@ -2154,8 +2339,8 @@ func TestSelectionOwnFloor(t *testing.T) {
 	for range 2 * DemoteWindows {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a useless dialed link retired with the dialed links at the floor")
+	if !f.active(t, selA) {
+		t.Fatal("a useless dialed link drained with the dialed links at the floor")
 	}
 	if r, _ := f.reported(selA); r.Retiring {
 		t.Fatal("a retirement was announced with the dialed links at the floor")
@@ -2167,12 +2352,12 @@ func TestSelectionOwnFloor(t *testing.T) {
 	f.directory = append(f.directory, entryOf(selC))
 	f.samples[selC] = f.priced(selC, 50*time.Millisecond, 60*time.Millisecond)
 	f.pass(t)
-	if r, _ := f.reported(selA); !r.Retiring || f.state(t, selA) != links.StateEstablished {
-		t.Fatalf("above the floor the report of A = %+v, state %v; want announced, not yet retired",
-			r, f.state(t, selA))
+	if r, _ := f.reported(selA); !r.Retiring || !f.active(t, selA) {
+		t.Fatalf("above the floor the report of A = %+v, active %v; want announced, not yet drained",
+			r, f.active(t, selA))
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
+	if f.active(t, selA) {
 		t.Error("a useless dialed link stood with the dialed links above the floor")
 	}
 }
@@ -2228,11 +2413,11 @@ func TestSelectionLinkKeptForItsRoutes(t *testing.T) {
 // windows: a down window releases the useless hold, the announcement standing
 // through it while the dialed up links stay above the floor; an up window
 // resets the down count alone; an undecided window releases the useless hold;
-// and a hold that stood at the floor retires nothing until it stands again
+// and a hold that stood at the floor drains nothing until it stands again
 // above it.
 func TestSelectionRetirementCounts(t *testing.T) {
 	// A down window between useless ones releases the useless hold: the link
-	// retires once its verdict has stood its windows after it, not on the
+	// drains once its verdict has stood its windows after it, not on the
 	// down one. C keeps the dialed up links above the floor through the down
 	// window, so the retirement's announcement stands.
 	f := newSelFixture(t, selPeer, selA, selB, selC)
@@ -2241,8 +2426,8 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	f.pass(t)
 	f.down[selA] = true
 	f.pass(t)
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a down window among the useless windows retired the link")
+	if !f.active(t, selA) {
+		t.Fatal("a down window among the useless windows drained the link")
 	}
 	if r, _ := f.reported(selA); !r.Retiring {
 		t.Fatal("a down window withdrew the retirement above the floor")
@@ -2250,18 +2435,18 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	f.down[selA] = false
 	for range DemoteWindows - 1 {
 		f.pass(t)
-		if f.state(t, selA) != links.StateEstablished {
-			t.Fatal("the link retired before its verdict stood its windows after the down one")
+		if !f.active(t, selA) {
+			t.Fatal("the link drained before its verdict stood its windows after the down one")
 		}
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("the useless verdict standing its windows did not retire the link")
+	if f.active(t, selA) {
+		t.Fatal("the useless verdict standing its windows did not drain the link")
 	}
 
 	// Without C, the down window drops the dialed up links to the floor,
 	// which withdraws the announcement: announced again on the next useless
-	// window, the link retires once its verdict has stood its windows.
+	// window, the link drains once its verdict has stood its windows.
 	f = newSelFixture(t, selPeer, selA, selB)
 	f.carried(selA, 18*time.Millisecond, 8*time.Millisecond, f.via(t, selPeer, 0, selPeer, selA))
 	f.pass(t)
@@ -2279,12 +2464,12 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	for range DemoteWindows - 2 {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("the link retired before its verdict stood its windows")
+	if !f.active(t, selA) {
+		t.Fatal("the link drained before its verdict stood its windows")
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("the useless verdict standing its windows did not retire the link")
+	if f.active(t, selA) {
+		t.Fatal("the useless verdict standing its windows did not drain the link")
 	}
 
 	// An up window resets the down count: two down windows, an up one, and
@@ -2309,7 +2494,7 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	// The floor holds A while its useless hold stands; a third up link lifts
 	// the floor in a window A's survivor is ejected, so the freshest
 	// survivor left is unknown, which decides nothing and releases the hold;
-	// the useless windows after retire A once its verdict stands again.
+	// the useless windows after drain A once its verdict stands again.
 	f = newSelFixture(t, selPeer, selA)
 	carrier := f.via(t, selPeer, 0, selPeer, selA)
 	around := route(-time.Minute, 0, local(9), link(selX), link(selA))
@@ -2317,8 +2502,8 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	for range DemoteWindows + 1 {
 		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("an up link retired at the floor")
+	if !f.active(t, selA) {
+		t.Fatal("an up link drained at the floor")
 	}
 	if err := f.store.Insert(context.Background(),
 		neighborLink(selB, links.StateEstablished)); err != nil {
@@ -2328,19 +2513,19 @@ func TestSelectionRetirementCounts(t *testing.T) {
 	f.samples[selB] = f.priced(selB, 10*time.Millisecond, 20*time.Millisecond)
 	f.carried(selA, 18*time.Millisecond, 0, with(carrier, scion.HealthEjected), around)
 	f.pass(t)
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("a hold that stood at the floor retired the link in an undecided window")
+	if !f.active(t, selA) {
+		t.Fatal("a hold that stood at the floor drained the link in an undecided window")
 	}
 	f.carried(selA, 18*time.Millisecond, 8*time.Millisecond, carrier, around)
 	for range DemoteWindows - 1 {
 		f.pass(t)
-		if f.state(t, selA) != links.StateEstablished {
-			t.Fatal("the link retired before its verdict stood its windows after the undecided one")
+		if !f.active(t, selA) {
+			t.Fatal("the link drained before its verdict stood its windows after the undecided one")
 		}
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("the useless verdict standing its windows above the floor did not retire the link")
+	if f.active(t, selA) {
+		t.Fatal("the useless verdict standing its windows above the floor did not drain the link")
 	}
 }
 
@@ -2399,7 +2584,7 @@ func TestSelectionFloorCountsUpLinks(t *testing.T) {
 }
 
 // TestSelectionOneUpLinkPerWindow checks the departure budget: useless up
-// links retire one per window, down to the floor — each departure changes
+// links drain one per window, down to the floor — each departure changes
 // the routes the others' exclusions were measured against.
 func TestSelectionOneUpLinkPerWindow(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB, selC, selD)
@@ -2409,66 +2594,75 @@ func TestSelectionOneUpLinkPerWindow(t *testing.T) {
 	for _, ia := range []addr.IA{selA, selB, selC} {
 		f.carried(ia, 18*time.Millisecond, 8*time.Millisecond, f.via(t, selPeer, 0, selPeer, ia))
 	}
-	retired := func() int {
-		n := 0
-		for _, ia := range []addr.IA{selPeer, selA, selB, selC, selD} {
-			if f.state(t, ia) == links.StateRetired {
-				n++
-			}
-		}
-		return n
-	}
 	// Each useless verdict stands its windows on the DemoteWindows-th.
 	for range DemoteWindows - 1 {
 		f.pass(t)
 	}
 	for _, want := range []int{1, 2, 3, 3} {
 		f.pass(t)
-		if got := retired(); got != want {
-			t.Fatalf("retired links = %d, want %d", got, want)
+		if got := len(f.drained); got != want {
+			t.Fatalf("drained links = %d, want %d", got, want)
 		}
 	}
-	if f.state(t, selPeer) != links.StateEstablished {
-		t.Error("the link every other route rides retired")
+	if !f.active(t, selPeer) {
+		t.Error("the link every other route rides drained")
 	}
 }
 
 // TestSelectionEvictionBlocksPrune checks that an eviction spends the
-// window's departure: the window whose eviction takes an up link retires
-// no useless one, and the next window does.
+// window's change, a proposed link's promotion's among them: the window
+// whose eviction drains an up link drains no useless one and announces no
+// candidate, and the next window does both.
 func TestSelectionEvictionBlocksPrune(t *testing.T) {
-	neighbors := []addr.IA{selPeer, selA, selB, selC}
-	f := newSelFixture(t, neighbors...)
-	f.sel.cfg.MaxLinks = len(neighbors)
-	// A and B ride Peer's link, useless from the first window; B is the
-	// slower direct sample.
-	f.carried(selA, 18*time.Millisecond, 8*time.Millisecond, f.via(t, selPeer, 0, selPeer, selA))
-	f.carried(selB, 19*time.Millisecond, 8*time.Millisecond, f.via(t, selPeer, 0, selPeer, selB))
-	f.pass(t)
-	// D, which no route prices, beats the tier's price, sustained from the
-	// second window: the third window evicts at the cap while A's useless
-	// count reaches the threshold.
-	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-	f.pass(t)
-	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the candidate", f.established)
+	ms := time.Millisecond
+	f := newSelFixture(t, selPeer, selA, selB)
+	f.sel.cfg.MaxLinks = 4
+	// D, which no route prices, beats the tier's price: proposed into the
+	// cap's free slot once its announcement's hold stands, its link turns
+	// active once its pairs hold their verdict, evicting.
+	f.candidate(selD, 8*ms, 20*ms)
+	for range PromoteWindows {
+		f.pass(t)
 	}
-	if f.state(t, selB) != links.StateRetired {
-		t.Fatal("the eviction took another link than the slowest least-harm one")
+	if f.entryOfPeer(t, selD).Mode != links.ModeProposed {
+		t.Fatal("D's link was not proposed")
 	}
-	if f.state(t, selA) != links.StateEstablished {
-		t.Fatal("the window of an eviction also retired a useless up link")
+	// C's link fills the cap, and A and B turn useless riding Peer's link,
+	// so that A's useless count reaches the threshold in the window D's
+	// activation evicts; B is the slower direct sample.
+	if err := f.store.Insert(context.Background(), neighborLink(selC, links.StateEstablished)); err != nil {
+		t.Fatal(err)
+	}
+	f.directory = append(f.directory, entryOf(selC))
+	f.samples[selC] = f.priced(selC, 10*ms, 20*ms)
+	f.carried(selA, 18*ms, 8*ms, f.via(t, selPeer, 0, selPeer, selA))
+	f.carried(selB, 19*ms, 8*ms, f.via(t, selPeer, 0, selPeer, selB))
+	for range pairsLead + PromoteWindows - 2 {
+		f.pass(t)
+	}
+	// E beats its price from the window D's activation evicts.
+	f.candidate(selE, 7*ms, 20*ms)
+	f.pass(t)
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the candidate", f.activated)
+	}
+	if !slices.Equal(f.drained, []addr.IA{selB}) {
+		t.Fatalf("drained %v; the eviction took another link than the slowest least-harm one", f.drained)
+	}
+	if !f.active(t, selA) || slices.Contains(f.changesOf(selE), PromotionAnnounced) {
+		t.Fatalf("A's link active %v, E's records %v; want the window of an eviction to change nothing else",
+			f.active(t, selA), f.changesOf(selE))
 	}
 	f.pass(t)
-	if f.state(t, selA) != links.StateRetired {
-		t.Fatal("the window after the eviction retired no useless up link")
+	if f.active(t, selA) || !slices.Contains(f.changesOf(selE), PromotionAnnounced) {
+		t.Fatalf("A's link active %v, E's records %v; want the window after the eviction to drain the useless "+
+			"link and announce E", f.active(t, selA), f.changesOf(selE))
 	}
 }
 
 // TestSelectionCutCritical checks the guard the useless test holds by
 // construction: the bridge, its tier's only route, decides nothing and never
-// retires as useless, while the useless link beside it does; and once the
+// drains as useless, while the useless link beside it does; and once the
 // bridge's verdict stays down it retires at its count, for no guard holds a
 // link that carries no route.
 func TestSelectionCutCritical(t *testing.T) {
@@ -2481,11 +2675,11 @@ func TestSelectionCutCritical(t *testing.T) {
 	for range 5 {
 		f.pass(t)
 	}
-	if f.state(t, selB) != links.StateEstablished {
-		t.Fatal("the bridge was retired as useless")
+	if !f.active(t, selB) {
+		t.Fatal("the bridge drained as useless")
 	}
-	if f.state(t, selA) != links.StateRetired {
-		t.Error("the useless link beside it kept its entry")
+	if f.active(t, selA) {
+		t.Error("the useless link beside it stayed active")
 	}
 
 	f.down[selB] = true
@@ -2504,7 +2698,9 @@ func TestSelectionCutCritical(t *testing.T) {
 // harm of 2ms, and C keeps its route through Peer. Excluding B's or C's
 // link moves the price by nothing, and B is the slower direct sample. None
 // of the three saves any price more than 4ms, transits charged, so each
-// would yield its slot to D; without Peer's, A, B, and D keep no route.
+// would yield its slot to D; without Peer's, A, B, and D keep no route. D
+// dialed a passive link to the node, so the node's pairs on it turn it
+// active at the window capLead, ahead of B's and C's useless holds.
 func capFixture(t *testing.T) *selFixture {
 	t.Helper()
 	neighbors := []addr.IA{selPeer, selA, selB, selC}
@@ -2519,75 +2715,89 @@ func capFixture(t *testing.T) *selFixture {
 	f.carried(selC, 30*time.Millisecond, 16*time.Millisecond,
 		f.via(t, selA, 0, selA, selC), viaPeer(20*time.Millisecond, selC))
 	f.candidate(selD, 24*time.Millisecond, 0, viaPeer(40*time.Millisecond, selD))
+	f.opened(t, selD, links.ModeDormant)
 	return f
 }
 
-// TestSelectionCapEviction checks the cap: at it, an admission evicts the
+// capLead is the windows the cap's fixture takes to turn D's passive link
+// active: its pairs' lead, and the beaten price's hold past the window its
+// verdict first reads better.
+const capLead = pairsLead + PromoteWindows - 1
+
+// TestSelectionCapEviction checks the cap: at it, an activation drains the
 // neighbor qualifying against the candidate whose exclusion moves its tier's
 // price least, ties to the slower direct sample; none qualifying means no
-// promotion; the bridge, whose exclusion leaves no answered survivor, is
-// never evicted and the promotion waits; and a down link whose count
-// reached DemoteWindows goes at no harm.
+// activation; the bridge, whose exclusion leaves no answered survivor, is
+// never evicted and the activation waits; and a down link whose count
+// reached DemoteWindows goes at no harm, retired.
 func TestSelectionCapEviction(t *testing.T) {
 	f := capFixture(t)
-	f.pass(t) // streak 1
-	f.pass(t) // streak 2: evicts B and admits D
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the displacing candidate", f.established)
+	for range capLead {
+		f.pass(t) // the pairs' verdict, then B evicted and D activated
 	}
-	if f.state(t, selB) != links.StateRetired {
-		t.Error("the slower of the least-harm links was not displaced")
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the displacing candidate", f.activated)
+	}
+	if !slices.Equal(f.drained, []addr.IA{selB}) {
+		t.Errorf("drained %v; the slower of the least-harm links was not displaced", f.drained)
 	}
 	for _, ia := range []addr.IA{selPeer, selA, selC} {
-		if f.state(t, ia) != links.StateEstablished {
-			t.Errorf("displacement retired %s as well", ia)
+		if !f.active(t, ia) {
+			t.Errorf("displacement drained %s as well", ia)
 		}
 	}
 
-	// None qualifying means no promotion: the cap stands.
+	// None qualifying means no activation: the cap stands.
 	neighbors := []addr.IA{selPeer, selA, selB, selC}
 	f = newSelFixture(t, neighbors...)
 	f.sel.cfg.MaxLinks = len(neighbors)
 	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-	f.pass(t)
-	f.pass(t)
-	if len(f.established) != 0 {
+	for range proposalLead(PromoteWindows) + PromoteWindows {
+		f.pass(t)
+	}
+	if len(f.activated) != 0 || len(f.drained) != 0 {
 		t.Error("a candidate displaced a neighbor no retirement rule qualified")
 	}
 
 	// The bridge B, alone in a slow tier with no route around its link,
-	// decides nothing: with nothing else qualifying, the promotion waits.
+	// decides nothing: with nothing else qualifying, the activation waits.
 	// Then C's verdict stays down, and at its count C is the victim.
 	f = newSelFixture(t, neighbors...)
 	f.sel.cfg.MaxLinks = len(neighbors)
 	f.carried(selB, 50*time.Millisecond, 60*time.Millisecond, f.via(t, selB, 0, selB))
 	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-	f.pass(t)
-	f.pass(t)
-	if len(f.established) != 0 || f.state(t, selB) != links.StateEstablished {
-		t.Fatal("the promotion evicted the bridge")
+	for range proposalLead(PromoteWindows) + PromoteWindows {
+		f.pass(t)
+	}
+	if len(f.activated) != 0 || !f.active(t, selB) {
+		t.Fatal("the activation evicted the bridge")
 	}
 	f.down[selC] = true
 	for range DemoteWindows - 1 {
 		f.pass(t)
 	}
 	if len(f.established) != 0 {
-		t.Fatal("the eviction took the down link short of its count")
+		t.Fatal("the proposal counted on the down link short of its count")
 	}
 	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the candidate once the down link reached its count",
-			f.established)
+	if !slices.Equal(f.established, []addr.IA{selD}) {
+		t.Fatalf("linked %v, want the candidate proposed once the down link reached its count", f.established)
 	}
-	if f.state(t, selC) != links.StateRetired || f.state(t, selB) != links.StateEstablished {
+	for range pairsLead + PromoteWindows - 1 {
+		f.pass(t)
+	}
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the proposed candidate", f.activated)
+	}
+	if f.state(t, selC) != links.StateRetired || !f.active(t, selB) {
 		t.Error("the eviction took the bridge, or left the down link")
 	}
 }
 
 // TestSelectionKeepsWhatLoadReaches checks the useless rule beside load: a
 // link whose echoes took a loaded sample within the reading's span is
-// neither announced nor retired, however useless its exclusion reads, and
-// retires once its span holds none and the verdict has stood its windows;
+// neither announced nor drained, however useless its exclusion reads, and
+// drains once its span holds none and the verdict has stood its windows;
 // and a route that took one is no alternative to a link, so a link whose
 // one survivor is loaded stays.
 func TestSelectionKeepsWhatLoadReaches(t *testing.T) {
@@ -2601,16 +2811,16 @@ func TestSelectionKeepsWhatLoadReaches(t *testing.T) {
 		for range DemoteWindows + 1 {
 			f.pass(t)
 		}
-		if r, _ := f.reported(selA); r.Retiring || f.state(t, selA) != links.StateEstablished {
-			t.Fatalf("the loaded link announced %v, %v; want it kept", r.Retiring, f.state(t, selA))
+		if r, _ := f.reported(selA); r.Retiring || !f.active(t, selA) {
+			t.Fatalf("the loaded link announced %v, active %v; want it kept", r.Retiring, f.active(t, selA))
 		}
 		sm.loaded = false
 		f.samples[selA] = sm
 		for range DemoteWindows {
 			f.pass(t)
 		}
-		if f.state(t, selA) != links.StateRetired {
-			t.Error("the useless link was not retired once no load reached it")
+		if f.active(t, selA) {
+			t.Error("the useless link was not drained once no load reached it")
 		}
 	})
 	t.Run("a loaded alternative", func(t *testing.T) {
@@ -2623,35 +2833,30 @@ func TestSelectionKeepsWhatLoadReaches(t *testing.T) {
 		for range DemoteWindows + 1 {
 			f.pass(t)
 		}
-		if r, _ := f.reported(selA); r.Retiring || f.state(t, selA) != links.StateEstablished {
-			t.Errorf("the link whose one survivor is loaded announced %v, %v; want it kept",
-				r.Retiring, f.state(t, selA))
+		if r, _ := f.reported(selA); r.Retiring || !f.active(t, selA) {
+			t.Errorf("the link whose one survivor is loaded announced %v, active %v; want it kept",
+				r.Retiring, f.active(t, selA))
 		}
 	})
 }
 
 // TestSelectionCapPassesOverALoadedLink checks that the cap's eviction takes
 // no link load reaches: with the victim the cap would take loaded, the
-// admission evicts another qualifying link.
+// activation drains another qualifying link.
 func TestSelectionCapPassesOverALoadedLink(t *testing.T) {
 	f := capFixture(t)
 	sm := f.samples[selB]
 	sm.loaded = true
 	f.samples[selB] = sm
-	f.pass(t)
-	f.pass(t)
-	if f.state(t, selB) != links.StateEstablished {
+	for range capLead {
+		f.pass(t)
+	}
+	if !f.active(t, selB) {
 		t.Fatal("the eviction took the loaded link")
 	}
-	retired := 0
-	for _, ia := range []addr.IA{selPeer, selA, selC} {
-		if f.state(t, ia) == links.StateRetired {
-			retired++
-		}
-	}
-	if len(f.established) != 1 || !f.established[0].Equal(selD) || retired != 1 {
-		t.Errorf("promoted %v with %d links retired; want the candidate admitted over one other link",
-			f.established, retired)
+	if !slices.Equal(f.activated, []addr.IA{selD}) || len(f.drained) != 1 {
+		t.Errorf("activated %v with %v drained; want the candidate admitted over one other link",
+			f.activated, f.drained)
 	}
 }
 
@@ -2693,24 +2898,25 @@ func TestSelectionCapWeighsGains(t *testing.T) {
 				viaX.Low, viaX.BoundsEvidence.Lo, viaX.OfferEvidence.Lo = &tc.low, tc.low, tc.low
 			}
 			f.candidate(selD, 8*ms, 0, viaX)
-			f.pass(t) // its hold begins
-			f.pass(t) // its hold stands
+			for range proposalLead(PromoteWindows) + PromoteWindows {
+				f.pass(t) // its proposal and its pairs' verdict, then its hold
+			}
 			if !tc.displaces {
-				if len(f.established) != 0 || !f.sel.coord.promote.Equal(selD) {
-					t.Fatalf("promoted %v, announced %v; want the candidate announced and waiting",
-						f.established, f.sel.coord.promote)
+				if len(f.activated) != 0 || !f.sel.coord.promote.Equal(selD) {
+					t.Fatalf("activated %v, announced %v; want the candidate announced and waiting",
+						f.activated, f.sel.coord.promote)
 				}
 				return
 			}
-			if len(f.established) != 1 || !f.established[0].Equal(selD) {
-				t.Fatalf("promoted %v, want the candidate", f.established)
+			if !slices.Equal(f.activated, []addr.IA{selD}) {
+				t.Fatalf("activated %v, want the candidate", f.activated)
 			}
-			if f.state(t, selB) != links.StateRetired {
-				t.Error("the slower of the least-harm links was not displaced")
+			if !slices.Equal(f.drained, []addr.IA{selB}) {
+				t.Errorf("drained %v; the slower of the least-harm links was not displaced", f.drained)
 			}
 			for _, ia := range []addr.IA{selPeer, selA, selC} {
-				if f.state(t, ia) != links.StateEstablished {
-					t.Errorf("displacement retired %s as well", ia)
+				if !f.active(t, ia) {
+					t.Errorf("displacement drained %s as well", ia)
 				}
 			}
 		})
@@ -2737,12 +2943,13 @@ func TestSelectionCapTakesWhatWouldNotEarnItsPlace(t *testing.T) {
 	// D's 40ms round trip gains 11ms on its 51ms price: not A's 9ms by the
 	// line to buy.
 	f.candidate(selD, 40*ms, 51*ms)
-	f.pass(t) // streak 1
-	f.pass(t) // streak 2
-	if len(f.established) != 1 || !f.established[0].Equal(selD) {
-		t.Fatalf("promoted %v, want the candidate", f.established)
+	for range proposalLead(PromoteWindows) + PromoteWindows {
+		f.pass(t)
 	}
-	if f.state(t, selA) != links.StateRetired {
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the candidate", f.activated)
+	}
+	if f.active(t, selA) {
 		t.Error("the link that would not earn its place kept it")
 	}
 }
@@ -2774,15 +2981,16 @@ func TestSelectionEquilibrium(t *testing.T) {
 	f.carried(z, 100*time.Millisecond, 200*time.Millisecond, f.via(t, z, 0, z))
 	f.candidate(r3, 5*time.Millisecond, 20*time.Millisecond, f.via(t, r1, 0, r1, r3))
 
-	f.pass(t)
-	f.pass(t)
-	if len(f.established) != 1 || !f.established[0].Equal(r3) {
-		t.Fatalf("promoted %v, want the faster regional candidate", f.established)
+	for range proposalLead(PromoteWindows) + PromoteWindows {
+		f.pass(t)
 	}
-	if f.state(t, r2) != links.StateRetired {
+	if !slices.Equal(f.activated, []addr.IA{r3}) {
+		t.Fatalf("activated %v, want the faster regional candidate", f.activated)
+	}
+	if f.active(t, r2) {
 		t.Fatal("the eviction took another link than a regional one")
 	}
-	if f.state(t, r1) != links.StateEstablished || f.state(t, z) != links.StateEstablished {
+	if !f.active(t, r1) || !f.active(t, z) {
 		t.Fatal("the eviction took the bridge or both regional links")
 	}
 
@@ -2797,18 +3005,18 @@ func TestSelectionEquilibrium(t *testing.T) {
 	for range DemoteWindows - 1 {
 		f.pass(t)
 	}
-	if len(f.established) != 1 || f.state(t, z) != links.StateEstablished {
+	if len(f.activated) != 1 || f.state(t, z) != links.StateEstablished {
 		t.Fatal("the rescue displaced a link short of the bridge's down count")
 	}
 	f.pass(t)
-	if len(f.established) != 2 || !f.established[1].Equal(w) {
-		t.Fatalf("promoted %v, want the stranded far candidate", f.established)
+	if !slices.Equal(f.activated, []addr.IA{r3, w}) {
+		t.Fatalf("activated %v, want the stranded far candidate", f.activated)
 	}
 	if f.state(t, z) != links.StateRetired {
 		t.Error("the rescue did not take the down bridge")
 	}
 	for _, ia := range []addr.IA{r1, r3} {
-		if f.state(t, ia) != links.StateEstablished {
+		if !f.active(t, ia) {
 			t.Errorf("the rescue took the regional link %s", ia)
 		}
 	}
@@ -2822,7 +3030,7 @@ func TestSelectionStrandedFlag(t *testing.T) {
 	var stranded atomic.Bool
 	f.sel.cfg.Stranded = &stranded
 	// The establishments fail, so the windows below keep the table as set.
-	f.sel.establishFn = func(context.Context, target, string) *links.Link { return nil }
+	f.sel.establishFn = func(context.Context, target, string, links.Mode) *links.Link { return nil }
 
 	// At the floor, every directory peer a neighbor: no candidate answers,
 	// and still the node is not stranded.
@@ -2853,56 +3061,50 @@ func TestSelectionStrandedFlag(t *testing.T) {
 	}
 }
 
-// TestSelectionCapCountsCandidates checks what the cap counts: the named
-// live entries, so a named candidate in flight holds its place, and a
-// promotion past it needs an eviction even while the established neighbors
-// alone sit below the cap.
-func TestSelectionCapCountsCandidates(t *testing.T) {
+// TestSelectionCapCountsActiveLinks checks what the cap counts: the active
+// links alone, so neither a named candidate in flight nor the candidate's
+// own passive link holds a place, and an activation under the cap evicts
+// nothing.
+func TestSelectionCapCountsActiveLinks(t *testing.T) {
 	neighbors := []addr.IA{selPeer, selA, selB}
 	f := newSelFixture(t, neighbors...)
 	f.sel.cfg.MaxLinks = len(neighbors) + 1
-	// No route survives an exclusion, so none qualifies a neighbor for
-	// eviction.
 	// A peer's own dial minted a named candidate the sweep has not settled.
 	if err := f.store.Insert(context.Background(),
 		neighborLink(selC, links.StateCandidate)); err != nil {
 		t.Fatal(err)
 	}
 	f.candidate(selD, 8*time.Millisecond, 20*time.Millisecond)
-
-	f.pass(t) // streak 1
-	f.pass(t) // streak 2: at the cap, nothing qualifies for eviction
-	if len(f.established) != 0 {
-		t.Errorf("promoted %v past the candidate holding the cap's last place", f.established)
+	for range proposalLead(PromoteWindows) + PromoteWindows {
+		f.pass(t)
+	}
+	if !slices.Equal(f.activated, []addr.IA{selD}) || len(f.drained) != 0 {
+		t.Errorf("activated %v, drained %v; want the candidate under the cap, nothing evicted",
+			f.activated, f.drained)
 	}
 }
 
-// TestSelectionCapRetryEvictsNothing checks an admission the far end does
-// not answer: the displacement frees one slot, the candidate's own entry
-// holds it, and the next window's retry evicts nothing more — whatever else
-// the window retires on its own verdicts.
+// TestSelectionCapRetryEvictsNothing checks an activation the far end
+// refuses: the displacement frees one slot, and the next window's retry
+// evicts nothing more — whatever else the window drains on its own
+// verdicts.
 func TestSelectionCapRetryEvictsNothing(t *testing.T) {
 	f := capFixture(t)
-	attempts := 0
-	f.sel.establishFn = func(_ context.Context, e target, _ string) *links.Link {
-		attempts++
-		if !f.hasEntry(t, e.IA) {
-			if err := f.store.Insert(context.Background(),
-				neighborLink(e.IA, links.StateCandidate)); err != nil {
-				t.Error(err)
-			}
-		}
-		return nil
+	f.refused[selD] = true
+	for range capLead {
+		f.pass(t) // the pairs' verdict, then B evicted and D refused
 	}
-	f.pass(t) // its hold begins
-	f.pass(t) // its hold stands: evicts B, and the far end does not answer
+	if len(f.activated) != 0 {
+		t.Fatalf("activated %v, want the refused candidate passive", f.activated)
+	}
+	f.refused[selD] = false
 	f.pass(t) // the retry
-	if attempts != 2 {
-		t.Fatalf("establishments tried %d times, want 2", attempts)
+	if !slices.Equal(f.activated, []addr.IA{selD}) {
+		t.Fatalf("activated %v, want the candidate on the retry", f.activated)
 	}
 	var displaced []string
 	for _, r := range f.records(t) {
-		if r.Change == LinkRetired && strings.HasPrefix(r.Why, "displaced by the least-harm eviction") {
+		if r.Change == LinkDrained && strings.HasPrefix(r.Why, "displaced by the least-harm eviction") {
 			displaced = append(displaced, r.Subject)
 		}
 	}
@@ -3663,11 +3865,12 @@ func TestSelectionRendezvousGuard(t *testing.T) {
 	}
 }
 
-// linkRequester adapts a function to the establishment's client seam.
+// linkRequester adapts a function to the establishment's client seam,
+// whatever the mode asked.
 type linkRequester func(context.Context, *scion.Addr, *links.Link) (*nodev1.LinkReply, error)
 
 func (f linkRequester) Link(
-	ctx context.Context, peer *scion.Addr, l *links.Link,
+	ctx context.Context, peer *scion.Addr, l *links.Link, _ links.Mode,
 ) (*nodev1.LinkReply, error) {
 	return f(ctx, peer, l)
 }
@@ -3677,15 +3880,16 @@ func (f linkRequester) Link(
 // own link address, the state it leaves the candidate the confirm waits on,
 // the acceptor's entry aimed at the observed mapping — and the link request
 // over the one-hop path establishes on the reply, the claim rule recording
-// the reply's side on the host the request dialed; a reply naming a host
-// records it verbatim, and an entry already holding its remote skips the
-// exchange.
+// the reply's side on the host the request dialed, beside the mode the reply
+// names; a reply naming a host records it verbatim, and an entry already
+// holding its remote skips the exchange.
 func TestEstablishmentSeedsAndConfirms(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = selB
 	})
 	store := memory.New()
 	claimed := "0.0.0.0:4242"
+	held := links.ModeDormant
 	var dialed *scion.Addr
 	var dialedIfID uint16
 	s := &selection{
@@ -3698,14 +3902,14 @@ func TestEstablishmentSeedsAndConfirms(t *testing.T) {
 				l *links.Link) (*nodev1.LinkReply, error) {
 				dialed = peer
 				dialedIfID = l.IfID
-				return &nodev1.LinkReply{LocalAddr: claimed, IfId: 9}, nil
+				return &nodev1.LinkReply{LocalAddr: claimed, IfId: 9, Mode: nodev1.LinkMode(held)}, nil
 			}),
 		}}
 	published := netip.MustParseAddr("198.51.100.7")
 	e := target{IA: selB, Scope: selScope,
 		ControlAddr:    netip.AddrPortFrom(published, 30042),
 		RendezvousAddr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), f.addr.Port())}
-	if s.establishLink(context.Background(), e, "the test") == nil {
+	if s.establishLink(context.Background(), e, "the test", links.ModeDormant) == nil {
 		t.Fatal("the establishment failed")
 	}
 	entry, err := store.ByNeighbor(context.Background(), selB)
@@ -3751,9 +3955,11 @@ func TestEstablishmentSeedsAndConfirms(t *testing.T) {
 	}
 
 	// A reply naming a host records it verbatim, the entry already holding
-	// its remote: the exchange is skipped, the confirm re-run alone.
+	// its remote: the exchange is skipped, the confirm re-run alone, and the
+	// mode the reply names now active.
 	claimed = "127.0.0.1:4343"
-	if s.establishLink(context.Background(), e, "the test") == nil {
+	held = links.ModeActive
+	if s.establishLink(context.Background(), e, "the test", links.ModeActive) == nil {
 		t.Fatal("the re-establishment failed")
 	}
 	entry, err = store.ByNeighbor(context.Background(), selB)
@@ -3762,6 +3968,9 @@ func TestEstablishmentSeedsAndConfirms(t *testing.T) {
 	}
 	if want := netip.MustParseAddrPort(claimed); entry.Remote != want {
 		t.Errorf("the concrete claim's remote = %v, want it verbatim %v", entry.Remote, want)
+	}
+	if !entry.Active() {
+		t.Error("the entry the reply names active stayed passive")
 	}
 	entries, err := f.store.All(context.Background())
 	if err != nil || len(entries) != 1 {

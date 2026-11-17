@@ -216,8 +216,9 @@ type RendezvousConfig struct {
 	MinInterval time.Duration
 	// Store is the neighbor table.
 	Store links.DB
-	// MaxLinks caps the live link count.
-	MaxLinks int
+	// MaxPassive bounds the passive entries the acceptor admits: the
+	// candidates it seeds are passive.
+	MaxPassive int
 	// LinkHost is the host link addresses are allocated on.
 	LinkHost netip.Addr
 	// Sockets is the socket source the acceptor's bind and the dials
@@ -337,8 +338,8 @@ func (r *Rendezvous) handle(ctx context.Context, raw []byte, src *net.UDPAddr) (
 		if err != nil {
 			return nil, err
 		}
-		if unnamed >= r.cfg.MaxLinks {
-			return nil, fmt.Errorf("unnamed candidate cap reached (%d)", r.cfg.MaxLinks)
+		if unnamed >= r.cfg.MaxPassive {
+			return nil, fmt.Errorf("unnamed candidate bound reached (%d)", r.cfg.MaxPassive)
 		}
 	} else if !r.byIA.Admit(req.IA) {
 		return nil, fmt.Errorf("ISD-AS %s exceeds the admission rate", req.IA)
@@ -433,8 +434,8 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 		if err != nil {
 			return nil, fmt.Errorf("reading the link store: %w", err)
 		}
-		if live := namedLive(entries); live >= r.cfg.MaxLinks {
-			return nil, fmt.Errorf("link cap reached (%d)", live)
+		if passive := passiveLinks(entries); passive >= r.cfg.MaxPassive {
+			return nil, fmt.Errorf("passive link bound reached (%d)", passive)
 		}
 		local, err := AllocateLinkAddr(r.cfg.Sockets, r.cfg.LinkHost, entries)
 		if err != nil {

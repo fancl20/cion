@@ -53,6 +53,46 @@ func (s State) String() string {
 	}
 }
 
+// Mode is a link's mode, which both ends hold alike and change through the
+// link request: active, carrying beacons and taking a slot of each end's
+// link cap, or one of the passive modes, which carry no beacons but a
+// proposed link's initial beaconing, and serve every other exchange and
+// packet as an active link does.
+type Mode uint8
+
+const (
+	// ModeDormant is a passive link no promotion proposed and no retirement
+	// drained: a floor's, a seed's, a last reflector's once its drain ends,
+	// or one a handshake left passive. It carries no paths. It is the mode
+	// an entry starts in.
+	ModeDormant Mode = iota
+	// ModeProposed is a passive link a promotion proposed: each end sends
+	// its initial beaconing over it once, so the link carries paths before
+	// it takes a slot of the cap.
+	ModeProposed
+	// ModeDraining is an active link the link policy retired: no beacon
+	// crosses it, so the paths across it go stale before it closes.
+	ModeDraining
+	// ModeActive is a link that carries beacons, and takes a slot of the
+	// cap.
+	ModeActive
+)
+
+func (m Mode) String() string {
+	switch m {
+	case ModeDormant:
+		return "dormant"
+	case ModeProposed:
+		return "proposed"
+	case ModeDraining:
+		return "draining"
+	case ModeActive:
+		return "active"
+	default:
+		return "unknown"
+	}
+}
+
 // IfIDHoldback is how long a retired entry holds its interface ID back from
 // reallocation: a constant exceeding the longest hop-field lifetime, so no
 // unexpired segment elsewhere can name a link that no longer exists when the
@@ -83,6 +123,8 @@ type Link struct {
 	Rendezvous netip.AddrPort
 	// State is the entry's lifecycle state.
 	State State
+	// Mode is the link's mode, which both ends hold alike.
+	Mode Mode
 	// Created and Updated timestamp the entry.
 	Created time.Time
 	Updated time.Time
@@ -92,6 +134,9 @@ type Link struct {
 
 // Live reports whether the entry is not retired.
 func (l *Link) Live() bool { return l.State != StateRetired }
+
+// Active reports whether the link is active.
+func (l *Link) Active() bool { return l.Mode == ModeActive }
 
 // Serving reports whether the data plane carries the link: a live entry with
 // both link addresses. Seeded entries without addresses yet — a joiner's

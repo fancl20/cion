@@ -529,6 +529,64 @@ func TestLeaseLeavesExpiringPath(t *testing.T) {
 	})
 }
 
+// TestLeaseLeavesAStalePath checks that a leased path gone stale — its
+// pieces no longer refreshed, as across a link turned passive — is left at
+// once for a fresh healthy path, however cheaper the stale one reads, the
+// move recorded, and that the stale path takes the lease back by no price.
+func TestLeaseLeavesAStalePath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := time.Millisecond
+		// The route through the middle was originated four minutes ago, the
+		// direct one now.
+		f := newMeasuredFixture(t, StaleAfter-time.Minute)
+		f.p.Changes = new(bus.Journal[bus.Change])
+		lease := f.p.Lease(iaDest)
+		if got := leased(t, lease).ID; got != f.viaMid.ID {
+			t.Fatalf("the first read leased %q, want the best %q", got, f.viaMid.ID)
+		}
+		time.Sleep(2 * time.Minute)
+		f.measure(map[*Candidate]bus.PathRecord{
+			&f.viaMid: answered(time.Now(), 5*ms),
+			&f.direct: answered(time.Now(), 50*ms),
+		})
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != f.direct.ID {
+			t.Fatalf("the lease kept %q gone stale, want the fresh %q", got, f.direct.ID)
+		}
+		changes, _ := f.p.Changes.Since(0)
+		if i := slices.IndexFunc(changes, func(c bus.Change) bool {
+			r, ok := c.(evidence.Record)
+			return ok && r.Why == whyStale
+		}); i < 0 {
+			t.Errorf("the journal holds %v, want the stale path's move", changes)
+		}
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != f.direct.ID {
+			t.Errorf("the lease moved back to %q, stale, want the fresh %q kept", got, f.direct.ID)
+		}
+	})
+}
+
+// TestLeaseKeepsAStalePathForAnUnprovenOne checks the stale rule's other
+// side: a fresh path no probe has proven healthy draws no lease off a stale
+// one that answers, though its declared cost ranks it above the stale one's
+// slow answers.
+func TestLeaseKeepsAStalePathForAnUnprovenOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newMeasuredFixture(t, StaleAfter-time.Minute)
+		lease := f.p.Lease(iaDest)
+		if got := leased(t, lease).ID; got != f.viaMid.ID {
+			t.Fatalf("the first read leased %q, want the best %q", got, f.viaMid.ID)
+		}
+		time.Sleep(2 * time.Minute)
+		f.measure(map[*Candidate]bus.PathRecord{&f.viaMid: answered(time.Now(), 900*time.Millisecond)})
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != f.viaMid.ID {
+			t.Errorf("the lease left the stale %q for %q, unproven; want it kept", f.viaMid.ID, got)
+		}
+	})
+}
+
 // TestLeaseEvaluates checks the lease's reads: the reads within
 // LeaseEvaluation share one evaluation; Path reads the lookups' held answers
 // without waiting, and Await waits for the destination's lookup while

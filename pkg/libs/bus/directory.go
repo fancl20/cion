@@ -80,8 +80,8 @@ type PeerReport struct {
 	// Low and High bound the node's round trips to the peer over the
 	// history its decisions read, zero where its probes give no bound.
 	Low, High time.Duration
-	// IfID is the node's interface of its established link to the peer
-	// whose verdict is up, zero for none.
+	// IfID is the node's interface of its active link to the peer whose
+	// verdict is up, zero for none.
 	IfID uint16
 	// Promoting reports that the node announced establishing a link to the
 	// peer.

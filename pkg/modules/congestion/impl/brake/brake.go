@@ -41,6 +41,7 @@ import (
 
 	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/evidence"
+	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/congestion"
 )
 
@@ -122,6 +123,9 @@ type Policy struct {
 	// without a lock.
 	owed   atomic.Pointer[map[uint16]*atomic.Int64]
 	owedMu sync.Mutex
+	// heldAt is when a link's rate last held data back, in Unix
+	// nanoseconds: zero until one did. Hot reads it without a lock.
+	heldAt atomic.Int64
 }
 
 // markUnit is one whole mark in the units a link's owed marks count in.
@@ -260,6 +264,13 @@ func (p *Policy) Rate(ifID uint16) float64 {
 	return rate
 }
 
+// Hot reports whether a link's rate held data back within scion.ReadingSpan
+// before now.
+func (p *Policy) Hot(now time.Time) bool {
+	at := p.heldAt.Load()
+	return at != 0 && now.Sub(time.Unix(0, at)) < scion.ReadingSpan
+}
+
 // Mark adds the fill to what the link owes in marks, and marks the packet
 // where a whole mark is owed, so the share of packets marked follows the
 // fill. An empty queue marks nothing and clears what the link owed.
@@ -361,6 +372,7 @@ func (p *Policy) touch(ifID uint16, now time.Time) (*link, change) {
 // publishes its throttle begun unless one stands; the mutex must be held.
 func (p *Policy) throttle(ifID uint16, l *link, now time.Time) {
 	l.throttledAt = now
+	p.heldAt.Store(now.UnixNano())
 	if l.throttled {
 		return
 	}

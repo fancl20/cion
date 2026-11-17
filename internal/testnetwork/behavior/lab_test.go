@@ -359,15 +359,15 @@ func crossLink(ctx context.Context, xs, ys []*testnetwork.Node, skip map[[2]*tes
 	return ""
 }
 
-// upTo reports whether the node holds an established link to the peer
-// whose verdict is up.
+// upTo reports whether the node holds an active established link to the
+// peer whose verdict is up: a link the paths cross.
 func upTo(ctx context.Context, n, peer *testnetwork.Node) bool {
 	entries, err := n.App().Links().All(ctx)
 	if err != nil {
 		return false
 	}
 	for _, l := range entries {
-		if l.NeighborIA.Equal(peer.App().IA()) && l.State == links.StateEstablished &&
+		if l.NeighborIA.Equal(peer.App().IA()) && l.State == links.StateEstablished && l.Active() &&
 			n.App().Monitor().Up(l.IfID) {
 			return true
 		}
@@ -375,7 +375,8 @@ func upTo(ctx context.Context, n, peer *testnetwork.Node) bool {
 	return false
 }
 
-// upLinks counts the node's established links whose verdicts are up.
+// upLinks counts the node's active established links whose verdicts are
+// up: the links the floor counts.
 func upLinks(ctx context.Context, n *testnetwork.Node) int {
 	entries, err := n.App().Links().All(ctx)
 	if err != nil {
@@ -383,7 +384,7 @@ func upLinks(ctx context.Context, n *testnetwork.Node) int {
 	}
 	up := 0
 	for _, l := range entries {
-		if l.State == links.StateEstablished && n.App().Monitor().Up(l.IfID) {
+		if l.State == links.StateEstablished && l.Active() && n.App().Monitor().Up(l.IfID) {
 			up++
 		}
 	}
@@ -471,9 +472,9 @@ func (w rendezvousWatch) probedBy(ctx context.Context, n, prober *testnetwork.No
 	return false
 }
 
-// linkSet names the nodes' links by index pair: a pair whose up link is
-// established at both ends plainly, one established at one end alone marked
-// with a tilde.
+// linkSet names the nodes' active links, the links the paths cross, by
+// index pair: a pair whose up link is established and active at both ends
+// plainly, one so at one end alone marked with a tilde.
 func linkSet(ctx context.Context, nodes []*testnetwork.Node) string {
 	index := make(map[addr.IA]int, len(nodes))
 	for i, n := range nodes {
@@ -487,7 +488,7 @@ func linkSet(ctx context.Context, nodes []*testnetwork.Node) string {
 		}
 		for _, l := range entries {
 			j, ok := index[l.NeighborIA]
-			if !ok || l.State != links.StateEstablished || !n.App().Monitor().Up(l.IfID) {
+			if !ok || l.State != links.StateEstablished || !l.Active() || !n.App().Monitor().Up(l.IfID) {
 				continue
 			}
 			ends[[2]int{min(i, j), max(i, j)}]++

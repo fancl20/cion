@@ -47,6 +47,7 @@ const (
 	whyCheaper   = "a cheaper path, confident beyond the band"
 	whyIdle      = "a cheaper path, taken at once by an idle lease"
 	whyEjected   = "the leased path was ejected"
+	whyStale     = "the leased path went stale"
 	whyExpiring  = "the leased path nears its hop fields' expiry"
 	whyHot       = "the leased path runs hot"
 	whyGone      = "the leased path no longer composes"
@@ -72,17 +73,20 @@ type Leased struct {
 
 // Lease is the path every flow to one destination rides. It keeps its path
 // while the path composes and is not ejected, moves at once when it is
-// ejected, no longer composes, or nears its hop fields' expiry, leaves a hot
-// path for the fastest healthy path that is not hot after a hold drawn at
-// random within LeaseHotHold, and moves to a healthy path cheaper beyond the
-// band once confident of it: the bounds of the two paths' prices part by the
-// band, and that verdict stands for LeaseSwitchHold across a probe of each
-// path. Its path reads hot on the marks of its probes' answers, or of what
-// the destination sends back. A hot path takes no lease while a path that is
-// not hot serves, so a lease returns to a path only once it cooled. An idle
-// lease, one no caller used for bus.RequestLapse, takes a cheaper path at
-// once. Each change of its path appends a record to the provider's journal
-// of changes. Its methods are safe for concurrent use.
+// ejected, no longer composes, nears its hop fields' expiry, or went stale
+// while a fresh healthy path serves — the beacons stopped refreshing it, as
+// across a link turned passive — leaves a hot path for the fastest healthy
+// path that is not hot after a hold drawn at random within LeaseHotHold,
+// and moves to a healthy path cheaper beyond the band once confident of it:
+// the bounds of the two paths' prices part by the band, and that verdict
+// stands for LeaseSwitchHold across a probe of each path. Its path reads hot
+// on the marks of its probes' answers, or of what the destination sends
+// back. A hot path takes no lease while a path that is not hot serves, so a
+// lease returns to a path only once it cooled, and a stale path none while a
+// fresh healthy one serves. An idle lease, one no caller used for
+// bus.RequestLapse, takes a cheaper path at once. Each change of its path
+// appends a record to the provider's journal of changes. Its methods are
+// safe for concurrent use.
 type Lease struct {
 	p   *PathProvider
 	dst addr.IA
@@ -224,6 +228,9 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		}
 	}
 	best := bestOf(candidates)
+	if slices.ContainsFunc(candidates, func(c Candidate) bool { return !c.Stale && c.Health == HealthHealthy }) {
+		best = bestOf(slices.DeleteFunc(slices.Clone(candidates), func(c Candidate) bool { return c.Stale }))
+	}
 	if best == nil {
 		l.cur = l.p.bootstrap(l.dst, v)
 		l.hold.Release()
@@ -253,6 +260,10 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		l.cur = best
 		l.hold.Release()
 		l.record(prev, whyEjected, 0, nil, now)
+	case cur.Stale && !best.Stale && best.Health == HealthHealthy:
+		l.cur = best
+		l.hold.Release()
+		l.record(prev, whyStale, 0, nil, now)
 	case leaving:
 		l.cur = cur
 		l.hold.Release()

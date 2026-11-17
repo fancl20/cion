@@ -20,6 +20,7 @@ import (
 	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/ping"
 	"github.com/fancl20/cion/pkg/modules/links"
+	"github.com/fancl20/cion/pkg/modules/topology/impl/measured"
 )
 
 // The NAT network: the founder 0, the authoritative core 1, and the
@@ -49,6 +50,13 @@ const (
 	// natRepunch bounds, in virtual time, a remapped node's punched link's
 	// fall and its return.
 	natRepunch = 30 * time.Second
+	// natFloorBudget bounds, in virtual time, how long a node behind a NAT
+	// takes to hold a link to a dialable node again once the one it kept
+	// left: the liveness's silence, the next window, and the dial.
+	natFloorBudget = 3 * measured.SelectionInterval
+	// crowdBehind is the count of the crowd network's nodes behind NATs:
+	// one more than the cap of active links their dialable node holds.
+	crowdBehind = measured.MaxNeighbors + 1
 )
 
 // natOneWay is the one-way delay between two of the NAT
@@ -314,12 +322,16 @@ func TestNATNetworkReaches(t *testing.T) {
 }
 
 // TestNATNetworkRecovers checks that each link's locator follows the
-// link's own flow, and that a punched link a remap took down is punched
-// again: a node behind a symmetric NAT joins, and every ordered pair
-// answers a ping; again once a NAT drops node 3's mappings — its link to
+// link's own flow, that a punched link a remap took down is punched again,
+// and that the directory's floor outlives the dialable node it rests on: a
+// node behind a symmetric NAT joins, every ordered pair answers a ping, and
+// every node behind a NAT keeps a link to a public node, active or passive;
+// every pair answers again once a NAT drops node 3's mappings — its link to
 // node 5, behind a port-restricted NAT, going down and, with its link to
-// node 4, standing again within natRepunch on the interfaces it had; and
-// again once node 2, the parent of 4 and 6, restarts on its state.
+// node 4, standing again within natRepunch on the interfaces it had — and
+// once node 2, the parent of 4 and 6, restarts on its state. Node 2 then
+// stops for good: within natFloorBudget every node behind a NAT keeps a link
+// to node 0 or 1, and every surviving pair answers its ping.
 func TestNATNetworkRecovers(t *testing.T) {
 	testnetwork.InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
 		behaviors := maps.Clone(coneNATs)
@@ -329,6 +341,8 @@ func TestNATNetworkRecovers(t *testing.T) {
 		awaitSettled(t, n, settleQuiet, natBudget)
 		awaitPings(t, n, allNodes(n), reachBudget)
 		awaitNATLinks(t, n, []int{3, 4, 5}, reachBudget)
+		behind := []int{3, 4, 5, 6}
+		awaitDialable(t, n, behind, []int{0, 1, 2}, reachBudget)
 
 		const rebound = 3
 		ends := linkEnds(t, n, rebound, 4, 5)
@@ -340,8 +354,13 @@ func TestNATNetworkRecovers(t *testing.T) {
 			func() bool { return linksStand(t, n, rebound, ends) })
 		awaitPings(t, n, allNodes(n), natWatch)
 
-		restart(t, fab, wpki, n, 2)
+		const leaving = 2
+		restart(t, fab, wpki, n, leaving)
 		awaitPings(t, n, allNodes(n), natWatch)
+
+		n.nodes[leaving].Stop(t)
+		awaitDialable(t, n, behind, []int{0, 1}, natFloorBudget)
+		awaitPings(t, n, []int{0, 1, 3, 4, 5, 6}, natWatch)
 	})
 }
 
@@ -354,6 +373,130 @@ func linkTo(t *testing.T, node, neighbor *testnetwork.Node) *links.Link {
 		t.Fatal(err)
 	}
 	return l
+}
+
+// keepsDialable reports whether the node holds an established link, active
+// or passive, whose verdict is up at the node, to one of the dialable
+// nodes.
+func keepsDialable(t *testing.T, n *network, node int, dialable []int) bool {
+	t.Helper()
+	for _, d := range dialable {
+		l := linkTo(t, n.nodes[node], n.nodes[d])
+		if l != nil && l.State == links.StateEstablished && n.nodes[node].App().Monitor().Up(l.IfID) {
+			return true
+		}
+	}
+	return false
+}
+
+// awaitDialable fails the test, naming the nodes left, unless each of the
+// nodes keeps a link to one of the dialable nodes within budget.
+func awaitDialable(t *testing.T, n *network, nodes, dialable []int, budget time.Duration) {
+	t.Helper()
+	start := time.Now()
+	for {
+		synctest.Wait()
+		var left []string
+		for _, i := range nodes {
+			if !keepsDialable(t, n, i, dialable) {
+				left = append(left, fmt.Sprint(i))
+			}
+		}
+		if len(left) == 0 {
+			return
+		}
+		if time.Since(start) >= budget {
+			t.Fatalf("nodes %s keep no link to any of the dialable nodes %v within %v",
+				strings.Join(left, " "), dialable, budget)
+		}
+		time.Sleep(settleSample)
+	}
+}
+
+// modes counts the node's established links by mode.
+func modes(t *testing.T, node *testnetwork.Node) (active, passive int) {
+	t.Helper()
+	entries, err := node.App().Links().All(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range entries {
+		switch {
+		case l.State != links.StateEstablished:
+		case l.Active():
+			active++
+		default:
+			passive++
+		}
+	}
+	return active, passive
+}
+
+// bootCrowd boots the crowd network: the founder 0, the network's one
+// dialable node, and nodes 1 to crowdBehind, each behind a full-cone NAT
+// of its own, 2ms apart and 20ms from the founder, each joining through
+// the founder.
+func bootCrowd(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) *network {
+	t.Helper()
+	n := newNetwork(t, fab, crowdBehind+1)
+	behaviors := make(map[int]fabric.Behavior, crowdBehind)
+	for i := 1; i <= crowdBehind; i++ {
+		behaviors[i] = fabric.FullCone
+	}
+	n.placeNATs(t, behaviors)
+	for i := range n.hosts {
+		for j := i + 1; j < len(n.hosts); j++ {
+			oneWay := 2 * time.Millisecond
+			if i == 0 {
+				oneWay = 20 * time.Millisecond
+			}
+			n.setDelay(i, j, oneWay)
+		}
+	}
+	n.nodes[0] = testnetwork.BootInBubble(t, fab, n.hosts[0], func(cfg *services.NodeConfig) {
+		cfg.Core = true
+		cfg.CertFile = wpki.CertFile
+		cfg.KeyFile = wpki.KeyFile
+	})
+	for i := 1; i <= crowdBehind; i++ {
+		n.nodes[i] = testnetwork.BootInBubble(t, fab, n.hosts[i], func(cfg *services.NodeConfig) {
+			cfg.Neighbors = []string{rendezvous(n.nodes[0])}
+			cfg.RootCAs = wpki.Pool
+		})
+	}
+	return n
+}
+
+// TestBenchNATCrowd benchmarks the directory's floor and the passive links'
+// bound with many nodes behind NATs per dialable node: the crowd network's
+// nodes behind NATs, more than the cap of active links the founder holds,
+// share it, their one dialable node. Once the network settles and every
+// ordered pair answers its ping, it reads the founder's active and passive
+// links and the nodes behind NATs that keep a link to it, beside the
+// settling. It runs with the benchmarks, for its minutes of wall time would
+// push the behavior labs past their budget; it fails where a node behind a
+// NAT keeps no link to the founder, or the founder holds more active links
+// than the cap or more passive ones than their bound.
+func TestBenchNATCrowd(t *testing.T) {
+	requireBench(t)
+	testnetwork.InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
+		n := bootCrowd(t, fab, wpki)
+		s := awaitSettled(t, n, settleQuiet, natBudget)
+		awaitPings(t, n, allNodes(n), reachBudget)
+		awaitDialable(t, n, allNodes(n)[1:], []int{0}, reachBudget)
+		active, passive := modes(t, n.nodes[0])
+		if active > measured.MaxNeighbors || passive > measured.PassiveBound {
+			t.Errorf("the founder holds %d active and %d passive links, want at most %d and %d",
+				active, passive, measured.MaxNeighbors, measured.PassiveBound)
+		}
+		reportValues(t, "NATCrowd",
+			benchValue{float64(active), "founder-active"},
+			benchValue{float64(passive), "founder-passive"},
+			benchValue{float64(crowdBehind), "behind"},
+			benchValue{float64(s.changes), "changes"},
+			benchValue{s.at.Minutes(), "settle-min"},
+		)
+	})
 }
 
 // linkEnds returns the interface IDs of the node's links to the peers, by

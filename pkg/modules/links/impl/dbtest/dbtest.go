@@ -107,6 +107,7 @@ func testUpdate(t *testing.T, db TestableDB) {
 	}
 	l.State = links.StateEstablished
 	l.RemoteIfID = 7
+	l.Mode = links.ModeActive
 	if err := db.Update(ctx, l); err != nil {
 		t.Fatal(err)
 	}
@@ -117,8 +118,8 @@ func testUpdate(t *testing.T, db TestableDB) {
 	if len(entries) != 1 {
 		t.Fatalf("All = %d entries, want 1", len(entries))
 	}
-	if entries[0].State != links.StateEstablished || entries[0].RemoteIfID != 7 {
-		t.Errorf("updated entry = %+v, want the established one with the remote ID",
+	if entries[0].State != links.StateEstablished || entries[0].RemoteIfID != 7 || !entries[0].Active() {
+		t.Errorf("updated entry = %+v, want the established active one with the remote ID",
 			entries[0])
 	}
 	// An update of an unstored interface ID is an error.
@@ -244,6 +245,7 @@ func testPresetIfID(t *testing.T, db TestableDB) {
 func testPersist(t *testing.T, db TestableDB) {
 	ctx := context.Background()
 	l := link(iaA, links.StateEstablished)
+	l.Mode = links.ModeDraining
 	if err := db.Insert(ctx, l); err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +257,8 @@ func testPersist(t *testing.T, db TestableDB) {
 	if len(entries) != 1 {
 		t.Fatalf("All after reopen = %d entries, want 1", len(entries))
 	}
-	if entries[0].IfID != l.IfID || !entries[0].NeighborIA.Equal(iaA) {
-		t.Errorf("entry after reopen = %+v, want the persisted one", entries[0])
+	if entries[0].IfID != l.IfID || !entries[0].NeighborIA.Equal(iaA) || entries[0].Mode != links.ModeDraining {
+		t.Errorf("entry after reopen = %+v, want the persisted draining one", entries[0])
 	}
 	// The counter survived too: a new entry draws a fresh ID.
 	fresh := link(iaB, links.StateEstablished)

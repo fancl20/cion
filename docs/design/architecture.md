@@ -238,64 +238,71 @@ only once the founder signed it.
 
 ### Path discovery
 
-Cores originate beacons; each AS appends a signed entry and forwards them,
-and receivers verify every entry against the TRC. Among the routes each
-neighbor can take, the beacon policy chooses what the node sends: each
-core's cheapest route, backups, and each link's cheapest route
-([ADR-0036](/docs/adrs/0036-select-beacons-per-origin-and-link.md)), and to
-its fellow group members also the cheapest route over each link into their
-group. The node registers its own selection: up segments locally, down
+Cores originate beacons; each AS appends a signed entry and forwards them
+over its active links, and receivers verify every entry against the TRC.
+Among the routes each neighbor can take, the beacon policy chooses what the
+node sends: each core's cheapest route, backups, and each link's cheapest
+route ([ADR-0036](/docs/adrs/0036-select-beacons-per-origin-and-link.md)),
+and to its fellow group members also the cheapest route over each link into
+their group. The node registers its own selection: up segments locally, down
 segments at the originating core. The path provider composes segments into
 end-to-end paths, the one seam every consumer uses, the control endpoint's
 transport included.
 
 ### Topology and liveness
 
-The topology source meets candidate peers at the rendezvous exchange and
-learns of them from the directory of each scope it is in, which linked nodes
-replicate by flooding signed entries
-([ADR-0032](/docs/adrs/0032-replicate-the-node-directory-on-every-node.md));
-it punches through to an undialable candidate, such as a node behind a NAT,
-and keeps, in each directory a punch runs in, its last link to a node that
-answers the rendezvous exchange: the reflector every punch needs at both
-ends.
-Beyond a resilience floor, it keeps a link for the cheaper or independent
-routes it adds, on round trips read at their 80th percentile over five
-minutes
+The topology source learns of candidate peers at the rendezvous exchange and
+from the directory of each scope it is in
+([ADR-0032](/docs/adrs/0032-replicate-the-node-directory-on-every-node.md)).
+It punches through to an undialable candidate, such as a node behind a NAT,
+off a reflector: a dialable node it keeps a link to in each directory a
+punch runs in.
+
+Every link starts passive: it carries all but beacons, so no lasting route
+forms across it, and the cap does not count it
+([ADR-0044](/docs/adrs/0044-keep-a-dialable-neighbor-in-each-directory-on-a-passive-link.md)).
+A link turns active at once to meet the resilience floor or reach a stranded
+tier. One that adds a cheaper or independent route is proposed: it opens
+passive, and each end sends its initial beaconing over it once, so its routes
+serve as a promoted link's would; either end turns it active once echoes over
+it or its traffic prove it. A retired link drains: it turns passive and closes
+once the routes across it go stale.
+Round trips are read at their 80th percentile over five minutes
 ([ADR-0038](/docs/adrs/0038-read-round-trips-at-their-80th-percentile-over-five-minutes.md)).
-Every link change reshapes paths network-wide, so paths react within seconds
-and links change only on lasting evidence
+Paths react within seconds, links only to lasting evidence
 ([ADR-0039](/docs/adrs/0039-let-paths-react-links-settle-and-clusters-hold-still.md)),
-and a change waits while another node's, announced in the directory, would
-serve or undo it
+and a link change waits while another node's, announced in the directory,
+would serve or undo it
 ([ADR-0037](/docs/adrs/0037-coordinate-link-changes-through-the-node-directory.md)).
 Nodes far closer to one another than to the rest form a cluster, which every
-node computes from the round trips and bounds the directory publishes;
-outside its cluster, a node links only through the member pairs the round
-trips choose. The topology source names each cluster's members a group in
-the node tags, which beaconing reads
+node computes from the directory; a cluster links outward only through the
+member pairs the round trips choose, and its members share a group tag that
+beaconing reads
 ([ADR-0041](/docs/adrs/0041-describe-nodes-by-tags-their-sources-apply.md)).
-A new link set lands as a new data plane generation built from the neighbor
-table; within a generation, the liveness verdict stops and resumes
-forwarding on a link. The node bus carries link state to beaconing, path
-composition, the sockets, and the topology source.
+
+A new link set lands as a new data plane generation; within one, the
+liveness verdict stops and resumes forwarding on a link. The node bus
+carries link state to beaconing, path composition, the sockets, and the
+topology source.
 
 ### Load
 
 Each node brakes each of its links at the limit its echoes to the next hop
-read, holding the excess in the link's queue, whose fill marks the packets
-that come back over the link. Each source slows its traffic to a destination
-on the marks its probes' replies bring back, and its leases leave the paths
-that run hot. The readings the topology source retires links by, and the
-delays its beacons declare from them, leave load out: a probe or echo whose
-answer came back marked, or that left by a throttled link, one whose rate
-held data back, counts for nothing, and a reading keeps its last value while
-its span holds one. Its promotions read every probe, so the delay a lasting
-load adds to the routes between two nodes buys the link between them, and it
-keeps the links load reaches: a route that took a loaded probe within the
-reading's span is no alternative to a link, and a link whose echoes took one
-is neither retired nor evicted. A link whose control messages the load loses
-stays up in demand mode on the echoes
+read, holding the excess in the link's queue, whose fill marks the packets that
+come back over the link. Each source slows its traffic to a destination on the
+marks its probes' replies bring back, and its leases leave the paths that run
+hot. While a link of the node was throttled within the reading's span, the node
+also marks what comes back over its passive links, so a lease takes a proposed
+link's paths only where every path runs hot. The readings the topology source
+retires links by, and the delays its beacons declare from them, leave load out:
+a probe or echo whose answer came back marked, or that left by a throttled
+link, one whose rate held data back, counts for nothing, and a reading keeps
+its last value while its span holds one. Its promotions read every probe, so
+the delay a lasting load adds to the routes between two nodes proposes the link
+between them, and it keeps the links load reaches: a route that took a loaded
+probe within the reading's span is no alternative to a link, and a link whose
+echoes took one is neither retired nor evicted. A link whose control messages
+the load loses stays up in demand mode on the echoes
 ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
 
 ### Endhost service

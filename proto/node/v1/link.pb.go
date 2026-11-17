@@ -21,11 +21,75 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// LinkMode is a link's mode, which both ends hold alike: active, carrying
+// beacons and taking a slot of each end's link cap, or one of the passive
+// modes, which carry no beacons but a proposed link's initial beaconing.
+type LinkMode int32
+
+const (
+	// LINK_MODE_DORMANT is a passive link no promotion proposed and no
+	// retirement drained, which carries no paths: the mode a link starts in.
+	LinkMode_LINK_MODE_DORMANT LinkMode = 0
+	// LINK_MODE_PROPOSED is a passive link a promotion proposed: each end
+	// sends its initial beaconing over it once.
+	LinkMode_LINK_MODE_PROPOSED LinkMode = 1
+	// LINK_MODE_DRAINING is an active link the link policy retired, whose
+	// paths go stale before it closes.
+	LinkMode_LINK_MODE_DRAINING LinkMode = 2
+	// LINK_MODE_ACTIVE is a link that carries beacons.
+	LinkMode_LINK_MODE_ACTIVE LinkMode = 3
+)
+
+// Enum value maps for LinkMode.
+var (
+	LinkMode_name = map[int32]string{
+		0: "LINK_MODE_DORMANT",
+		1: "LINK_MODE_PROPOSED",
+		2: "LINK_MODE_DRAINING",
+		3: "LINK_MODE_ACTIVE",
+	}
+	LinkMode_value = map[string]int32{
+		"LINK_MODE_DORMANT":  0,
+		"LINK_MODE_PROPOSED": 1,
+		"LINK_MODE_DRAINING": 2,
+		"LINK_MODE_ACTIVE":   3,
+	}
+)
+
+func (x LinkMode) Enum() *LinkMode {
+	p := new(LinkMode)
+	*p = x
+	return p
+}
+
+func (x LinkMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (LinkMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_node_v1_link_proto_enumTypes[0].Descriptor()
+}
+
+func (LinkMode) Type() protoreflect.EnumType {
+	return &file_proto_node_v1_link_proto_enumTypes[0]
+}
+
+func (x LinkMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use LinkMode.Descriptor instead.
+func (LinkMode) EnumDescriptor() ([]byte, []int) {
+	return file_proto_node_v1_link_proto_rawDescGZIP(), []int{0}
+}
+
 // LinkRequest asks the peer to admit a direct link between the two nodes,
 // riding the control endpoint's authenticated channel: the requester is
 // named by its verified certificate chain, never by a claim. It tells the
 // acceptor how the requester sees it on the link, and whether the
-// acceptor's rendezvous port answered there.
+// acceptor's rendezvous port answered there, and names the mode the
+// requester asks the link to hold: the requester's whole side, so that
+// either end sends the request again to change the link's mode.
 type LinkRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// local_addr is the requester's link local underlay address, "host:port".
@@ -39,8 +103,10 @@ type LinkRequest struct {
 	// rendezvous_answered reports whether the acceptor's rendezvous port
 	// answered the requester's binding request at the observed host.
 	RendezvousAnswered bool `protobuf:"varint,4,opt,name=rendezvous_answered,json=rendezvousAnswered,proto3" json:"rendezvous_answered,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// mode is the mode the requester asks the link to hold.
+	Mode          LinkMode `protobuf:"varint,5,opt,name=mode,proto3,enum=node.v1.LinkMode" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LinkRequest) Reset() {
@@ -101,10 +167,17 @@ func (x *LinkRequest) GetRendezvousAnswered() bool {
 	return false
 }
 
+func (x *LinkRequest) GetMode() LinkMode {
+	if x != nil {
+		return x.Mode
+	}
+	return LinkMode_LINK_MODE_DORMANT
+}
+
 // LinkReply carries the acceptor's side of the link — the address and
 // interface ID the requester sends to — and tells the requester how the
-// acceptor sees it on the link, and whether the requester's rendezvous port
-// answered there.
+// acceptor sees it on the link, whether the requester's rendezvous port
+// answered there, and the mode the link holds.
 type LinkReply struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// local_addr is the acceptor's link local underlay address, "host:port".
@@ -118,8 +191,13 @@ type LinkReply struct {
 	// rendezvous_answered reports whether the requester's rendezvous port
 	// answered the acceptor's binding request at the observed host.
 	RendezvousAnswered bool `protobuf:"varint,4,opt,name=rendezvous_answered,json=rendezvousAnswered,proto3" json:"rendezvous_answered,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// mode is the mode the acceptor holds the link in once it handled the
+	// request, which the requester holds it in too: the one asked for, but
+	// where an activation found the acceptor's active links at its cap, the
+	// mode the link held before, dormant for a new link.
+	Mode          LinkMode `protobuf:"varint,5,opt,name=mode,proto3,enum=node.v1.LinkMode" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LinkReply) Reset() {
@@ -178,6 +256,13 @@ func (x *LinkReply) GetRendezvousAnswered() bool {
 		return x.RendezvousAnswered
 	}
 	return false
+}
+
+func (x *LinkReply) GetMode() LinkMode {
+	if x != nil {
+		return x.Mode
+	}
+	return LinkMode_LINK_MODE_DORMANT
 }
 
 // PunchRequest asks the peer to open its NAT toward the requester for the
@@ -435,19 +520,21 @@ var File_proto_node_v1_link_proto protoreflect.FileDescriptor
 
 const file_proto_node_v1_link_proto_rawDesc = "" +
 	"\n" +
-	"\x18proto/node/v1/link.proto\x12\anode.v1\"\x8e\x01\n" +
+	"\x18proto/node/v1/link.proto\x12\anode.v1\"\xb5\x01\n" +
 	"\vLinkRequest\x12\x1d\n" +
 	"\n" +
 	"local_addr\x18\x01 \x01(\tR\tlocalAddr\x12\x13\n" +
 	"\x05if_id\x18\x02 \x01(\rR\x04ifId\x12\x1a\n" +
 	"\bobserved\x18\x03 \x01(\tR\bobserved\x12/\n" +
-	"\x13rendezvous_answered\x18\x04 \x01(\bR\x12rendezvousAnswered\"\x8c\x01\n" +
+	"\x13rendezvous_answered\x18\x04 \x01(\bR\x12rendezvousAnswered\x12%\n" +
+	"\x04mode\x18\x05 \x01(\x0e2\x11.node.v1.LinkModeR\x04mode\"\xb3\x01\n" +
 	"\tLinkReply\x12\x1d\n" +
 	"\n" +
 	"local_addr\x18\x01 \x01(\tR\tlocalAddr\x12\x13\n" +
 	"\x05if_id\x18\x02 \x01(\rR\x04ifId\x12\x1a\n" +
 	"\bobserved\x18\x03 \x01(\tR\bobserved\x12/\n" +
-	"\x13rendezvous_answered\x18\x04 \x01(\bR\x12rendezvousAnswered\"~\n" +
+	"\x13rendezvous_answered\x18\x04 \x01(\bR\x12rendezvousAnswered\x12%\n" +
+	"\x04mode\x18\x05 \x01(\x0e2\x11.node.v1.LinkModeR\x04mode\"~\n" +
 	"\fPunchRequest\x12%\n" +
 	"\x0ereflexive_addr\x18\x01 \x01(\tR\rreflexiveAddr\x12\x14\n" +
 	"\x05nonce\x18\x02 \x01(\fR\x05nonce\x12\x13\n" +
@@ -462,7 +549,12 @@ const file_proto_node_v1_link_proto_rawDesc = "" +
 	"\x05nonce\x18\x02 \x01(\fR\x05nonce\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\fR\tdirectory\"8\n" +
 	"\x0fPunchProbeReply\x12%\n" +
-	"\x0ereflexive_addr\x18\x01 \x01(\tR\rreflexiveAddr2\xbd\x01\n" +
+	"\x0ereflexive_addr\x18\x01 \x01(\tR\rreflexiveAddr*g\n" +
+	"\bLinkMode\x12\x15\n" +
+	"\x11LINK_MODE_DORMANT\x10\x00\x12\x16\n" +
+	"\x12LINK_MODE_PROPOSED\x10\x01\x12\x16\n" +
+	"\x12LINK_MODE_DRAINING\x10\x02\x12\x14\n" +
+	"\x10LINK_MODE_ACTIVE\x10\x032\xbd\x01\n" +
 	"\vLinkService\x123\n" +
 	"\aRequest\x12\x14.node.v1.LinkRequest\x1a\x12.node.v1.LinkReply\x123\n" +
 	"\x05Punch\x12\x15.node.v1.PunchRequest\x1a\x13.node.v1.PunchReply\x12D\n" +
@@ -481,27 +573,31 @@ func file_proto_node_v1_link_proto_rawDescGZIP() []byte {
 	return file_proto_node_v1_link_proto_rawDescData
 }
 
+var file_proto_node_v1_link_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_proto_node_v1_link_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_proto_node_v1_link_proto_goTypes = []any{
-	(*LinkRequest)(nil),       // 0: node.v1.LinkRequest
-	(*LinkReply)(nil),         // 1: node.v1.LinkReply
-	(*PunchRequest)(nil),      // 2: node.v1.PunchRequest
-	(*PunchReply)(nil),        // 3: node.v1.PunchReply
-	(*PunchProbeRequest)(nil), // 4: node.v1.PunchProbeRequest
-	(*PunchProbeReply)(nil),   // 5: node.v1.PunchProbeReply
+	(LinkMode)(0),             // 0: node.v1.LinkMode
+	(*LinkRequest)(nil),       // 1: node.v1.LinkRequest
+	(*LinkReply)(nil),         // 2: node.v1.LinkReply
+	(*PunchRequest)(nil),      // 3: node.v1.PunchRequest
+	(*PunchReply)(nil),        // 4: node.v1.PunchReply
+	(*PunchProbeRequest)(nil), // 5: node.v1.PunchProbeRequest
+	(*PunchProbeReply)(nil),   // 6: node.v1.PunchProbeReply
 }
 var file_proto_node_v1_link_proto_depIdxs = []int32{
-	0, // 0: node.v1.LinkService.Request:input_type -> node.v1.LinkRequest
-	2, // 1: node.v1.LinkService.Punch:input_type -> node.v1.PunchRequest
-	4, // 2: node.v1.LinkService.PunchProbe:input_type -> node.v1.PunchProbeRequest
-	1, // 3: node.v1.LinkService.Request:output_type -> node.v1.LinkReply
-	3, // 4: node.v1.LinkService.Punch:output_type -> node.v1.PunchReply
-	5, // 5: node.v1.LinkService.PunchProbe:output_type -> node.v1.PunchProbeReply
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0, // 0: node.v1.LinkRequest.mode:type_name -> node.v1.LinkMode
+	0, // 1: node.v1.LinkReply.mode:type_name -> node.v1.LinkMode
+	1, // 2: node.v1.LinkService.Request:input_type -> node.v1.LinkRequest
+	3, // 3: node.v1.LinkService.Punch:input_type -> node.v1.PunchRequest
+	5, // 4: node.v1.LinkService.PunchProbe:input_type -> node.v1.PunchProbeRequest
+	2, // 5: node.v1.LinkService.Request:output_type -> node.v1.LinkReply
+	4, // 6: node.v1.LinkService.Punch:output_type -> node.v1.PunchReply
+	6, // 7: node.v1.LinkService.PunchProbe:output_type -> node.v1.PunchProbeReply
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proto_node_v1_link_proto_init() }
@@ -514,13 +610,14 @@ func file_proto_node_v1_link_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_node_v1_link_proto_rawDesc), len(file_proto_node_v1_link_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_proto_node_v1_link_proto_goTypes,
 		DependencyIndexes: file_proto_node_v1_link_proto_depIdxs,
+		EnumInfos:         file_proto_node_v1_link_proto_enumTypes,
 		MessageInfos:      file_proto_node_v1_link_proto_msgTypes,
 	}.Build()
 	File_proto_node_v1_link_proto = out.File

@@ -81,6 +81,18 @@ func (s LinkState) Established(ifID uint16) bool {
 	return ok && l.Entry.State == links.StateEstablished
 }
 
+// Mode returns the mode of the interface's live entry; dormant when the
+// state holds no entry for it.
+func (s LinkState) Mode(ifID uint16) links.Mode {
+	return s.links[ifID].Entry.Mode
+}
+
+// Active reports whether the interface's live entry is active, the link a
+// beacon may cross; false when the state holds no entry for it.
+func (s LinkState) Active(ifID uint16) bool {
+	return s.Mode(ifID) == links.ModeActive
+}
+
 // Observed returns the source the interface's link last observed its peer
 // at; zero when the state holds none.
 func (s LinkState) Observed(ifID uint16) netip.AddrPort {

@@ -656,10 +656,10 @@ func statesOf(t *testing.T, store *memory.DB, ia addr.IA) []links.State {
 
 // TestStrandedRedialRespectsTable checks what a revival reads from the
 // table: a retired entry whose neighbor holds a live one stays retired, the
-// named live entries at the cap revive nothing, an answer naming a
-// neighbor the table holds live revives nothing, and of two retired entries
-// of one neighbor only the first revives, the second reading the first's
-// revival.
+// passive entries at their bound revive nothing, for a revived entry is
+// passive, an answer naming a neighbor the table holds live revives
+// nothing, and of two retired entries of one neighbor only the first
+// revives, the second reading the first's revival.
 func TestStrandedRedialRespectsTable(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = rendezvousIA
@@ -677,16 +677,16 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 		}
 	})
 
-	t.Run("the cap", func(t *testing.T) {
+	t.Run("the passive bound", func(t *testing.T) {
 		entries := []*links.Link{retiredLink(rendezvousIA, f.addr, 40003)}
-		for i := range MaxNeighbors {
+		for i := range PassiveBound {
 			entries = append(entries,
 				liveLink(addr.MustIAFrom(20, 0xfd0000000080+addr.AS(i)), uint16(40100+2*i)))
 		}
 		z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000072), entries...)
 		z.dialJoins(context.Background())
 		if got := statesOf(t, store, rendezvousIA); !slices.Equal(got, retired) {
-			t.Errorf("the retired entry at the cap = %v, want %v", got, retired)
+			t.Errorf("the retired entry at the passive bound = %v, want %v", got, retired)
 		}
 	})
 
@@ -849,6 +849,12 @@ type fakeLinkServiceClient struct {
 	err      error
 	requests atomic.Int32
 	last     atomic.Pointer[nodev1.LinkRequest]
+	// refuses makes the peer refuse every activation, holding the link
+	// dormant.
+	refuses bool
+	// answers, where nonzero, is the mode every reply names, whatever is
+	// asked.
+	answers nodev1.LinkMode
 }
 
 func (c *fakeLinkServiceClient) Request(
@@ -859,7 +865,15 @@ func (c *fakeLinkServiceClient) Request(
 	if c.err != nil {
 		return nil, c.err
 	}
-	return &nodev1.LinkReply{LocalAddr: c.reply.LocalAddr, IfId: c.reply.IfId, Observed: fakeSeen}, nil
+	mode := req.Mode
+	if c.refuses && mode == nodev1.LinkMode_LINK_MODE_ACTIVE {
+		mode = nodev1.LinkMode_LINK_MODE_DORMANT
+	}
+	if c.answers != 0 {
+		mode = c.answers
+	}
+	return &nodev1.LinkReply{LocalAddr: c.reply.LocalAddr, IfId: c.reply.IfId, Observed: fakeSeen,
+		Mode: mode}, nil
 }
 
 func (c *fakeLinkServiceClient) Punch(
@@ -954,9 +968,9 @@ func TestProviderAddresses(t *testing.T) {
 }
 
 // TestProviderPeers checks the reports the provider signs: each names the
-// node's established link to its peer whose verdict is up, the lowest
-// interface where several reach it, as the link state stands at the
-// signing — none for a down link, a candidate, or a peer with no link — and
+// node's active link to its peer whose verdict is up, the lowest interface
+// where several reach it, as the link state stands at the signing — none
+// for a down link, a passive one, a candidate, or a peer with no link — and
 // the round trip's bounds; the cluster reported is the one signed, and a
 // new report wakes the signing.
 func TestProviderPeers(t *testing.T) {
@@ -966,17 +980,20 @@ func TestProviderPeers(t *testing.T) {
 	}
 	z.directory = NewNodeDirectory(NodeDirectoryConfig{IA: directoryIA})
 	z.linkState = new(bus.Topic[bus.LinkState])
-	established := func(ia addr.IA, ifID uint16) links.Link {
-		return links.Link{NeighborIA: ia, IfID: ifID, State: links.StateEstablished}
+	active := func(ia addr.IA, ifID uint16) links.Link {
+		return links.Link{NeighborIA: ia, IfID: ifID, State: links.StateEstablished, Mode: links.ModeActive}
 	}
-	candidate := established(selC, 7)
-	candidate.State = links.StateCandidate
+	candidate := active(selC, 7)
+	candidate.State, candidate.Mode = links.StateCandidate, links.ModeDormant
+	passive := active(selD, 6)
+	passive.Mode = links.ModeDormant
 	z.linkState.Publish(bus.NewLinkState(
-		bus.Link{Entry: established(selA, 4)},
-		bus.Link{Entry: established(selA, 2), Down: true},
-		bus.Link{Entry: established(selB, 5)},
-		bus.Link{Entry: established(selB, 3)},
+		bus.Link{Entry: active(selA, 4)},
+		bus.Link{Entry: active(selA, 2), Down: true},
+		bus.Link{Entry: active(selB, 5)},
+		bus.Link{Entry: active(selB, 3)},
 		bus.Link{Entry: candidate},
+		bus.Link{Entry: passive},
 	))
 	id := bus.DirectoryID{1}
 	reliance := []segment.LinkID{{IA: selC, IfID: 3}}
@@ -1036,9 +1053,9 @@ func linkClientOf(fakes map[*links.Link]*fakeLinkServiceClient) *linkClient {
 
 // TestLinkClientExchangesWhatEachEndSees checks the exchange's reports from
 // the requester's side: the request names how the node sees the peer — the
-// link's observation, else the entry's locator — and whether the peer's
-// rendezvous port answered there; and the node records what the reply
-// reports of it, on the entry's interface.
+// link's observation, else the entry's locator — whether the peer's
+// rendezvous port answered there, and the mode asked for; and the node
+// records what the reply reports of it, on the entry's interface.
 func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 	l := liveLink(linkIA, 40091)
 	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "127.0.0.1:4242", IfId: 9}}
@@ -1058,12 +1075,16 @@ func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 		reports = append(reports, report{ifID, observed, answered})
 	}
 	peer := &scion.Addr{IA: linkIA, Service: addr.SvcCS}
-	if _, err := c.Link(t.Context(), peer, l); err != nil {
-		t.Fatal(err)
+	if reply, err := c.Link(t.Context(), peer, l, links.ModeActive); err != nil ||
+		reply.Mode != nodev1.LinkMode_LINK_MODE_ACTIVE {
+
+		t.Fatalf("the activation answered %v, %v; want the mode the peer grants", reply, err)
 	}
-	if req := fake.last.Load(); req.Observed != l.Remote.String() || req.RendezvousAnswered {
-		t.Errorf("the request reports %q (answered %t), want the locator %v unanswered",
-			req.Observed, req.RendezvousAnswered, l.Remote)
+	if req := fake.last.Load(); req.Observed != l.Remote.String() || req.RendezvousAnswered ||
+		req.Mode != nodev1.LinkMode_LINK_MODE_ACTIVE {
+
+		t.Errorf("the request reports %q (answered %t, %v), want the locator %v unanswered, active",
+			req.Observed, req.RendezvousAnswered, req.Mode, l.Remote)
 	}
 	if want := []report{{l.IfID, netip.MustParseAddrPort(fakeSeen), false}}; !slices.Equal(reports, want) {
 		t.Errorf("recorded %v, want %v", reports, want)
@@ -1072,11 +1093,12 @@ func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 	observed := netip.MustParseAddrPort("192.0.2.77:31077")
 	c.links = new(bus.Topic[bus.LinkState])
 	c.links.Publish(bus.NewLinkState(bus.Link{Entry: *l, Observed: observed}))
-	if _, err := c.Link(t.Context(), peer, l); err != nil {
+	if _, err := c.Link(t.Context(), peer, l, links.ModeDraining); err != nil {
 		t.Fatal(err)
 	}
-	if req := fake.last.Load(); req.Observed != observed.String() {
-		t.Errorf("the request reports %q, want the link's observation %v", req.Observed, observed)
+	if req := fake.last.Load(); req.Observed != observed.String() || req.Mode != nodev1.LinkMode_LINK_MODE_DRAINING {
+		t.Errorf("the request reports %q (%v), want the link's observation %v, draining",
+			req.Observed, req.Mode, observed)
 	}
 	want := []netip.AddrPort{
 		netip.AddrPortFrom(l.Remote.Addr(), RendezvousPort),
@@ -1084,6 +1106,22 @@ func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 	}
 	if !slices.Equal(echoed, want) {
 		t.Errorf("echoed %v, want %v", echoed, want)
+	}
+}
+
+// TestLinkClientRefusesAnUnknownMode checks the reply's validation: a reply
+// naming no known mode fails the request, and the node records nothing it
+// reports.
+func TestLinkClientRefusesAnUnknownMode(t *testing.T) {
+	l := liveLink(linkIA, 40091)
+	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "127.0.0.1:4242", IfId: 9}, answers: 7}
+	c := linkClientOf(map[*links.Link]*fakeLinkServiceClient{l: fake})
+	recorded := false
+	c.seen = func(uint16, netip.AddrPort, bool) { recorded = true }
+	peer := &scion.Addr{IA: linkIA, Service: addr.SvcCS}
+	if reply, err := c.Link(t.Context(), peer, l, links.ModeActive); err == nil || recorded {
+		t.Errorf("a reply naming mode 7 answered %v, %v, recorded %v; want an error, nothing recorded",
+			reply, err, recorded)
 	}
 }
 
@@ -1170,6 +1208,108 @@ func TestConfirmRecordsTheObservation(t *testing.T) {
 				t.Errorf("recorded remote = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestConfirmAsksTheFloorsMode checks the mode a confirm asks for: a
+// candidate's, active while the node's active up links are fewer than the
+// floor, its passive and down ones aside, and the mode it holds once they
+// meet it; an established entry's, the mode it holds, whatever the floor.
+func TestConfirmAsksTheFloorsMode(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		state           links.State
+		mode            links.Mode
+		floor, passives int  // the node's other active and passive links
+		down            bool // the other links' verdicts
+		want            links.Mode
+	}{
+		{name: "a candidate below the floor", state: links.StateCandidate, floor: NeighborFloor - 1,
+			want: links.ModeActive},
+		{name: "a candidate beside passive links", state: links.StateCandidate, passives: NeighborFloor,
+			want: links.ModeActive},
+		{name: "a candidate beside down links", state: links.StateCandidate, floor: NeighborFloor, down: true,
+			want: links.ModeActive},
+		{name: "a candidate at the floor", state: links.StateCandidate, floor: NeighborFloor,
+			want: links.ModeDormant},
+		{name: "a dormant entry below the floor", state: links.StateEstablished, want: links.ModeDormant},
+		{name: "a draining entry below the floor", state: links.StateEstablished, mode: links.ModeDraining,
+			want: links.ModeDraining},
+		{name: "an active entry at the floor", state: links.StateEstablished, mode: links.ModeActive,
+			floor: NeighborFloor, want: links.ModeActive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := memory.New()
+			b := bus.New()
+			z := &Provider{}
+			z.Wire(topology.Environment{Store: store, Bus: b})
+			var ls []bus.Link
+			for i := range tc.floor + tc.passives {
+				other := &links.Link{
+					NeighborIA: addr.MustIAFrom(1, 0xff0000000200+addr.AS(i)),
+					Local:      netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(40100+i)),
+					Remote:     netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), uint16(26100+i)),
+					State:      links.StateEstablished,
+				}
+				if i < tc.floor {
+					other.Mode = links.ModeActive
+				}
+				if err := store.Insert(context.Background(), other); err != nil {
+					t.Fatal(err)
+				}
+				ls = append(ls, bus.Link{Entry: *other, Down: tc.down})
+			}
+			l := &links.Link{
+				NeighborIA: linkIA,
+				Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
+				Remote:     netip.MustParseAddrPort("203.0.113.9:26000"),
+				State:      tc.state,
+				Mode:       tc.mode,
+			}
+			if err := store.Insert(context.Background(), l); err != nil {
+				t.Fatal(err)
+			}
+			b.Links().Publish(bus.NewLinkState(append(ls, bus.Link{Entry: *l})...))
+			fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "203.0.113.9:26000", IfId: 7}}
+			z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{l: fake})
+			if !z.confirmEntry(context.Background(), l) {
+				t.Fatal("the confirm did not land")
+			}
+			if got := links.Mode(fake.last.Load().Mode); got != tc.want {
+				t.Errorf("the confirm asked %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConfirmLandsThePeersMode checks the mode a confirm records: the one
+// the peer's reply names, an active entry the peer holds dormant turning
+// dormant, so a restart finds both ends in one mode.
+func TestConfirmLandsThePeersMode(t *testing.T) {
+	store := memory.New()
+	b := bus.New()
+	z := &Provider{}
+	z.Wire(topology.Environment{Store: store, Bus: b})
+	l := &links.Link{
+		NeighborIA: linkIA,
+		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
+		Remote:     netip.MustParseAddrPort("203.0.113.9:26000"),
+		RemoteIfID: 7,
+		State:      links.StateEstablished,
+		Mode:       links.ModeActive,
+	}
+	if err := store.Insert(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	b.Links().Publish(bus.NewLinkState(bus.Link{Entry: *l}))
+	z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{
+		l: {reply: &nodev1.LinkReply{LocalAddr: "203.0.113.9:26000", IfId: 7}, refuses: true},
+	})
+	if !z.confirmEntry(context.Background(), l) {
+		t.Fatal("the confirm did not land")
+	}
+	if got := entryByIfID(t, store, l.IfID).Mode; got != links.ModeDormant {
+		t.Errorf("the entry its peer holds dormant is %v", got)
 	}
 }
 
@@ -1495,13 +1635,15 @@ func TestPunchedLinks(t *testing.T) {
 // directory whose own report there says an address answers and whose
 // established link joining the directory is up, never one whose link is
 // down, nor a candidate, nor a node that reports itself undialable, nor a
-// neighbor whose link joins another directory.
+// neighbor whose link joins another directory; of several, the one with
+// the least round trip reported, one with none reported last.
 func TestPickReflector(t *testing.T) {
 	entry := func(ia addr.IA, ifID uint16, state links.State) *links.Link {
 		l := liveLink(ia, 40060+ifID)
 		l.IfID, l.State = ifID, state
 		return l
 	}
+	ms := time.Millisecond
 	id, other := bus.DirectoryID{5}, bus.DirectoryID{6}
 	view := bus.NewDirectory(map[uint16]bus.DirectoryID{1: id, 2: id, 3: id, 4: other},
 		bus.NewScope(id,
@@ -1514,21 +1656,28 @@ func TestPickReflector(t *testing.T) {
 		name     string
 		entries  []*links.Link
 		verdicts map[uint16]bool
+		rtts     map[addr.IA]time.Duration
 		want     string
 	}{
 		{"the first one up", []*links.Link{entry(linkIA, 1, links.StateEstablished),
-			entry(linkIA2, 2, links.StateEstablished)}, nil, "192.0.2.1:30043"},
+			entry(linkIA2, 2, links.StateEstablished)}, nil, nil, "192.0.2.1:30043"},
+		{"the fastest", []*links.Link{entry(linkIA, 1, links.StateEstablished),
+			entry(linkIA2, 2, links.StateEstablished)}, nil,
+			map[addr.IA]time.Duration{linkIA: 9 * ms, linkIA2: 3 * ms}, "192.0.2.2:30043"},
+		{"one measured before one not", []*links.Link{entry(linkIA, 1, links.StateEstablished),
+			entry(linkIA2, 2, links.StateEstablished)}, nil,
+			map[addr.IA]time.Duration{linkIA2: 30 * ms}, "192.0.2.2:30043"},
 		{"past a down one", []*links.Link{entry(linkIA, 1, links.StateEstablished),
-			entry(linkIA2, 2, links.StateEstablished)}, map[uint16]bool{1: false}, "192.0.2.2:30043"},
+			entry(linkIA2, 2, links.StateEstablished)}, map[uint16]bool{1: false}, nil, "192.0.2.2:30043"},
 		{"past a candidate", []*links.Link{entry(linkIA, 1, links.StateCandidate),
-			entry(linkIA2, 2, links.StateEstablished)}, nil, "192.0.2.2:30043"},
-		{"none dialable", []*links.Link{entry(rendezvousIA, 3, links.StateEstablished)}, nil, ""},
-		{"a link of another directory", []*links.Link{entry(selPeer, 4, links.StateEstablished)}, nil, ""},
+			entry(linkIA2, 2, links.StateEstablished)}, nil, nil, "192.0.2.2:30043"},
+		{"none dialable", []*links.Link{entry(rendezvousIA, 3, links.StateEstablished)}, nil, nil, ""},
+		{"a link of another directory", []*links.Link{entry(selPeer, 4, links.StateEstablished)}, nil, nil, ""},
 		{"none up", []*links.Link{entry(linkIA, 1, links.StateEstablished)},
-			map[uint16]bool{1: false}, ""},
+			map[uint16]bool{1: false}, nil, ""},
 	}
 	for _, tt := range tests {
-		got, ok := pickReflector(tt.entries, verdictState(tt.verdicts).Up, view, id)
+		got, ok := pickReflector(tt.entries, verdictState(tt.verdicts).Up, view, id, tt.rtts)
 		if want := tt.want != ""; ok != want || want && got != netip.MustParseAddrPort(tt.want) {
 			t.Errorf("%s: picked %v (%t), want %q", tt.name, got, ok, tt.want)
 		}
