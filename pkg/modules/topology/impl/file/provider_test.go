@@ -292,7 +292,7 @@ func TestFileReconcileActivates(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := f.entry(t, fileIA)
-	e.Mode = links.ModeDormant
+	e.Mode = links.ModePassive
 	if err := f.store.Update(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}

@@ -424,7 +424,6 @@ func (p *pacingPolicy) Requested(uint16, time.Time)     {}
 func (p *pacingPolicy) Echoed(uint16) time.Time         { return time.Time{} }
 func (p *pacingPolicy) Rate(uint16) float64             { return p.bps }
 func (p *pacingPolicy) Mark(uint16, float64) bool       { return false }
-func (p *pacingPolicy) Hot(time.Time) bool              { return false }
 
 func (p *pacingPolicy) Wrote(ifID uint16, packets, bytes int, held bool) {
 	p.mu.Lock()

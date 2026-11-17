@@ -46,25 +46,19 @@ message LinkReply {
   // mode is the mode the acceptor holds the link in once it handled the
   // request, which the requester holds it in too: the one asked for, but
   // where an activation found the acceptor's active links at its cap, the
-  // mode the link held before, dormant for a new link.
+  // mode the link held before, passive for a new link.
   LinkMode mode = 5;
 }
 
 // LinkMode is a link's mode, which both ends hold alike: active, carrying
-// beacons and taking a slot of each end's link cap, or one of the passive
-// modes, which carry no beacons but a proposed link's initial beaconing.
+// beacons and taking a slot of each end's link cap, or passive, carrying
+// none.
 enum LinkMode {
-  // LINK_MODE_DORMANT is a passive link no promotion proposed and no
-  // retirement drained, which carries no paths: the mode a link starts in.
-  LINK_MODE_DORMANT = 0;
-  // LINK_MODE_PROPOSED is a passive link a promotion proposed: each end
-  // sends its initial beaconing over it once.
-  LINK_MODE_PROPOSED = 1;
-  // LINK_MODE_DRAINING is an active link the link policy retired, whose
-  // paths go stale before it closes.
-  LINK_MODE_DRAINING = 2;
+  // LINK_MODE_PASSIVE is a link that carries no beacons: the mode a link
+  // starts in.
+  LINK_MODE_PASSIVE = 0;
   // LINK_MODE_ACTIVE is a link that carries beacons.
-  LINK_MODE_ACTIVE = 3;
+  LINK_MODE_ACTIVE = 1;
 }
 
 // PunchRequest asks the peer to open its NAT toward the requester for the

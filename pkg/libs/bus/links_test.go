@@ -12,8 +12,8 @@ import (
 
 // TestLinkState asserts the derivations: the table names every live entry's
 // neighbor, the usable links leave the down ones out, an interface no entry
-// holds is up, observed nowhere, not established, and dormant; each entry
-// reports its mode, and only an active one reads active.
+// holds is up, observed nowhere, and not active; only an active entry reads
+// active.
 func TestLinkState(t *testing.T) {
 	a, b := addr.MustIAFrom(1, 0xff0000000001), addr.MustIAFrom(1, 0xff0000000002)
 	c, d := addr.MustIAFrom(1, 0xff0000000003), addr.MustIAFrom(1, 0xff0000000004)
@@ -22,7 +22,7 @@ func TestLinkState(t *testing.T) {
 		Link{Entry: links.Link{IfID: 1, NeighborIA: a, State: links.StateEstablished}, Observed: seen},
 		Link{Entry: links.Link{IfID: 2, NeighborIA: b, State: links.StateCandidate}, Down: true},
 		Link{Entry: links.Link{IfID: 3, NeighborIA: c, State: links.StateEstablished,
-			Mode: links.ModeProposed}},
+			Mode: links.ModePassive}},
 		Link{Entry: links.Link{IfID: 4, NeighborIA: d, State: links.StateEstablished,
 			Mode: links.ModeActive}},
 	)
@@ -33,32 +33,25 @@ func TestLinkState(t *testing.T) {
 		t.Errorf("Usable() mismatch (-want +got):\n%s", diff)
 	}
 	for _, tc := range []struct {
-		ifID        uint16
-		up          bool
-		observed    netip.AddrPort
-		established bool
-		mode        links.Mode
+		ifID     uint16
+		up       bool
+		observed netip.AddrPort
+		active   bool
 	}{
-		{ifID: 1, up: true, observed: seen, established: true},
+		{ifID: 1, up: true, observed: seen},
 		{ifID: 2, up: false},
-		{ifID: 3, up: true, established: true, mode: links.ModeProposed},
-		{ifID: 4, up: true, established: true, mode: links.ModeActive},
+		{ifID: 3, up: true},
+		{ifID: 4, up: true, active: true},
 		{ifID: 5, up: true},
 	} {
 		if got := s.Up(tc.ifID); got != tc.up {
 			t.Errorf("Up(%d) = %v, want %v", tc.ifID, got, tc.up)
 		}
-		if got := s.Established(tc.ifID); got != tc.established {
-			t.Errorf("Established(%d) = %v, want %v", tc.ifID, got, tc.established)
-		}
 		if got := s.Observed(tc.ifID); got != tc.observed {
 			t.Errorf("Observed(%d) = %v, want %v", tc.ifID, got, tc.observed)
 		}
-		if got := s.Mode(tc.ifID); got != tc.mode {
-			t.Errorf("Mode(%d) = %v, want %v", tc.ifID, got, tc.mode)
-		}
-		if got := s.Active(tc.ifID); got != (tc.mode == links.ModeActive) {
-			t.Errorf("Active(%d) = %v, want %v", tc.ifID, got, tc.mode == links.ModeActive)
+		if got := s.Active(tc.ifID); got != tc.active {
+			t.Errorf("Active(%d) = %v, want %v", tc.ifID, got, tc.active)
 		}
 	}
 }

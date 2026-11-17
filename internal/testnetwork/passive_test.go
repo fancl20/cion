@@ -21,9 +21,10 @@ import (
 const (
 	// promotionBudget bounds how long a candidate whose link beats its
 	// routes takes to turn its link active on its pairs once its line
-	// opens: the promotion's hold on the binding requests, the pairs' two
-	// windows, and their verdict's hold, beside the windows' jitter and the
-	// establishment.
+	// opens: the promotion's hold on the binding requests and the window
+	// that proposes the link, whose pairs confirm it, or else the link's
+	// later pairs and their verdict's hold, beside the windows' jitter and
+	// the establishment.
 	promotionBudget = 10 * measured.SelectionInterval
 	// drainBudget bounds how long a link whose delay rose past its routes
 	// takes to drain: the direct side's bounds rising past the routes', and

@@ -183,17 +183,17 @@ func (s *LinkService) Request(
 
 // record lands the peer's entry as established, in the mode the request asks
 // for as the node grants it: an activation while the node's active links are
-// fewer than the cap, else the mode the entry held; a passive mode always,
+// fewer than the cap, else the mode the entry held; the passive mode always,
 // for a node may always stop beaconing. A peer the table lacks is admitted —
-// active under the cap, else dormant, and a passive mode as asked, under
-// the passive bound — with a fresh link address and interface ID, its
-// locator the link the request arrived on observed when it arrived over a
-// direct hop, else the request's claim. A peer the table holds keeps its
-// recorded locator unless the request rode the entry's own link — the
-// agreement of the request's arrival and the link's latest observation — in
-// which case the entry takes that observation as its locator. The identity
-// and the peer's interface ID refresh whatever the path the request rode: a
-// confirm over a composed path proves the identity without moving anything.
+// active under the cap, else passive, and passive as asked, under the
+// passive bound — with a fresh link address and interface ID, its locator
+// the link the request arrived on observed when it arrived over a direct
+// hop, else the request's claim. A peer the table holds keeps its recorded
+// locator unless the request rode the entry's own link — the agreement of
+// the request's arrival and the link's latest observation — in which case
+// the entry takes that observation as its locator. The identity and the
+// peer's interface ID refresh whatever the path the request rode: a confirm
+// over a composed path proves the identity without moving anything.
 func (s *LinkService) record(
 	ctx context.Context,
 	peer addr.IA,
@@ -223,7 +223,7 @@ func (s *LinkService) record(
 			linkAddr = observed
 		}
 		if mode == links.ModeActive && activeLinks(entries) >= s.MaxLinks {
-			mode = links.ModeDormant
+			mode = links.ModePassive
 		}
 		if passive := passiveLinks(entries); mode != links.ModeActive && passive >= s.MaxPassive {
 			return nil, connect.Errorf(connect.CodeResourceExhausted,

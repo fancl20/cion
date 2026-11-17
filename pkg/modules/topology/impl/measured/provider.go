@@ -78,10 +78,6 @@ type Config struct {
 	// band probes construct through, and the founding core's domain
 	// resolves through; the zero value is the kernel's.
 	Sockets underlay.Sockets
-	// Crossed returns when a data packet last crossed the link of an
-	// interface, either way, as the data plane records it: the traffic
-	// that proves a proposed link. Nil proves none by its traffic.
-	Crossed func(ifID uint16) time.Time
 
 	// Pacing shortens the loops' periods; zero values keep the production
 	// constants. The daemon never sets it — the integration tests do.
@@ -786,7 +782,6 @@ func (z *Provider) selectionConfig() SelectionConfig {
 		Paths:       z.env.Paths,
 		Requests:    z.env.Bus.PathRequests(),
 		Throttles:   z.env.Bus.Throttles(),
-		Crossed:     z.cfg.Crossed,
 		Conn:        z.probeConn,
 		ControlHost: z.cfg.ControlHost,
 		LinkHost:    z.cfg.ControlHost,
@@ -922,8 +917,9 @@ func (z *Provider) confirmJoins(ctx context.Context, landed map[uint16]bool, ret
 // found it below the floor with no reachable candidate from the directory —
 // dials what it knows: each retired entry revivable admits re-dials its
 // peer's rendezvous socket too, and an answered re-dial revives the entry as
-// a candidate, the state flip and the recorded sides, whose own link request
-// the caller sends, the confirm a promotion sends too. A revival records the
+// a passive candidate, whatever mode it retired in — the state and mode flip
+// and the recorded sides — whose own link request the caller sends, the
+// confirm a promotion sends too. A revival records the
 // rendezvous socket it dialed, for the revived link is this node's dial
 // whoever dialed the entry before. It keeps the entry's local address unless
 // a live entry now holds it — a later allocation drew the retired entry's
@@ -995,6 +991,7 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 		if revival {
 			l.Rendezvous = target
 			l.State = links.StateCandidate
+			l.Mode = links.ModePassive
 		}
 		err = z.env.Store.Update(ctx, l)
 		if revival && (errors.Is(err, links.ErrDuplicateNeighbor) ||

@@ -152,10 +152,6 @@ type SelectionConfig struct {
 	// throttled at or after it went counts for nothing in the direct side's
 	// reading. Nil throttles none.
 	Throttles *bus.Topic[bus.LinkThrottles]
-	// Crossed returns when a data packet last crossed the link of an
-	// interface, either way: the traffic that proves a proposed link. Nil
-	// proves none by its traffic.
-	Crossed func(ifID uint16) time.Time
 	// Conn carries the neighbors' SCMP echo probes and the service
 	// resolution that names each neighbor's host for them; its port is the
 	// reply address.
@@ -201,7 +197,7 @@ type SelectionConfig struct {
 func newSelection(cfg SelectionConfig) *selection {
 	return &selection{
 		cfg:     cfg,
-		backoff: loops.Attempts[addr.IA]{Backoff: loops.Backoff{Base: ProposalBackoff, Max: ProposalBackoffMax}},
+		backoff: loops.Attempts[addr.IA]{Backoff: loops.Backoff{Base: PromotionBackoff, Max: PromotionBackoffMax}},
 	}
 }
 
@@ -267,13 +263,12 @@ type selection struct {
 	// node's last reflectors: a drain leaves such a link passive, and only
 	// a down verdict closes it.
 	reflectors map[addr.IA]bool
-	// spans holds each passive link's span; pairs each passive link's pairs
-	// but a draining one's; and proposals the proposed links' traffic.
-	spans     map[addr.IA]span
-	pairs     map[addr.IA]*pairs
-	proposals map[addr.IA]*proposal
-	// backoff holds off proposing again each candidate whose proposed link
-	// closed without turning active.
+	// spans holds the span, and pairs the pairs, of each passive link the
+	// node dialed.
+	spans map[addr.IA]span
+	pairs map[addr.IA]*pairs
+	// backoff holds off the priced cases of each peer whose passive link
+	// closed, or whose activation the peer refused.
 	backoff loops.Attempts[addr.IA]
 	// activeSince holds when the window first found each active link
 	// active.
@@ -388,17 +383,16 @@ type peerStreak struct {
 
 // promotion is what a window found of a candidate's priced cases: the
 // direct side and the price they weighed, each case's verdict, and whether
-// the hold of each stands. A candidate the node holds a passive link to is
-// weighed on the link's pairs, and paired says so; one it holds no link to,
-// on its binding requests against its offer. Ceiling is what the second
-// route's verdict weighed the direct side against.
+// the hold of each stands. A candidate the node dialed a passive link to is
+// weighed on the link's pairs; one it holds no link to, on its binding
+// requests against its offer. Ceiling is what the second route's verdict
+// weighed the direct side against.
 type promotion struct {
 	direct, price  evidence.Estimate
 	ceiling        evidence.Estimate
 	beaten, second evidence.Verdict
 	beatenHeld     bool
 	secondHeld     bool
-	paired         bool
 }
 
 // uselessness is what a window found of an established link's useless test:
@@ -458,8 +452,7 @@ func (s *selection) pass(ctx context.Context) {
 
 	neighbors := s.neighbors(entries) // established and active, by IA
 	passive := s.passive(entries)     // established and passive, by IA
-	s.track(passive)
-	s.carry(passive)
+	s.track(neighbors, passive)
 	peers := s.peers()
 	belowFloor := s.upCount(neighbors) < NeighborFloor
 
@@ -468,8 +461,8 @@ func (s *selection) pass(ctx context.Context) {
 	// neighbor's direct side over the one-hop path, the candidate's by
 	// rendezvous echo at the address chosen among the ones its entries name.
 	// A candidate the node holds a passive link to is probed over the link,
-	// and its pairs sent. A candidate the window probes sparsely is read from
-	// its history between its runs.
+	// and its pairs sent where the node dialed the link. A candidate the
+	// window probes sparsely is read from its history between its runs.
 	samples := make(map[addr.IA]sample)
 	candidates := make([]target, 0, len(peers))
 	for _, p := range peers {
@@ -531,7 +524,7 @@ func (s *selection) pass(ctx context.Context) {
 	s.count(v, neighbors, passive, samples, ts)
 	s.promotions = make(map[addr.IA]promotion, len(candidates))
 	for _, e := range candidates {
-		s.weighPromotion(e.IA, passive, samples, ts)
+		s.weighPromotion(e.IA, samples, ts)
 	}
 	s.coord.observe(v, time.Now())
 	s.upLeft = false
@@ -1173,8 +1166,8 @@ func (s *selection) tagGroups(v *coordView) {
 // beaconer's entries declare: each established link's direct reading
 // halved, active or passive — half a round trip is the node's estimate of
 // the one-way delay the extension defines — so a link whose echoes ran
-// loaded declares its last value, and a passive link's initial beaconing
-// its delay. A link the window did not measure declares nothing.
+// loaded declares its last value, and a passive link turns active with its
+// delay declared. A link the window did not measure declares nothing.
 func (s *selection) declare(neighbors, passive map[addr.IA]*links.Link, samples map[addr.IA]sample) {
 	if s.cfg.Latencies == nil {
 		return
@@ -1251,21 +1244,21 @@ func (s *selection) tally(got *outcomes, ifID uint16, sent time.Time, rtt time.D
 // that keeps every cut transient, for no up link reaches the tier and the
 // measurements doubt every route into it, and the establishment rides the
 // rendezvous exchange that reaches where no path does. Both link the
-// candidate first where the node holds no link to it. Then each proposed
-// link, whichever end proposed it, turns active once it proves itself, the
-// fastest first: a promotion moves no path but those its initial beaconing
-// brought, so it takes none of the window's change, but one whose eviction
-// takes an up link, which is the window's change. The priced cases follow,
-// among the candidates the clustering allows: a single-route tier's second
-// member whose direct side beats the ceiling the second-route ratio leaves,
-// and a candidate whose direct side beats its own price by the band, each
-// once its hold stands, the fastest first; a beaten price is announced
-// first. Where the node holds a dormant link to the candidate, the link's
-// pairs weigh it and the link turns active; where it holds none, its binding
-// requests weigh it, and the link policy proposes the link where its backoff
-// allows. At the cap every activation requires an eviction that qualifies
-// against the candidate, the floor and stranded cases included, and a
-// proposal one that would.
+// candidate first where the node holds no link to it. The priced cases
+// follow, among the candidates the clustering and the backoff allow: a
+// single-route tier's second member whose direct side beats the ceiling the
+// second-route ratio leaves, and a candidate whose direct side beats its own
+// price by the band, each once its hold stands, the fastest first; a beaten
+// price is announced first, and stays announced until its promotion lands:
+// once proposed, until its link turns active or its span ends, whatever its
+// pairs read meanwhile. Where the node holds a passive link it dialed to the
+// candidate, the link's pairs weigh it and the link turns active; where it
+// holds none, its binding requests weigh it, and the link policy proposes
+// the link, which turns active once its pairs confirm it. A passive link the
+// peer dialed is the peer's to promote. Each window lands one promotion at
+// most, its change. At the cap every activation requires an eviction that
+// qualifies against the candidate, the floor and stranded cases included,
+// and a proposal one that would.
 func (s *selection) promote(
 	ctx context.Context,
 	entries []*links.Link,
@@ -1325,18 +1318,15 @@ func (s *selection) promote(
 		return
 	}
 
-	if s.promoteProposed(ctx, entries, neighbors, reachable, samples, ts, v) {
-		return
-	}
-
-	// The priced cases, among the candidates the clustering allows that no
-	// proposed link reaches — a second route for a single-route tier first,
-	// redundancy purchased at a bounded latency price, held for the pair's
-	// drawn windows, then any beaten price — the fastest winner either way.
+	// The priced cases, among the candidates the clustering and the backoff
+	// allow that the node holds no link to, or a passive link it dialed — a
+	// second route for a single-route tier first, redundancy purchased at a
+	// bounded latency price, held for the pair's drawn windows, then any
+	// beaten price — the fastest winner either way.
 	now := time.Now()
 	priced := func(e target) bool {
-		_, proposed := s.proposals[e.IA]
-		return s.allowed(v, e.IA) && !proposed && (passive[e.IA] != nil || s.backoff.Due(e.IA, now))
+		l := passive[e.IA]
+		return s.allowed(v, e.IA) && s.backoff.Due(e.IA, now) && (l == nil || dialed(l))
 	}
 	for _, e := range reachable {
 		p := s.promotions[e.IA]
@@ -1351,7 +1341,8 @@ func (s *selection) promote(
 	// The beaten prices: the fastest candidate whose direct side beats its
 	// price and that waits on no other node's change is announced, and at a
 	// later window, once its hold stands, its passive link turned active or
-	// its link proposed — every node reading the announcement first.
+	// its link proposed — every node reading the announcement first. A
+	// candidate whose proposal stands is announced already.
 	var announced addr.IA
 	for _, e := range reachable {
 		p := s.promotions[e.IA]
@@ -1363,19 +1354,22 @@ func (s *selection) promote(
 			continue
 		}
 		beaten := beatenVerdict(p)
-		switch {
-		case s.coord.promote != e.IA:
-			s.withdrawPromotion(neighbors, reachable, samples, v, e.IA)
+		announced = e.IA
+		if s.coord.promote != e.IA {
+			s.withdrawPromotion(neighbors, passive, reachable, samples, v, e.IA)
 			s.coord.promote = e.IA
-			s.record(PromotionAnnounced, e.IA.String(), "", "", beaten)
-		case p.beatenHeld && s.advance(ctx, entries, neighbors, passive, ts, samples, v, e, beaten):
+			if !s.standing(e.IA) {
+				s.record(PromotionAnnounced, e.IA.String(), "", "", beaten)
+				break
+			}
+		}
+		if p.beatenHeld && s.advance(ctx, entries, neighbors, passive, ts, samples, v, e, beaten) {
 			return
 		}
-		announced = e.IA
 		break
 	}
 	if announced == 0 {
-		s.withdrawPromotion(neighbors, reachable, samples, v, 0)
+		s.withdrawPromotion(neighbors, passive, reachable, samples, v, 0)
 		s.coord.promote = 0
 	}
 }
@@ -1400,29 +1394,26 @@ func (s *selection) advance(
 }
 
 // weighPromotion weighs a candidate's priced cases this window. A candidate
-// the node holds a passive link to is weighed on the link's pairs: the
+// the node dialed a passive link to is weighed on the link's pairs: the
 // link's estimate against the route's, over the pairs, its own price by the
 // band and, for a single-route tier, the ceiling the second-route room
 // leaves above that price; where no route but the link reaches it, the
-// link's echoes against its tier's price. A candidate the node holds no
-// link to is weighed on its binding requests: its direct side against its
-// own offer by the band, and against a single-route tier's ceiling. A
-// verdict better holds the candidate's promotion — the beaten price's for
-// PromoteWindows windows, the second route's for the pair's drawn windows,
-// but a proposed link's for PromoteWindows, its stagger run before its
-// proposal — on the two estimates; a window better in neither case
-// releases it. An unmeasured or unclassed candidate weighs nothing, nor one
-// whose link drains.
-func (s *selection) weighPromotion(ia addr.IA, passive map[addr.IA]*links.Link, samples map[addr.IA]sample, ts []tier) {
+// link's echoes against its tier's price. A candidate the node holds no link
+// to is weighed on its binding requests: its direct side against its own
+// offer by the band, and against a single-route tier's ceiling. A verdict
+// better holds the candidate's promotion — the beaten price's for
+// PromoteWindows windows, the second route's for the pair's drawn windows —
+// on the two estimates; a window better in neither case releases it. An
+// unmeasured or unclassed candidate weighs nothing.
+func (s *selection) weighPromotion(ia addr.IA, samples map[addr.IA]sample, ts []tier) {
 	sm, t := samples[ia], tierOf(ts, ia)
 	var p promotion
 	defer func() { s.promotions[ia] = p }()
-	if sm.direct == 0 || t == nil || passive[ia] != nil && passive[ia].Mode == links.ModeDraining {
+	if sm.direct == 0 || t == nil {
 		delete(s.promotionHolds, ia)
 		return
 	}
 	pr, paired := s.pairs[ia]
-	p.paired = paired
 	var held evidence.Estimate
 	switch {
 	case paired && !pr.unrouted:
@@ -1450,11 +1441,7 @@ func (s *selection) weighPromotion(ia addr.IA, passive map[addr.IA]*links.Link, 
 		p.beatenHeld = h.Stands(ia.String(), p.direct, held, windowsOf(PromoteWindows-1), s.clock())
 	}
 	if p.second == evidence.Better {
-		windows := promoteWindows(s.cfg.IA, ia)
-		if _, proposed := s.proposals[ia]; proposed {
-			windows = PromoteWindows
-		}
-		p.secondHeld = h.Stands(ia.String(), p.direct, held, windowsOf(windows-1), s.clock())
+		p.secondHeld = h.Stands(ia.String(), p.direct, held, windowsOf(promoteWindows(s.cfg.IA, ia)-1), s.clock())
 	}
 }
 
@@ -1485,11 +1472,12 @@ func windowsOf(n int) time.Duration {
 // withdrawPromotion records the withdrawal of the promotion the node
 // announced, for one of next or for none, beside what ended it: its peer no
 // longer a reachable candidate, its link no longer allowed, its price no
-// longer beaten, a wait on another node's change, or a faster candidate. A
-// promotion that landed, its peer now a neighbor or its link proposed, ends
-// without a record.
+// longer beaten, a wait on another node's change, its peer's backoff, or a
+// faster candidate. A promotion that landed, its peer now a neighbor, ends
+// without a record, as does one the peer took up, its passive link the
+// peer's, and one whose proposal stands, which stays announced.
 func (s *selection) withdrawPromotion(
-	neighbors map[addr.IA]*links.Link,
+	neighbors, passive map[addr.IA]*links.Link,
 	reachable []target,
 	samples map[addr.IA]sample,
 	v *coordView,
@@ -1497,13 +1485,8 @@ func (s *selection) withdrawPromotion(
 ) {
 
 	old := s.coord.promote
-	if old == 0 || old == next {
-		return
-	}
-	if _, ok := neighbors[old]; ok {
-		return
-	}
-	if _, ok := s.proposals[old]; ok {
+	if l := passive[old]; old == 0 || old == next || neighbors[old] != nil || l != nil && !dialed(l) ||
+		s.standing(old) {
 		return
 	}
 	var why string
@@ -1516,6 +1499,8 @@ func (s *selection) withdrawPromotion(
 		why = "its direct link no longer beats its own price"
 	case s.coord.waitsToPromote(v, s.cfg.IA, old, samples[old].candidates, time.Now()):
 		why = "it waits on another node's change"
+	case !s.backoff.Due(old, time.Now()):
+		why = "its peer backs off"
 	default:
 		why = "a faster candidate beats its own price"
 	}
@@ -1864,7 +1849,11 @@ func (s *selection) report(
 		if sm.direct == 0 {
 			continue
 		}
-		r := bus.PeerReport{IA: ia, RTT: s.coord.reportRTT(ia, sm.bounds.Value), Promoting: ia == s.coord.promote}
+		r := bus.PeerReport{
+			IA:        ia,
+			RTT:       s.coord.reportRTT(ia, sm.bounds.Value),
+			Promoting: ia == s.coord.promote || s.standing(ia),
+		}
 		r.Low, r.High = s.coord.reportBounds(ia, sm.lo, sm.hi)
 		if a, ok := s.coord.retiring[ia]; ok {
 			r.Retiring, r.Relies = true, a.relies

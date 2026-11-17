@@ -168,12 +168,10 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 // which every probe the joiner sends waits in. Through two reading spans of
 // the load, and two after it, no priced case turns a link between the joiner
 // and C active: a promotion may propose one, but each echo of its pairs
-// waits in the line beside an echo over the route, and the hot joiner marks
-// what comes back over the proposed link, so the flow keeps its cheaper
-// route and carries the link no traffic. The load can still take down the
-// joiner's idle link, whose control messages the full line drops, and the
-// floor then turns C's link active for reachability alone, which the lab
-// leaves to the floor.
+// waits in the line beside an echo over the route, so the pairs confirm
+// none. The load can still take down the joiner's idle link, whose control
+// messages the full line drops, and the floor then turns C's link active for
+// reachability alone, which the lab leaves to the floor.
 func TestFullLineBuysNoLink(t *testing.T) {
 	skipUnderRace(t)
 	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {

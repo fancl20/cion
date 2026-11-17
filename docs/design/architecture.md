@@ -258,15 +258,15 @@ It punches through to an undialable candidate, such as a node behind a NAT,
 off a reflector: a dialable node it keeps a link to in each directory a
 punch runs in.
 
-Every link starts passive: it carries all but beacons, so no lasting route
-forms across it, and the cap does not count it
+Every link starts passive: it carries all but beacons, so no route forms
+across it, and the cap does not count it
 ([ADR-0044](/docs/adrs/0044-keep-a-dialable-neighbor-in-each-directory-on-a-passive-link.md)).
 A link turns active at once to meet the resilience floor or reach a stranded
 tier. One that adds a cheaper or independent route is proposed: it opens
-passive, and each end sends its initial beaconing over it once, so its routes
-serve as a promoted link's would; either end turns it active once echoes over
-it or its traffic prove it. A retired link drains: it turns passive and closes
-once the routes across it go stale.
+passive, and turns active once echoes over it, each beside an echo over the
+route it would beat, confirm it, in the window that proposed it or later. A
+passive link is its dialer's to promote and close. A retired link drains: it
+turns passive and closes once the routes across it go stale.
 Round trips are read at their 80th percentile over five minutes
 ([ADR-0038](/docs/adrs/0038-read-round-trips-at-their-80th-percentile-over-five-minutes.md)).
 Paths react within seconds, links only to lasting evidence
@@ -291,18 +291,16 @@ Each node brakes each of its links at the limit its echoes to the next hop
 read, holding the excess in the link's queue, whose fill marks the packets that
 come back over the link. Each source slows its traffic to a destination on the
 marks its probes' replies bring back, and its leases leave the paths that run
-hot. While a link of the node was throttled within the reading's span, the node
-also marks what comes back over its passive links, so a lease takes a proposed
-link's paths only where every path runs hot. The readings the topology source
-retires links by, and the delays its beacons declare from them, leave load out:
-a probe or echo whose answer came back marked, or that left by a throttled
-link, one whose rate held data back, counts for nothing, and a reading keeps
-its last value while its span holds one. Its promotions read every probe, so
-the delay a lasting load adds to the routes between two nodes proposes the link
-between them, and it keeps the links load reaches: a route that took a loaded
-probe within the reading's span is no alternative to a link, and a link whose
-echoes took one is neither retired nor evicted. A link whose control messages
-the load loses stays up in demand mode on the echoes
+hot. The readings the topology source retires links by, and the delays its
+beacons declare from them, leave load out: a probe or echo whose answer came
+back marked, or that left by a throttled link, one whose rate held data back,
+counts for nothing, and a reading keeps its last value while its span holds
+one. Its promotions read every probe, so the delay a lasting load adds to the
+routes between two nodes proposes the link between them, and it keeps the links
+load reaches: a route that took a loaded probe within the reading's span is no
+alternative to a link, and a link whose echoes took one is neither retired nor
+evicted. A link whose control messages the load loses stays up in demand mode
+on the echoes
 ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
 
 ### Endhost service

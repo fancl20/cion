@@ -883,7 +883,6 @@ func (p *scionPacketProcessor) process() disposition {
 		}
 		p.pkt.trafficType = ttIn
 		p.markArrival()
-		p.noteData(0)
 		return pForward
 	}
 
@@ -945,14 +944,12 @@ func (p *scionPacketProcessor) process() disposition {
 		}
 		p.pkt.trafficType = tt
 		p.markArrival()
-		p.noteData(egressID)
 		return pForward
 	}
 
 	// ASTransit in: pkt leaving this AS through another BR.
 	// We already know the egressID is valid. The packet can go straight to forwarding.
 	p.pkt.trafficType = ttInTransit
-	p.noteData(0)
 	return pForward
 }
 

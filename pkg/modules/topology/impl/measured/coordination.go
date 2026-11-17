@@ -402,8 +402,9 @@ type coordState struct {
 	retired     map[pair]departedLink
 	last        *coordView
 
-	// promote is the peer whose promotion the node announced, zero for
-	// none.
+	// promote is the peer whose announced promotion the node pursues, zero
+	// for none; the promotions its standing proposals stand for stay
+	// announced beside it.
 	promote addr.IA
 	// retiring holds the node's announced retirements, by peer.
 	retiring map[addr.IA]ownRetirement

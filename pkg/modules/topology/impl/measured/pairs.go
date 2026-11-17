@@ -15,10 +15,11 @@ import (
 	"github.com/fancl20/cion/pkg/modules/links"
 )
 
-// PairsPerWindow is the echo pairs a window sends over each passive link:
-// seven, so that the fourteenth answered pair, the least an 80th
-// percentile's upper bound rests on at scion.BoundConfidence, comes in the
-// link's second window.
+// PairsPerWindow is the echo pairs a window sends over each passive link the
+// node dialed: seven, so that the fourteenth answered pair, the least an
+// 80th percentile's upper bound rests on at scion.BoundConfidence, comes in
+// the link's second window. The window that proposes a link sends twice as
+// many, so that it weighs the link itself.
 const PairsPerWindow = 7
 
 // pairsKind is the estimate a link's pairs read each side by: the 80th
@@ -28,16 +29,16 @@ var pairsKind = evidence.Kind{Quantile: 0.8, Confidence: scion.BoundConfidence, 
 
 // passiveSpan is how long a passive link the node dialed lasts, unless it
 // turns active or serves the directory's floor: scion.StaleAfter, in which
-// every segment across a link that turned passive or carried initial
-// beaconing goes stale, and one window, in which the leases on them move.
+// every segment across a link that turned passive goes stale, and one
+// window, in which the leases on them move.
 const passiveSpan = scion.StaleAfter + SelectionInterval
 
-// The backoff of a candidate whose proposed link closed without turning
-// active: the first wait is one passive span, each later one doubling, up
-// to an hour.
+// The backoff of a peer whose passive link closed, or whose activation the
+// peer refused: the first wait is one passive span, each later one
+// doubling, up to an hour.
 const (
-	ProposalBackoff    = passiveSpan
-	ProposalBackoffMax = time.Hour
+	PromotionBackoff    = passiveSpan
+	PromotionBackoffMax = time.Hour
 )
 
 // pairs is a passive link's own evidence: the outcomes of the echoes the
@@ -66,82 +67,62 @@ func (pr *pairs) add(link, route []heard, charge time.Duration) {
 	pr.link, pr.route = pr.link[old:], pr.route[old:]
 }
 
-// proposal is a proposed link's traffic, whichever end proposed it: the
-// windows in a row data crossed it, and when the last window looked.
-type proposal struct {
-	carried int
-	checked time.Time
-}
-
 // span is a passive link's span: the link's interface, which tells it from
-// a later link to the same peer, and when the span began on the holds'
-// clock.
+// a later link to the same peer, when the span began on the holds' clock,
+// and whether the link is the proposal of a promotion the node announced,
+// which stays announced while it stands.
 type span struct {
-	ifID  uint16
-	since time.Time
+	ifID     uint16
+	since    time.Time
+	proposed bool
 }
 
-// track keeps each passive link's records: its span, from the window that
-// first found it passive; its pairs, but a draining link's; and the traffic
-// of a proposed link, whichever end proposed it. A record starts the first
-// window a link reads so, and goes once the link no longer does, or another
-// link to the peer replaces it. A link's first pairs start its promotion's
-// hold over.
-func (s *selection) track(passive map[addr.IA]*links.Link) {
+// standing reports whether the node's announced promotion of the peer
+// stands on the passive link it proposed.
+func (s *selection) standing(ia addr.IA) bool {
+	return s.spans[ia].proposed
+}
+
+// track keeps the records of each passive link the node dialed: its span,
+// from the window that first found it passive, and its pairs. A record
+// starts the first window a link reads so, and goes once the link no longer
+// does, or another link to the peer replaces it. A link's first pairs start
+// its promotion's hold over. A proposal whose record goes before its span
+// ends, its link gone without turning active, withdraws its announcement. A
+// passive link the peer dialed is the peer's to pair, promote, and close,
+// and keeps no record here.
+func (s *selection) track(neighbors, passive map[addr.IA]*links.Link) {
 	if s.spans == nil {
 		s.spans = make(map[addr.IA]span)
 		s.pairs = make(map[addr.IA]*pairs)
-		s.proposals = make(map[addr.IA]*proposal)
 	}
 	for ia, sp := range s.spans {
-		if l, ok := passive[ia]; !ok || l.IfID != sp.ifID {
-			delete(s.spans, ia)
-			delete(s.pairs, ia)
-			delete(s.proposals, ia)
-		}
-	}
-	for ia := range s.proposals {
-		if passive[ia].Mode != links.ModeProposed {
-			delete(s.proposals, ia)
-		}
-	}
-	for ia, l := range passive {
-		if _, ok := s.spans[ia]; !ok {
-			s.spans[ia] = span{ifID: l.IfID, since: s.clock()}
-		}
-		if l.Mode == links.ModeDraining {
+		if l, ok := passive[ia]; ok && l.IfID == sp.ifID {
 			continue
 		}
-		if _, ok := s.pairs[ia]; !ok {
-			s.pairs[ia] = new(pairs)
-			delete(s.promotionHolds, ia)
+		if n := neighbors[ia]; sp.proposed && (n == nil || n.IfID != sp.ifID) {
+			s.withdrawProposal(ia, "its link closed")
 		}
-		if _, ok := s.proposals[ia]; !ok && l.Mode == links.ModeProposed {
-			s.proposals[ia] = &proposal{checked: time.Now()}
+		delete(s.spans, ia)
+		delete(s.pairs, ia)
+	}
+	for ia, l := range passive {
+		if _, ok := s.spans[ia]; ok || !dialed(l) {
+			continue
 		}
+		s.spans[ia] = span{ifID: l.IfID, since: s.clock()}
+		s.pairs[ia] = new(pairs)
+		delete(s.promotionHolds, ia)
 	}
 }
 
-// carry reads each proposed link's traffic this window: data crossed it
-// since the last window looked lengthens its run of windows, and none ends
-// the run. Without the data plane's record, no traffic proves a link.
-func (s *selection) carry(passive map[addr.IA]*links.Link) {
-	if s.cfg.Crossed == nil {
-		return
+// withdrawProposal records the withdrawal of the promotion a proposal stood
+// for, beside why, and stops pursuing it.
+func (s *selection) withdrawProposal(ia addr.IA, why string) {
+	if s.coord.promote == ia {
+		s.coord.promote = 0
 	}
-	now := time.Now()
-	for ia, p := range s.proposals {
-		l, ok := passive[ia]
-		if !ok {
-			continue
-		}
-		if s.cfg.Crossed(l.IfID).After(p.checked) {
-			p.carried++
-		} else {
-			p.carried = 0
-		}
-		p.checked = now
-	}
+	s.record(PromotionWithdrawn, ia.String(), "", "", verdict{why: why})
 }
 
 // pair sends the window's pairs over a passive link: PairsPerWindow times,
@@ -149,7 +130,7 @@ func (s *selection) carry(passive map[addr.IA]*links.Link) {
 // back, so that a queue in the node's own line, and its losses, reach both
 // alike. A peer no resolution names a host of pairs nothing this window,
 // one no route reaches marks its pairs unrouted, and a link that keeps no
-// pairs, a draining one, sends none.
+// pairs, one the peer dialed, sends none.
 func (s *selection) pair(ctx context.Context, l *links.Link, sm sample) {
 	pr := s.pairs[l.NeighborIA]
 	if pr == nil {

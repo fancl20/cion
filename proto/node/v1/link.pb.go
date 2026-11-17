@@ -22,37 +22,27 @@ const (
 )
 
 // LinkMode is a link's mode, which both ends hold alike: active, carrying
-// beacons and taking a slot of each end's link cap, or one of the passive
-// modes, which carry no beacons but a proposed link's initial beaconing.
+// beacons and taking a slot of each end's link cap, or passive, carrying
+// none.
 type LinkMode int32
 
 const (
-	// LINK_MODE_DORMANT is a passive link no promotion proposed and no
-	// retirement drained, which carries no paths: the mode a link starts in.
-	LinkMode_LINK_MODE_DORMANT LinkMode = 0
-	// LINK_MODE_PROPOSED is a passive link a promotion proposed: each end
-	// sends its initial beaconing over it once.
-	LinkMode_LINK_MODE_PROPOSED LinkMode = 1
-	// LINK_MODE_DRAINING is an active link the link policy retired, whose
-	// paths go stale before it closes.
-	LinkMode_LINK_MODE_DRAINING LinkMode = 2
+	// LINK_MODE_PASSIVE is a link that carries no beacons: the mode a link
+	// starts in.
+	LinkMode_LINK_MODE_PASSIVE LinkMode = 0
 	// LINK_MODE_ACTIVE is a link that carries beacons.
-	LinkMode_LINK_MODE_ACTIVE LinkMode = 3
+	LinkMode_LINK_MODE_ACTIVE LinkMode = 1
 )
 
 // Enum value maps for LinkMode.
 var (
 	LinkMode_name = map[int32]string{
-		0: "LINK_MODE_DORMANT",
-		1: "LINK_MODE_PROPOSED",
-		2: "LINK_MODE_DRAINING",
-		3: "LINK_MODE_ACTIVE",
+		0: "LINK_MODE_PASSIVE",
+		1: "LINK_MODE_ACTIVE",
 	}
 	LinkMode_value = map[string]int32{
-		"LINK_MODE_DORMANT":  0,
-		"LINK_MODE_PROPOSED": 1,
-		"LINK_MODE_DRAINING": 2,
-		"LINK_MODE_ACTIVE":   3,
+		"LINK_MODE_PASSIVE": 0,
+		"LINK_MODE_ACTIVE":  1,
 	}
 )
 
@@ -171,7 +161,7 @@ func (x *LinkRequest) GetMode() LinkMode {
 	if x != nil {
 		return x.Mode
 	}
-	return LinkMode_LINK_MODE_DORMANT
+	return LinkMode_LINK_MODE_PASSIVE
 }
 
 // LinkReply carries the acceptor's side of the link — the address and
@@ -194,7 +184,7 @@ type LinkReply struct {
 	// mode is the mode the acceptor holds the link in once it handled the
 	// request, which the requester holds it in too: the one asked for, but
 	// where an activation found the acceptor's active links at its cap, the
-	// mode the link held before, dormant for a new link.
+	// mode the link held before, passive for a new link.
 	Mode          LinkMode `protobuf:"varint,5,opt,name=mode,proto3,enum=node.v1.LinkMode" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -262,7 +252,7 @@ func (x *LinkReply) GetMode() LinkMode {
 	if x != nil {
 		return x.Mode
 	}
-	return LinkMode_LINK_MODE_DORMANT
+	return LinkMode_LINK_MODE_PASSIVE
 }
 
 // PunchRequest asks the peer to open its NAT toward the requester for the
@@ -549,12 +539,10 @@ const file_proto_node_v1_link_proto_rawDesc = "" +
 	"\x05nonce\x18\x02 \x01(\fR\x05nonce\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\fR\tdirectory\"8\n" +
 	"\x0fPunchProbeReply\x12%\n" +
-	"\x0ereflexive_addr\x18\x01 \x01(\tR\rreflexiveAddr*g\n" +
+	"\x0ereflexive_addr\x18\x01 \x01(\tR\rreflexiveAddr*7\n" +
 	"\bLinkMode\x12\x15\n" +
-	"\x11LINK_MODE_DORMANT\x10\x00\x12\x16\n" +
-	"\x12LINK_MODE_PROPOSED\x10\x01\x12\x16\n" +
-	"\x12LINK_MODE_DRAINING\x10\x02\x12\x14\n" +
-	"\x10LINK_MODE_ACTIVE\x10\x032\xbd\x01\n" +
+	"\x11LINK_MODE_PASSIVE\x10\x00\x12\x14\n" +
+	"\x10LINK_MODE_ACTIVE\x10\x012\xbd\x01\n" +
 	"\vLinkService\x123\n" +
 	"\aRequest\x12\x14.node.v1.LinkRequest\x1a\x12.node.v1.LinkReply\x123\n" +
 	"\x05Punch\x12\x15.node.v1.PunchRequest\x1a\x13.node.v1.PunchReply\x12D\n" +

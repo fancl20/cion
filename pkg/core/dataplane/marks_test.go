@@ -15,11 +15,11 @@ import (
 )
 
 // markingPolicy is a congestion policy that marks every echo reply it is
-// asked of, or none, and keeps the links and egress fills it was asked with,
-// and finds the node hot or not; it paces nothing.
+// asked of, or none, and keeps the links and egress fills it was asked with;
+// it paces nothing.
 type markingPolicy struct {
-	mark, hot bool
-	asked     []askedMark
+	mark  bool
+	asked []askedMark
 }
 
 // askedMark is one echo reply the data plane asked the policy to mark: the
@@ -34,7 +34,6 @@ func (f *markingPolicy) Rate(uint16) float64             { return 0 }
 func (f *markingPolicy) Sampled(uint16, evidence.Sample) {}
 func (f *markingPolicy) Requested(uint16, time.Time)     {}
 func (f *markingPolicy) Echoed(uint16) time.Time         { return time.Time{} }
-func (f *markingPolicy) Hot(time.Time) bool              { return f.hot }
 
 func (f *markingPolicy) Mark(ifID uint16, fill float64) bool {
 	f.asked = append(f.asked, askedMark{ifID, fill})
@@ -103,34 +102,26 @@ func echoPacket(t *testing.T, n *benchNode, s echoSpec, tc uint8) []byte {
 // queue holds data, and carries CE when the policy marks it, the bits beside
 // the ECN ones untouched; a packet the node sends, one not ECN-capable or
 // marked already, and one over a link whose queue is empty ask nothing;
-// without a policy nothing is marked. Over a passive link, a packet carries
-// CE while the policy finds the node hot, asking nothing, and is asked of
-// by its queue's fill otherwise.
+// without a policy nothing is marked.
 func TestArrivalsMarkedByTheirLinksQueue(t *testing.T) {
 	tests := []struct {
 		name      string
 		echo      echoSpec
 		policy    *markingPolicy
 		empty     bool
-		passive   bool
 		ecn, want byte
 		asked     uint16
 	}{
-		{"reply in transit, marked", replyTransit, &markingPolicy{mark: true}, false, false, ecnECT0, ecnCE, 2},
-		{"reply in transit, ECT(1)", replyTransit, &markingPolicy{mark: true}, false, false, ecnECT1, ecnCE, 2},
-		{"reply in transit, unmarked", replyTransit, &markingPolicy{}, false, false, ecnECT0, ecnECT0, 2},
-		{"reply to the node, marked", replyToNode, &markingPolicy{mark: true}, false, false, ecnECT0, ecnCE, 1},
-		{"request in transit, marked", requestTransit, &markingPolicy{mark: true}, false, false, ecnECT0, ecnCE, 1},
-		{"reply from the node", replyFromNode, &markingPolicy{mark: true}, false, false, ecnECT0, ecnECT0, 0},
-		{"reply not ECN-capable", replyTransit, &markingPolicy{mark: true}, false, false, 0, 0, 0},
-		{"reply marked already", replyTransit, &markingPolicy{mark: true}, false, false, ecnCE, ecnCE, 0},
-		{"reply over an empty queue", replyTransit, &markingPolicy{mark: true}, true, false, ecnECT0, ecnECT0, 0},
-		{"without a policy", replyTransit, nil, false, false, ecnECT0, ecnECT0, 0},
-		{"reply over a passive link, hot", replyTransit, &markingPolicy{hot: true}, true, true, ecnECT0, ecnCE, 0},
-		{"reply to the node over a passive link, hot", replyToNode, &markingPolicy{hot: true}, true, true, ecnECT0, ecnCE, 0},
-		{"reply over a passive link, not hot", replyTransit, &markingPolicy{}, false, true, ecnECT0, ecnECT0, 2},
-		{"reply over an active link, hot", replyTransit, &markingPolicy{hot: true}, true, false, ecnECT0, ecnECT0, 0},
-		{"reply not ECN-capable over a passive link, hot", replyTransit, &markingPolicy{hot: true}, true, true, 0, 0, 0},
+		{"reply in transit, marked", replyTransit, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, 2},
+		{"reply in transit, ECT(1)", replyTransit, &markingPolicy{mark: true}, false, ecnECT1, ecnCE, 2},
+		{"reply in transit, unmarked", replyTransit, &markingPolicy{}, false, ecnECT0, ecnECT0, 2},
+		{"reply to the node, marked", replyToNode, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, 1},
+		{"request in transit, marked", requestTransit, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, 1},
+		{"reply from the node", replyFromNode, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, 0},
+		{"reply not ECN-capable", replyTransit, &markingPolicy{mark: true}, false, 0, 0, 0},
+		{"reply marked already", replyTransit, &markingPolicy{mark: true}, false, ecnCE, ecnCE, 0},
+		{"reply over an empty queue", replyTransit, &markingPolicy{mark: true}, true, ecnECT0, ecnECT0, 0},
+		{"without a policy", replyTransit, nil, false, ecnECT0, ecnECT0, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,11 +129,8 @@ func TestArrivalsMarkedByTheirLinksQueue(t *testing.T) {
 			if tc.policy != nil {
 				n.d.RunConfig.Congestion = tc.policy
 			}
-			if el, ok := tc.echo.ingress(n).(*externalLink); ok {
-				if !tc.empty {
-					el.egressQ <- &Packet{}
-				}
-				el.passive.Store(tc.passive)
+			if el, ok := tc.echo.ingress(n).(*externalLink); ok && !tc.empty {
+				el.egressQ <- &Packet{}
 			}
 			proc := newPacketProcessor(n.d)
 			// A DSCP whose low bits sit beside the ECN ones.
@@ -171,50 +159,6 @@ func TestArrivalsMarkedByTheirLinksQueue(t *testing.T) {
 				t.Errorf("marks asked (-want +got):\n%s", diff)
 			}
 		})
-	}
-}
-
-// TestDataCrossingsRecorded checks the links' traffic records: a data packet
-// in transit records its crossing on the link it came in by and the one it
-// leaves by, at the batch's clock reading, one to the node on the link it
-// came in by alone, and a control packet records nothing.
-func TestDataCrossingsRecorded(t *testing.T) {
-	n := newBenchNode(t, benchRunConfig)
-	if1, if2 := n.if1.(*externalLink), n.if2.(*externalLink)
-	proc := newPacketProcessor(n.d)
-	pool := newTestPool(1, minHeadroom)
-	drive := func(tmpl []byte, ingress Link, control bool, at time.Time) {
-		t.Helper()
-		p := fillBenchPacket(pool.Get(), tmpl, ingress)
-		p.control = control
-		proc.now = at
-		if disp := proc.processPkt(p); disp != pForward {
-			t.Fatalf("disposition = %d, want %d", disp, pForward)
-		}
-		pool.Put(p)
-	}
-	at := time.Now().Truncate(time.Second)
-	drive(serializeUDP(t, benchSrcAS, benchDstAS, transitPath(t, n.key, util.TimeToSecs(at)), 1, 0),
-		n.if1, false, at)
-	if got := if1.observed.DataAt(); !got.Equal(at) {
-		t.Errorf("ingress link's data crossing = %v, want %v", got, at)
-	}
-	if got := if2.observed.DataAt(); !got.Equal(at) {
-		t.Errorf("egress link's data crossing = %v, want %v", got, at)
-	}
-
-	later := at.Add(2 * time.Second)
-	drive(echoPacket(t, n, requestTransit, 0), n.if1, true, later)
-	if got := if1.observed.DataAt(); !got.Equal(at) {
-		t.Errorf("a control packet moved the ingress link's data crossing to %v, want %v", got, at)
-	}
-	drive(serializeUDP(t, benchSrcAS, benchLocal, inboundPath(t, n.key, util.TimeToSecs(later)), 1, 0),
-		n.if1, false, later)
-	if got := if1.observed.DataAt(); !got.Equal(later) {
-		t.Errorf("a packet to the node left the ingress link's data crossing at %v, want %v", got, later)
-	}
-	if got := if2.observed.DataAt(); !got.Equal(at) {
-		t.Errorf("a packet to the node moved link 2's data crossing to %v, want %v", got, at)
 	}
 }
 

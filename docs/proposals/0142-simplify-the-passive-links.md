@@ -251,3 +251,91 @@ sends initial beaconing over links its peers no longer read it from.
     drain labs.
 *   **The benchmarks:** the hub and the settled benchmarks, five runs of
     each, against proposal 0140's and proposal 0141's.
+
+## Implementation history
+
+*   **Five variants.** The hub and settled benchmarks ran five variants,
+    five runs of each. A kept initial beaconing and promoted a proposed link
+    on its pairs' first verdict, a window after the proposal, unannounced; C
+    was A with the marks; D was A without initial beaconing; B was D with the
+    promotion taking its window and its announcement standing until it
+    landed; E was B with the proposal's pairs sent at once, in its own
+    window. A, C, and D settled the regions in 8.4, 8.5, and 8.6 minutes and
+    read within one another's spread under load. B settled the regions in
+    10.3 minutes, E in 8.8. B's first five hub runs delivered 93.1% at a
+    38.4 ms wait under the steady load, and its next five 88.0% at 53.2 ms;
+    E's ten delivered 88.4% at 51.8 ms. This proposal is E with two modes.
+*   **Both ends proposed one link.** Where both ends proposed a link in one
+    window, the end whose request landed second held the peer's entry,
+    which records no rendezvous address, yet still kept the link's span and
+    pairs: it paired the link each window, would have closed it at its
+    span's end, and saw its announcement withdrawn as no longer beating its
+    price. In the hub benchmarks 61% of the proposals turned active in their
+    own window, and of the 95 and 90 promotions announced under the steady
+    load and after the rate fell, 30 and 20 were withdrawn so. A proposal
+    that lands on the peer's link now leaves it to the peer, and the
+    announcement ends unrecorded: 71% then, and 18 and 9 of 85 and 87.
+*   **Why proposals miss their window.** Under the hub benchmark's load, a
+    quarter to two fifths of the proposals were not confirmed in their own
+    window. Instrumented, 24 of 61 missed, none unrouted and none refused:
+    their fourteen pairs, a second of echoes, read the route through the hub
+    at 20 to 30 ms against the link's 40, while the price that proposed them,
+    from probes over minutes, read it at hundreds. The echoes through the hub
+    run quiet between bursts of its queue, 100 to 550 ms with losses. A later
+    window confirmed 23 of the 24, two to ten windows on, once its pairs
+    caught a burst or paired a route that avoids the throttled link; one
+    closed at its span's end.
+*   **Unconfirmed proposals stay announced.** A proposal its first pairs did
+    not confirm was first promoted as any passive link: withdrawn while its
+    pairs read worse, and announced again once they read better, each change
+    signing the node's entry again and holding the other nodes' promotions
+    for two windows more. Its announcement now stands until its link turns
+    active or its span ends. Under the steady load the nodes announced 70
+    promotions and withdrew 13, against 85 and 29, and after the rate fell 77
+    and 11, against 87 and 21; a link turned active a median 3.9 minutes into
+    the load, against 4.5.
+*   **Promotions unannounced.** A variant announced no promotion, the
+    coordination reading the predictions and the new links alone. The metros
+    made 15 to 17 priced promotions a run, twice as many, and the extra links
+    drained one at a time, settling in 21 to 31 minutes against 6 to 7: the
+    announcements keep the nodes from buying one gap together.
+*   **A second route's long hold.** The unit tests' second-route cases held
+    a passive link the peer dialed, which the node never closed, through the
+    pair's drawn hold of twelve windows. A passive link the node dials closes
+    after eleven; the tests now draw shorter holds, and the non-goals name the
+    case.
+*   **A refused activation backs off.** The cap's retry test had the far end
+    refuse an activation and grant the next window's retry. A refused
+    activation now backs its peer off, and the test checks that nothing more
+    is evicted or asked meanwhile.
+*   **A revived link kept its mode.** A stranded node revived a retired entry
+    as a candidate in the mode it retired in, so a link retired active came
+    back active before its confirm: beacons crossed it, the directory
+    reported it, and it took a slot of the cap. A revival now holds the
+    entry passive.
+*   **A tail of retirements.** Three of fifteen metros runs settled in 9.2,
+    10.2, and 20.5 minutes, before the announcements stood, and none of the
+    five after: the clusters, formed three to four minutes in,
+    retired two to four links promoted before them, each retirement waiting
+    out the five minutes after the one before it left
+    ([ADR-0037](/docs/adrs/0037-coordinate-link-changes-through-the-node-directory.md)).
+    Variant E showed one such run, at 11.0 minutes.
+*   **The benchmarks,** five runs of each, against proposal 0140's and
+    proposal 0141's. In the hub benchmarks a link turned active at a median
+    3.9 minutes into the steady load and 2.7 minutes after the rate fell,
+    against 3.1 and 1.9, and 5.0 and 4.1; 72% of the proposals turned active
+    in their own window. The transits delivered 90.4% under the steady load
+    and 95.7% after the rate fell, against 91.5% and 97.4%, and 90.3% and
+    95.4%, and the uplink waited 48.6 and 36.0 ms on average, against 39.6
+    and 30.1, and 47.2 and 38.9. The regions settled in 8.8 minutes, against
+    7.6 and 9.9, and the metros in a median 5.8, against 5.7 and 7.3, with
+    20.4 and 9.0 link changes on average, against 18.8 and 9.4, and 19.8 and
+    9.2. No proposal stood in the settled runs, all confirmed in their own
+    window, so they ran as the five before the announcements stood, whose
+    regions settled in 8.2 minutes: the spread from one batch to the next.
+*   **The labs:** the full line, pairs, and drain labs passed five runs
+    each.
+*   Mutations: 130 of 130 killed across the link service's modes, the
+    confirm, the beaconer's passive links, the proposal's window, the
+    standing proposals, the dialer's passive links, the backoff, the revival,
+    and the link state.

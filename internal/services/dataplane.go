@@ -66,7 +66,7 @@ func DefaultDataplaneOptions() DataplaneOptions {
 // another socket still holds is left unbound, and a later generation binds
 // it. A locator change is not a membership change: the serving generation
 // re-aims the link in place, the locator live state its sends read at
-// egress, and a mode change holds the link in its new mode in place.
+// egress.
 type generation struct {
 	provider *dataplane.UDPProvider
 	dp       *dataplane.DataPlane
@@ -114,8 +114,7 @@ func carryObservations(prev *generation, entries []*links.Link) map[uint16]*data
 
 // reaim lands a locator change without a generational replacement: a store
 // change whose serving set holds the same interfaces on the same local
-// addresses re-aims each link whose remote moved, and holds each link in its
-// entry's mode, in place. It reports
+// addresses re-aims each link whose remote moved, in place. It reports
 // false — the change calls for the swap — on any membership or local
 // address difference, and true with the generation's record advanced to
 // the new locators. Retiring the plane per locator change would gap the
@@ -137,7 +136,6 @@ func (g *generation) reaim(entries []*links.Link) bool {
 		if b.Remote != l.Remote {
 			g.provider.Aim(l.IfID, l.Remote)
 		}
-		g.provider.Hold(l.IfID, !l.Active())
 	}
 	g.entries = entries
 	return true
@@ -210,7 +208,6 @@ func (n *node) startGeneration(ctx context.Context, prev *generation) (*generati
 			provider.Stop()
 			return nil, fmt.Errorf("creating interface %d: %w", l.IfID, err)
 		}
-		provider.Hold(l.IfID, !l.Active())
 		dlinks = append(dlinks, link)
 	}
 	// The control service maps to the control endpoint's socket — the

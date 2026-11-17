@@ -91,12 +91,6 @@ func beatenVerdict(p promotion) verdict {
 	}
 }
 
-// trafficVerdict returns the verdict of a proposed link its traffic proves:
-// data crossed it in each of its last windows.
-func trafficVerdict(pr *proposal) verdict {
-	return verdict{why: fmt.Sprintf("data crossed it in each of its last %d windows", pr.carried)}
-}
-
 // evictedVerdict returns the verdict of a link the cap's eviction displaces
 // for a candidate: the candidate's estimates as its own verdict weighed
 // them, and, for an up link, its tier's price with and without it.

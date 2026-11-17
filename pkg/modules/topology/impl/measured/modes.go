@@ -10,6 +10,7 @@ import (
 	"github.com/scionproto/scion/pkg/addr"
 
 	"github.com/fancl20/cion/pkg/libs/bus"
+	"github.com/fancl20/cion/pkg/libs/evidence"
 	"github.com/fancl20/cion/pkg/libs/loops"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/modules/links"
@@ -81,14 +82,23 @@ func (s *selection) activate(
 	return true
 }
 
-// propose links the candidate in the proposed mode, so both ends' beaconers
-// send the link's initial beaconing and the link's paths serve before it
-// takes a slot, where the cap holds a free slot or a link the eviction would
-// pick against what the candidate gains on its price: a proposal the cap
-// could never turn active is not made. The link's delay is declared at once,
-// from the candidate's direct side, for the initial beaconing carries it.
-// The link's passive span counts from the proposal. A proposal that lands is
-// recorded beside its verdict.
+// propose links the candidate passive, where the cap holds a free slot or a
+// link the eviction would pick against what the candidate gains on its
+// price — a link the cap could never turn active is not opened — and turns
+// the link active in the same window once its pairs confirm the promotion.
+// The link's delay is declared at once, from the candidate's direct side,
+// for its beacons carry it once it turns active. The window sends the
+// link's first pairs, twice PairsPerWindow, the least an 80th percentile's
+// upper bound rests on at scion.BoundConfidence, and weighs the link on
+// them: a verdict better in either priced case turns it active, for the
+// binding requests that proposed it held their verdict already; pairs no
+// route pairs confirm nothing. A link its pairs do not confirm stays
+// passive: from the next window it is weighed as any passive link the node
+// dialed, and its passive span counts from the proposal; the proposal of an
+// announced promotion stands, the promotion announced while the span lasts.
+// A proposal that lands is recorded beside its verdict, but one that lands
+// on the link the peer's own request opened first, which the node did not
+// dial, leaves the link to the peer.
 func (s *selection) propose(
 	ctx context.Context,
 	entries []*links.Link,
@@ -110,75 +120,45 @@ func (s *selection) propose(
 			return false
 		}
 	}
-	l := s.establish(ctx, e, why.why, links.ModeProposed)
+	l := s.establish(ctx, e, why.why, links.ModePassive)
 	if l == nil || l.State != links.StateEstablished {
 		return false
+	}
+	if !dialed(l) {
+		return true
 	}
 	if s.cfg.Latencies != nil {
 		delay := samples[e.IA].direct / 2
 		s.cfg.Latencies.Update(func(d bus.LinkLatencies) bus.LinkLatencies { return d.With(l.IfID, delay) })
 	}
-	s.spans[e.IA] = span{ifID: l.IfID, since: s.clock()}
+	s.spans[e.IA] = span{ifID: l.IfID, since: s.clock(), proposed: s.coord.promote == e.IA}
+	s.pairs[e.IA] = new(pairs)
+	delete(s.promotionHolds, e.IA)
+	for range 2 {
+		s.pair(ctx, l, samples[e.IA])
+	}
 	s.record(LinkProposed, e.IA.String(), "", linkName(l.IfID), why)
+	if s.pairs[e.IA].unrouted {
+		return true
+	}
+	s.weighPromotion(e.IA, samples, ts)
+	p := s.promotions[e.IA]
+	entries = append(slices.Clone(entries), l)
+	switch {
+	case p.second == evidence.Better:
+		s.activate(ctx, entries, neighbors, ts, samples, v, e, secondRouteVerdict(p))
+	case p.beaten == evidence.Better:
+		s.activate(ctx, entries, neighbors, ts, samples, v, e, beatenVerdict(p))
+	}
 	return true
 }
 
-// promoteProposed turns active each proposed link that proves itself,
-// whichever end proposed it, the fastest first, where the clusters allow it:
-// its pairs' verdict holds in either priced case, or data crossed it in each
-// of PromoteWindows windows. Both ends weigh the link, so a link the peer
-// turned active since the window read the table is left as it stands. A
-// promotion moves no path but those its initial beaconing brought, so it is
-// no change of the window's, but one whose eviction took an up link, which
-// ends the promotions: it reports whether one did.
-func (s *selection) promoteProposed(
-	ctx context.Context,
-	entries []*links.Link,
-	neighbors map[addr.IA]*links.Link,
-	reachable []target,
-	samples map[addr.IA]sample,
-	ts []tier,
-	v *coordView,
-) bool {
-
-	for _, e := range reachable {
-		pr, ok := s.proposals[e.IA]
-		if !ok || !s.allowed(v, e.IA) {
-			continue
-		}
-		p := s.promotions[e.IA]
-		var why verdict
-		switch {
-		case p.secondHeld:
-			why = secondRouteVerdict(p)
-		case p.beatenHeld:
-			why = beatenVerdict(p)
-		case pr.carried >= PromoteWindows:
-			why = trafficVerdict(pr)
-		default:
-			continue
-		}
-		l, err := s.cfg.Store.ByNeighbor(ctx, e.IA)
-		if err != nil {
-			slog.Error("Selection reading the link store", "err", err)
-			continue
-		}
-		if l == nil || l.Mode != links.ModeProposed {
-			continue
-		}
-		if s.activate(ctx, entries, neighbors, ts, samples, v, e, why) && s.upLeft {
-			return true
-		}
-	}
-	return false
-}
-
-// drain turns an active link draining at both ends: no beacon crosses it
+// drain turns an active link passive at both ends: no beacon crosses it
 // from then, so the segments across it go stale within scion.StaleAfter, the
-// leases on them move to fresh paths, and the link closes once its passive
-// span ends; only the floor or a stranded tier turns it active meanwhile.
+// leases on them move to fresh paths, and its dialer closes it once its
+// passive span ends.
 func (s *selection) drain(ctx context.Context, l *links.Link, v verdict) bool {
-	if !s.turn(ctx, l, links.ModeDraining) {
+	if !s.turn(ctx, l, links.ModePassive) {
 		return false
 	}
 	s.drained(l, v)
@@ -197,8 +177,10 @@ func (s *selection) drained(l *links.Link, v verdict) {
 // request asking the peer to hold it in the mode, retrying within the
 // establishment's bound, and holds the link in the mode the reply names. An
 // unanswered passive mode holds all the same, for a node may always stop
-// beaconing; an unanswered activation changes nothing. It reports whether
-// the link now holds the mode asked for.
+// beaconing; an unanswered activation changes nothing. An activation the
+// peer refuses backs the peer off, so the priced cases ask it again only
+// once the backoff allows. It reports whether the link now holds the mode
+// asked for.
 func (s *selection) turn(ctx context.Context, l *links.Link, mode links.Mode) bool {
 	rpcCtx, cancel := context.WithTimeout(ctx, EstablishTimeout)
 	defer cancel()
@@ -220,6 +202,7 @@ func (s *selection) turn(ctx context.Context, l *links.Link, mode links.Mode) bo
 	}
 	if mode == links.ModeActive && held != links.ModeActive {
 		slog.Info("The peer holds the link passive", "neighbor", l.NeighborIA, "interface", l.IfID)
+		s.backoff.Tried(l.NeighborIA, time.Now())
 	}
 	return s.hold(ctx, l, held) && held == mode
 }
@@ -242,11 +225,11 @@ func (s *selection) hold(ctx context.Context, l *links.Link, mode links.Mode) bo
 }
 
 // restoreFloor links the node to a dialable node in each directory a punch
-// runs in where no up link of its reaches one, the link dormant: the
+// runs in where no up link of its reaches one, the link passive: the
 // dialable node there with the least round trip the window measured, the
 // next one on a failure. The link then serves as the directory's reflector
 // until it breaks, whatever faster node appears: a drain leaves it passive,
-// and its span's end leaves it dormant while it is the directory's last
+// and its span's end leaves it standing while it is the directory's last
 // reflector.
 func (s *selection) restoreFloor(
 	ctx context.Context,
@@ -276,7 +259,7 @@ func (s *selection) restoreFloor(
 			return cmp.Compare(samples[a.IA].direct, samples[b.IA].direct)
 		})
 		for _, t := range ranked {
-			if l := s.establish(ctx, t, "the directory's floor", links.ModeDormant); l != nil {
+			if l := s.establish(ctx, t, "the directory's floor", links.ModePassive); l != nil {
 				s.record(LinkOpened, t.IA.String(), "", linkName(l.IfID),
 					reachedVerdict("the directory's floor", samples[t.IA]))
 				break
@@ -285,35 +268,34 @@ func (s *selection) restoreFloor(
 	}
 }
 
-// close acts on each passive link the node dialed whose span ended —
+// close retires each passive link the node dialed whose span ended —
 // passiveSpan since its proposal or the window that first found it passive,
-// every path across it gone stale and its leases moved — a proposed link
-// that did not turn active, a draining link, and any other: it retires the
-// link, but the directory's last reflector, which it keeps dormant, for no
-// path crosses it any longer. A proposed link that closes so backs its
-// candidate off. A passive link a peer dialed is the peer's to close, as a
-// link a peer dialed is the peer's to judge: here its verdict takes it once
-// the peer's close silences it, so the floor link a node behind a NAT keeps
-// to a dialable node stands at both ends. A link the window turned active or
-// retired already is left as it is.
+// every path across it gone stale and its leases moved — but the
+// directory's last reflector, which it keeps, for no path crosses it any
+// longer; a link that closes so backs its peer off. A passive link a peer
+// dialed is the peer's to close, as a link a peer dialed is the peer's to
+// judge: here its verdict takes it once the peer's close silences it, so
+// the floor link a node behind a NAT keeps to a dialable node stands at
+// both ends. A link the window turned active or retired already is left as
+// it is. A proposal's announcement ends with its span, whether its link
+// closes or stays.
 func (s *selection) close(ctx context.Context, passive map[addr.IA]*links.Link) {
 	now := s.clock()
 	for ia, l := range passive {
 		sp, ok := s.spans[ia]
-		if !ok || l.Active() || l.State != links.StateEstablished || !dialed(l) ||
-			now.Sub(sp.since) < passiveSpan {
+		if !ok || l.Active() || l.State != links.StateEstablished || now.Sub(sp.since) < passiveSpan {
 			continue
 		}
-		switch {
-		case s.reflectors[ia] && l.Mode != links.ModeDormant:
-			s.turn(ctx, l, links.ModeDormant)
-		case s.reflectors[ia]:
-		default:
-			if l.Mode == links.ModeProposed {
-				s.backoff.Tried(ia, time.Now())
-			}
-			s.retire(ctx, l, verdict{why: "its passive span ended"})
+		if sp.proposed {
+			sp.proposed = false
+			s.spans[ia] = sp
+			s.withdrawProposal(ia, "its passive span ended")
 		}
+		if s.reflectors[ia] {
+			continue
+		}
+		s.backoff.Tried(ia, time.Now())
+		s.retire(ctx, l, verdict{why: "its passive span ended"})
 	}
 }
 
@@ -321,7 +303,7 @@ func (s *selection) close(ctx context.Context, passive map[addr.IA]*links.Link) 
 // after the node found its link active, names no link to the node: the two
 // ends hold different modes, an answer having been lost. A refusal turns
 // the node's side to the mode the peer holds, and no answer turns it
-// draining. A link down at either end decides nothing here; its verdict
+// passive. A link down at either end decides nothing here; its verdict
 // does.
 func (s *selection) reconcile(ctx context.Context, neighbors map[addr.IA]*links.Link, view bus.Directory) {
 	if s.activeSince == nil {
@@ -343,7 +325,7 @@ func (s *selection) reconcile(ctx context.Context, neighbors map[addr.IA]*links.
 		if !ok || r.IfID != 0 || !published.After(since.Add(SelectionInterval)) || !s.linkUp(l.IfID) {
 			continue
 		}
-		if !s.turn(ctx, l, links.ModeActive) && (!l.Active() || s.hold(ctx, l, links.ModeDraining)) {
+		if !s.turn(ctx, l, links.ModeActive) && (!l.Active() || s.hold(ctx, l, links.ModePassive)) {
 			s.drained(l, verdict{why: "its peer holds it passive"})
 		}
 	}

@@ -62,8 +62,9 @@ func TestPairsKeepTheirSpan(t *testing.T) {
 
 // TestPairsStartTheHoldOver checks that a passive link's first pairs start
 // its promotion's hold over: a candidate announced on its binding requests,
-// whose peer then dials a link whose first window of pairs decides at once,
-// turns active only once the pairs' own verdict has held.
+// to which the node then holds a passive link it dialed, whose first window
+// of pairs decides at once, turns active only once the pairs' own verdict
+// has held.
 func TestPairsStartTheHoldOver(t *testing.T) {
 	ms := time.Millisecond
 	f := newSelFixture(t, selPeer, selA) // at the floor
@@ -74,7 +75,7 @@ func TestPairsStartTheHoldOver(t *testing.T) {
 		return append(link, link...), append(route, route...), charge
 	}
 	f.pass(t)
-	f.opened(t, selB, links.ModeDormant)
+	f.dialPassive(t, selB)
 	for range PromoteWindows - 1 {
 		f.pass(t)
 	}

@@ -420,8 +420,8 @@ func TestSelfHost(t *testing.T) {
 // pass skips the retired entries, and a stranded one — the selection loop's
 // window found no reachable candidate from the directory — re-dials the
 // rendezvous addresses the table already holds, an answered re-dial reviving
-// the entry as a candidate with the recorded sides for the sweep to settle
-// by the peer's evidence.
+// the entry as a passive candidate, though it retired active, with the
+// recorded sides for the sweep to settle by the peer's evidence.
 func TestStrandedRedial(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = rendezvousIA
@@ -438,6 +438,7 @@ func TestStrandedRedial(t *testing.T) {
 		Remote:     netip.MustParseAddrPort("127.0.0.1:40002"),
 		Rendezvous: f.addr,
 		State:      links.StateRetired,
+		Mode:       links.ModeActive,
 	}
 	if err := store.Insert(context.Background(), retired); err != nil {
 		t.Fatal(err)
@@ -462,13 +463,13 @@ func TestStrandedRedial(t *testing.T) {
 		t.Fatalf("an unstranded dial pass revived the retired entry to %v", entry.State)
 	}
 
-	// Stranded: the re-dial revives it as a candidate, the reply's sides
-	// recorded.
+	// Stranded: the re-dial revives it as a passive candidate, the reply's
+	// sides recorded.
 	z.stranded.Store(true)
 	z.dialJoins(context.Background())
 	entry := entryOf()
-	if entry.State != links.StateCandidate {
-		t.Errorf("the revived entry's state = %v, want a candidate", entry.State)
+	if entry.State != links.StateCandidate || entry.Mode != links.ModePassive {
+		t.Errorf("the revived entry = %v, %v, want a passive candidate", entry.State, entry.Mode)
 	}
 	if !entry.Remote.IsValid() || entry.RemoteIfID == 0 {
 		t.Errorf("the revived entry's remote = %v, interface %d, want the reply's side",
@@ -850,7 +851,7 @@ type fakeLinkServiceClient struct {
 	requests atomic.Int32
 	last     atomic.Pointer[nodev1.LinkRequest]
 	// refuses makes the peer refuse every activation, holding the link
-	// dormant.
+	// passive.
 	refuses bool
 	// answers, where nonzero, is the mode every reply names, whatever is
 	// asked.
@@ -867,7 +868,7 @@ func (c *fakeLinkServiceClient) Request(
 	}
 	mode := req.Mode
 	if c.refuses && mode == nodev1.LinkMode_LINK_MODE_ACTIVE {
-		mode = nodev1.LinkMode_LINK_MODE_DORMANT
+		mode = nodev1.LinkMode_LINK_MODE_PASSIVE
 	}
 	if c.answers != 0 {
 		mode = c.answers
@@ -984,9 +985,9 @@ func TestProviderPeers(t *testing.T) {
 		return links.Link{NeighborIA: ia, IfID: ifID, State: links.StateEstablished, Mode: links.ModeActive}
 	}
 	candidate := active(selC, 7)
-	candidate.State, candidate.Mode = links.StateCandidate, links.ModeDormant
+	candidate.State, candidate.Mode = links.StateCandidate, links.ModePassive
 	passive := active(selD, 6)
-	passive.Mode = links.ModeDormant
+	passive.Mode = links.ModePassive
 	z.linkState.Publish(bus.NewLinkState(
 		bus.Link{Entry: active(selA, 4)},
 		bus.Link{Entry: active(selA, 2), Down: true},
@@ -1093,11 +1094,11 @@ func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 	observed := netip.MustParseAddrPort("192.0.2.77:31077")
 	c.links = new(bus.Topic[bus.LinkState])
 	c.links.Publish(bus.NewLinkState(bus.Link{Entry: *l, Observed: observed}))
-	if _, err := c.Link(t.Context(), peer, l, links.ModeDraining); err != nil {
+	if _, err := c.Link(t.Context(), peer, l, links.ModePassive); err != nil {
 		t.Fatal(err)
 	}
-	if req := fake.last.Load(); req.Observed != observed.String() || req.Mode != nodev1.LinkMode_LINK_MODE_DRAINING {
-		t.Errorf("the request reports %q (%v), want the link's observation %v, draining",
+	if req := fake.last.Load(); req.Observed != observed.String() || req.Mode != nodev1.LinkMode_LINK_MODE_PASSIVE {
+		t.Errorf("the request reports %q (%v), want the link's observation %v, passive",
 			req.Observed, req.Mode, observed)
 	}
 	want := []netip.AddrPort{
@@ -1231,10 +1232,8 @@ func TestConfirmAsksTheFloorsMode(t *testing.T) {
 		{name: "a candidate beside down links", state: links.StateCandidate, floor: NeighborFloor, down: true,
 			want: links.ModeActive},
 		{name: "a candidate at the floor", state: links.StateCandidate, floor: NeighborFloor,
-			want: links.ModeDormant},
-		{name: "a dormant entry below the floor", state: links.StateEstablished, want: links.ModeDormant},
-		{name: "a draining entry below the floor", state: links.StateEstablished, mode: links.ModeDraining,
-			want: links.ModeDraining},
+			want: links.ModePassive},
+		{name: "a passive entry below the floor", state: links.StateEstablished, want: links.ModePassive},
 		{name: "an active entry at the floor", state: links.StateEstablished, mode: links.ModeActive,
 			floor: NeighborFloor, want: links.ModeActive},
 	} {
@@ -1283,8 +1282,8 @@ func TestConfirmAsksTheFloorsMode(t *testing.T) {
 }
 
 // TestConfirmLandsThePeersMode checks the mode a confirm records: the one
-// the peer's reply names, an active entry the peer holds dormant turning
-// dormant, so a restart finds both ends in one mode.
+// the peer's reply names, an active entry the peer holds passive turning
+// passive, so a restart finds both ends in one mode.
 func TestConfirmLandsThePeersMode(t *testing.T) {
 	store := memory.New()
 	b := bus.New()
@@ -1308,8 +1307,8 @@ func TestConfirmLandsThePeersMode(t *testing.T) {
 	if !z.confirmEntry(context.Background(), l) {
 		t.Fatal("the confirm did not land")
 	}
-	if got := entryByIfID(t, store, l.IfID).Mode; got != links.ModeDormant {
-		t.Errorf("the entry its peer holds dormant is %v", got)
+	if got := entryByIfID(t, store, l.IfID).Mode; got != links.ModePassive {
+		t.Errorf("the entry its peer holds passive is %v", got)
 	}
 }
 

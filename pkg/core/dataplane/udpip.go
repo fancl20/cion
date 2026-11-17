@@ -330,48 +330,14 @@ func (u *UDPProvider) Aim(ifID uint16, remote netip.AddrPort) {
 	}
 }
 
-// Hold holds the external link of the interface in its entry's mode, in
-// place: passive, what comes back over it is marked while the node runs
-// hot. An interface the provider holds no external link for changes
-// nothing.
-func (u *UDPProvider) Hold(ifID uint16, passive bool) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if l, ok := u.allLinks[ifID].(*externalLink); ok {
-		l.passive.Store(passive)
-	}
-}
-
-// Observation is one interface's record of what its link observed: the
-// underlay source its peer's packets arrive from — the data plane's witness
-// of where the peer is, the record the authenticated link request's
-// agreement rule reads and the address the link's answers pay back — and
-// when a data packet last crossed the link, either way, which the topology
-// source reads as the link's traffic. The links that serve one flow in
+// Observation is one interface's record of the underlay source its peer's
+// packets arrive from — the data plane's witness of where the peer is, the
+// record the authenticated link request's agreement rule reads and the
+// address the link's answers pay back. The links that serve one flow in
 // successive generations can continue one record, so it outlives the
 // generation that wrote it. The zero value has observed nothing.
 type Observation struct {
 	source atomic.Pointer[net.UDPAddr]
-	// dataAt is when a data packet last crossed the link, in Unix
-	// nanoseconds, moved at most once a second so the processors that cross
-	// the link share a line they mostly read: zero while none did.
-	dataAt atomic.Int64
-}
-
-// carried records a data packet crossing the link at now.
-func (o *Observation) carried(now time.Time) {
-	if n := now.UnixNano(); n-o.dataAt.Load() >= int64(time.Second) {
-		o.dataAt.Store(n)
-	}
-}
-
-// DataAt returns when a data packet last crossed the interface's link,
-// either way, within a second; the zero time while none did.
-func (o *Observation) DataAt() time.Time {
-	if n := o.dataAt.Load(); n != 0 {
-		return time.Unix(0, n)
-	}
-	return time.Time{}
 }
 
 // Load returns the source of the interface's last arrival, the zero
@@ -902,11 +868,8 @@ type externalLink struct {
 	// bound is the packets the paced data egress queue holds at most, which
 	// the sender sets; zero while unpaced.
 	bound atomic.Int64
-	// passive reports that the link is passive, replaced in place as its
-	// entry's mode changes.
-	passive atomic.Bool
-	seed    uint32
-	ifID    uint16
+	seed  uint32
+	ifID  uint16
 }
 
 func (l *externalLink) start(
@@ -1012,17 +975,6 @@ func (l *externalLink) SendBlocking(p *Packet) {
 // EgressCapacity returns how many packets the link's egress queues hold.
 func (l *externalLink) EgressCapacity() int {
 	return cap(l.egressQ) + cap(l.egressControlQ)
-}
-
-// Passive reports whether the link is passive.
-func (l *externalLink) Passive() bool {
-	return l.passive.Load()
-}
-
-// Carried records a data packet crossing the link at now in the interface's
-// observation record.
-func (l *externalLink) Carried(now time.Time) {
-	l.observed.carried(now)
 }
 
 // EgressFill returns how full the link's data egress queue is: the share of
@@ -1281,12 +1233,6 @@ func (l *internalLink) EgressCapacity() int {
 func (l *internalLink) EgressFill() float64 {
 	return float64(len(l.egressQ)) / float64(cap(l.egressQ))
 }
-
-// Passive reports false: the internal link carries no mode.
-func (l *internalLink) Passive() bool { return false }
-
-// Carried records nothing: the internal link counts no crossing.
-func (l *internalLink) Carried(time.Time) {}
 
 func (l *internalLink) receive(size int, srcAddr *net.UDPAddr, p *Packet) {
 	metrics := l.metrics

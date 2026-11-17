@@ -1,6 +1,6 @@
 # Grow Capacity Between Nodes Under Load
 
-*   Status: proposed
+*   Status: accepted
 *   Date: 2026-11-13
 
 [TOC]

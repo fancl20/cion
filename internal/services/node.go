@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
-	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
 
@@ -217,7 +216,6 @@ func (n *node) selectProvider() error {
 			return n.controlConn(0)
 		},
 		Sockets: n.sockets,
-		Crossed: n.dataCrossed,
 		Pacing: measured.Pacing{
 			RendezvousRate:   n.cfg.Pacing.RendezvousRate,
 			Directory:        n.cfg.Pacing.Directory,
@@ -374,19 +372,6 @@ func (n *node) start(gen *generation) {
 	for _, l := range n.apps {
 		g.Go(l.Name, supervise.Degrade, l.App.Run)
 	}
-}
-
-// dataCrossed returns when a data packet last crossed a serving link, either
-// way; the zero time while none did. The records outlive the generations,
-// so a swap's gap reads the last generation's.
-func (n *node) dataCrossed(ifID uint16) time.Time {
-	n.backendsMtx.Lock()
-	record := n.observations[ifID]
-	n.backendsMtx.Unlock()
-	if record == nil {
-		return time.Time{}
-	}
-	return record.DataAt()
 }
 
 // observedSource returns a serving link's last observed underlay source,

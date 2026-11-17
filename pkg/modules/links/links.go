@@ -55,24 +55,16 @@ func (s State) String() string {
 
 // Mode is a link's mode, which both ends hold alike and change through the
 // link request: active, carrying beacons and taking a slot of each end's
-// link cap, or one of the passive modes, which carry no beacons but a
-// proposed link's initial beaconing, and serve every other exchange and
-// packet as an active link does.
+// link cap, or passive, which carries no beacons and serves every other
+// exchange and packet as an active link does.
 type Mode uint8
 
 const (
-	// ModeDormant is a passive link no promotion proposed and no retirement
-	// drained: a floor's, a seed's, a last reflector's once its drain ends,
-	// or one a handshake left passive. It carries no paths. It is the mode
-	// an entry starts in.
-	ModeDormant Mode = iota
-	// ModeProposed is a passive link a promotion proposed: each end sends
-	// its initial beaconing over it once, so the link carries paths before
-	// it takes a slot of the cap.
-	ModeProposed
-	// ModeDraining is an active link the link policy retired: no beacon
-	// crosses it, so the paths across it go stale before it closes.
-	ModeDraining
+	// ModePassive is a link that carries no beacons: a floor's, a seed's, a
+	// last reflector's, a drained one, one a promotion opened whose pairs
+	// have not confirmed it, or one a handshake left passive. It is the
+	// mode an entry starts in.
+	ModePassive Mode = iota
 	// ModeActive is a link that carries beacons, and takes a slot of the
 	// cap.
 	ModeActive
@@ -80,12 +72,8 @@ const (
 
 func (m Mode) String() string {
 	switch m {
-	case ModeDormant:
-		return "dormant"
-	case ModeProposed:
-		return "proposed"
-	case ModeDraining:
-		return "draining"
+	case ModePassive:
+		return "passive"
 	case ModeActive:
 		return "active"
 	default:

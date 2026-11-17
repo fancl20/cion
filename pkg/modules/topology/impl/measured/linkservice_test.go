@@ -487,11 +487,11 @@ func modeRequest(svc *LinkService, peer addr.IA, local string, ifID uint32, mode
 }
 
 // TestLinkServiceModes checks the mode a link request carries: the entry
-// takes a passive mode as asked; an activation is granted while the
-// acceptor's active links are under its cap, or the link is active already,
-// and past the cap the entry keeps its mode, a new peer's admitted dormant;
-// and the reply names the mode the entry holds. A new peer asking for an
-// active link the cap grants is admitted past the passive bound.
+// turns passive as asked; an activation is granted while the acceptor's
+// active links are under its cap, or the link is active already, and past
+// the cap the entry keeps its mode, a new peer's admitted passive; and the
+// reply names the mode the entry holds. A new peer asking for an active link
+// the cap grants is admitted past the passive bound.
 func TestLinkServiceModes(t *testing.T) {
 	svc := newLinkService(t, func(s *LinkService) {
 		s.MaxLinks = 1
@@ -507,16 +507,14 @@ func TestLinkServiceModes(t *testing.T) {
 		ask   links.Mode
 		want  links.Mode
 	}{
-		{"a new peer's proposal", linkIA, first, 1, links.ModeProposed, links.ModeProposed},
+		{"a new peer's passive link", linkIA, first, 1, links.ModePassive, links.ModePassive},
 		{"an activation under the cap", linkIA, first, 1, links.ModeActive, links.ModeActive},
 		{"an active link's activation at the cap", linkIA, first, 1, links.ModeActive, links.ModeActive},
 		// A second peer, at the cap of one.
-		{"a new peer's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModeDormant},
-		{"a proposal at the cap", linkIA2, second, 2, links.ModeProposed, links.ModeProposed},
-		{"a proposed link's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModeProposed},
-		{"a drain", linkIA, first, 1, links.ModeDraining, links.ModeDraining},
+		{"a new peer's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModePassive},
+		{"a passive link's activation at the cap", linkIA2, second, 2, links.ModeActive, links.ModePassive},
+		{"a drain", linkIA, first, 1, links.ModePassive, links.ModePassive},
 		{"an activation under the cap again", linkIA2, second, 2, links.ModeActive, links.ModeActive},
-		{"a reservation", linkIA, first, 1, links.ModeDormant, links.ModeDormant},
 	} {
 		reply, err := modeRequest(svc, step.peer, step.local, step.ifID, step.ask)
 		if err != nil {

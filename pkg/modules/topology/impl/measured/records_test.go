@@ -133,7 +133,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			for _, ia := range []addr.IA{selB, selC} {
 				f.samples[ia].candidates[0].OfferEvidence = steadyAt(18 * ms)
 			}
-			for range proposalLead(promoteWindows(selIA, selB)) + PromoteWindows {
+			for range promoteWindows(selIA, selB) {
 				f.pass(t)
 			}
 			return selB
@@ -142,7 +142,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			// The proposal's ceiling: the tier's 18ms offer, the least of
 			// what B's and C's routes deliver, scaled by the ratio; the
 			// pairs': B's own route's pairs at 18ms, so scaled.
-			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
+			pairs := 2 * PairsPerWindow
 			return []recorded{
 				{Change: LinkProposed, Subject: selB.String(), To: promoted, Why: second, Weighed: []weighedAt{
 					direct(22 * ms), boundsAt("ceiling", 22500*time.Microsecond, 2*steadyBounds),
@@ -158,7 +158,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 		run: func(t *testing.T, f *selFixture) addr.IA {
 			f.candidate(selB, 8*ms, 20*ms)
 			f.candidate(selC, 18*ms, 20*ms)
-			for range proposalLead(PromoteWindows) + PromoteWindows + 1 {
+			for range PromoteWindows + 1 {
 				f.pass(t)
 			}
 			return selB
@@ -166,7 +166,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 		want: func(promoted string) []recorded {
 			// The band of 8ms and the 20ms price is its floor.
 			binding := []weighedAt{direct(8 * ms), boundsAt("price", 20*ms, steadyBounds)}
-			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
+			pairs := 2 * PairsPerWindow
 			return []recorded{
 				{Change: PromotionAnnounced, Subject: selB.String(), Why: beats, Line: 2 * ms, Weighed: binding},
 				{Change: LinkProposed, Subject: selB.String(), To: promoted, Why: beats, Line: 2 * ms,
@@ -214,7 +214,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			f.candidate(selD, 185*ms, 200*ms,
 				route(-time.Hour, 0, link(selX), link(selC), link(selD)),
 				measured(route(-time.Hour, 0, link(selE), segment.LinkID{IA: selD, IfID: 2}), 210*ms))
-			for range 14 + proposalLead(PromoteWindows) + PromoteWindows - 1 {
+			for range 14 + PromoteWindows - 1 {
 				f.pass(t)
 			}
 			return selD
@@ -224,7 +224,7 @@ func TestSelectionRecordsPromotions(t *testing.T) {
 			// direct side from above.
 			line := scion.Band(185*ms, 204*ms)
 			price := boundsAt("price", 204*ms, 2*steadyBounds)
-			pairs := (pairsLead + PromoteWindows - 1) * PairsPerWindow
+			pairs := 2 * PairsPerWindow
 			return []recorded{
 				{Change: PromotionAnnounced, Subject: selD.String(), Why: beats, Line: line,
 					Weighed: []weighedAt{boundsAt("direct", 185*ms, 14), price}},
@@ -425,12 +425,12 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 	}
 	// viaX is a candidate's route through X.
 	viaX := func(ia addr.IA) scion.Candidate { return route(-time.Hour, 0, link(selX), link(ia)) }
-	// promoting returns a fixture at the floor holding a passive link B's
-	// own proposal opened, whose pairs' verdict the second window announced.
+	// promoting returns a fixture at the floor holding a passive link it
+	// dialed to B, whose pairs' verdict the second window announced.
 	promoting := func(t *testing.T) *selFixture {
 		f := newSelFixture(t, selPeer, selA)
 		f.candidate(selB, 8*ms, 20*ms)
-		f.opened(t, selB, links.ModeDormant)
+		f.dialPassive(t, selB)
 		for range pairsLead {
 			f.pass(t)
 		}
@@ -464,7 +464,7 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 		run: func(t *testing.T) *selFixture {
 			f := newSelFixture(t, selPeer, selB)
 			f.candidate(selA, 5*ms, 20*ms)
-			f.opened(t, selA, links.ModeDormant)
+			f.dialPassive(t, selA)
 			for range pairsLead {
 				f.pass(t)
 			}
@@ -502,15 +502,26 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 		want: []recorded{announcedB,
 			withdrawn(PromotionWithdrawn, selB, "it waits on another node's change")},
 	}, {
+		name: "a peer that backs off",
+		run: func(t *testing.T) *selFixture {
+			f := promoting(t)
+			f.refused[selB] = true
+			for range PromoteWindows {
+				f.pass(t)
+			}
+			return f
+		},
+		want: []recorded{announcedB, withdrawn(PromotionWithdrawn, selB, "its peer backs off")},
+	}, {
 		name: "a faster candidate",
 		run: func(t *testing.T) *selFixture {
 			f := newSelFixture(t, selPeer, selA)
 			f.candidate(selB, 8*ms, 20*ms)
-			f.opened(t, selB, links.ModeDormant)
+			f.dialPassive(t, selB)
 			f.pass(t)
-			// D dials its link a window after B dials its own.
+			// The node holds D's link a window after B's.
 			f.candidate(selD, 5*ms, 20*ms)
-			f.opened(t, selD, links.ModeDormant)
+			f.dialPassive(t, selD)
 			f.pass(t)
 			f.pass(t)
 			return f

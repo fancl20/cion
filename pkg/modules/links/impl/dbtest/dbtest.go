@@ -245,7 +245,7 @@ func testPresetIfID(t *testing.T, db TestableDB) {
 func testPersist(t *testing.T, db TestableDB) {
 	ctx := context.Background()
 	l := link(iaA, links.StateEstablished)
-	l.Mode = links.ModeDraining
+	l.Mode = links.ModeActive
 	if err := db.Insert(ctx, l); err != nil {
 		t.Fatal(err)
 	}
@@ -257,8 +257,8 @@ func testPersist(t *testing.T, db TestableDB) {
 	if len(entries) != 1 {
 		t.Fatalf("All after reopen = %d entries, want 1", len(entries))
 	}
-	if entries[0].IfID != l.IfID || !entries[0].NeighborIA.Equal(iaA) || entries[0].Mode != links.ModeDraining {
-		t.Errorf("entry after reopen = %+v, want the persisted draining one", entries[0])
+	if entries[0].IfID != l.IfID || !entries[0].NeighborIA.Equal(iaA) || entries[0].Mode != links.ModeActive {
+		t.Errorf("entry after reopen = %+v, want the persisted active one", entries[0])
 	}
 	// The counter survived too: a new entry draws a fresh ID.
 	fresh := link(iaB, links.StateEstablished)
