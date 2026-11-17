@@ -197,12 +197,14 @@ proof**, realized as follows:
         [ADR-0037](/docs/adrs/0037-coordinate-link-changes-through-the-node-directory.md)
         has every promotion: a load that outlasts the path policy's answer
         slows those routes, while one the leases settle, or a stray mark,
-        leaves them. A link that carried traffic leaves only after a drain:
-        its leases move off it, and it retires once the paths that took them
-        stay cool through the load it served, or stays if one turns hot. A
-        hot node keeps its links and its routes: a link whose echoes took a
-        loaded sample within the reading's span stays, and a route that took
-        one is no alternative to a link.
+        leaves them. The link is proposed: it opens passive with paths, and
+        is promoted on the load that moves onto them
+        ([ADR-0044](/docs/adrs/0044-keep-a-dialable-neighbor-in-each-directory-on-a-passive-link.md),
+        decision 10). A link leaves only after a drain: it turns passive, so
+        every node's paths move off it as they go stale, and it closes once
+        they have (ADR-0044, decision 11). A hot node keeps its links and its
+        routes: a link whose echoes took a loaded sample within the reading's
+        span stays, and a route that took one is no alternative to a link.
 
     The stages hand the load on. The marks report the brake's queue, and are the
     only load signal between nodes. Each stage reads the load over its own
