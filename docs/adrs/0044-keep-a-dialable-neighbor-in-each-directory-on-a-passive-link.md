@@ -70,13 +70,13 @@ spending the slots that paths compete for?
 Chosen option: **one passive link per directory**, realized as follows:
 
 1.  **A link is active or passive.** An active link is a link as today. A
-    passive link carries no beacons: neither end sends one over it, but a
-    proposed link's initial beaconing (decision 9) and those to a neighbor
-    that has yet to enroll, which bootstraps over them, and any other beacon
-    arriving over it is stored nowhere, so no lasting path crosses it. A
-    passive link is proposed, draining, or dormant. Both ends hold the link
-    in one mode, and a change of mode is asked over the link, the mode named
-    in full, and answered.
+    passive link carries no beacons: neither end sends one over it, but
+    those to a neighbor that has yet to enroll, which bootstraps over them,
+    and any other beacon arriving over it is stored nowhere, so no path
+    crosses it. Both ends hold the link in one mode, and a change of mode is
+    asked over the link and answered. A passive link is its dialer's: the
+    node that dialed it alone weighs it for promotion and closes it, as a
+    node retires only a link it dialed (ADR-0037).
 2.  **A passive link serves all but beaconing.** Its liveness runs as any
     link's, keeping the NAT's mapping open; the directory floods and catches
     up over it (ADR-0032, decision 4); and its neighbor serves the node as a
@@ -91,10 +91,10 @@ Chosen option: **one passive link per directory**, realized as follows:
     policy would retire the node's last link to a dialable node of such a
     directory, as useless or displaced at the cap, it turns the link
     passive, announced and coordinated as a retirement is (ADR-0037). Kept
-    past its drain, it is dormant, and turns active only as a dormant link
-    does: by the promotion's tests on its pairs, announced and coordinated
-    (decision 10). It retires once another link to a dialable node of its
-    directory serves, or once its verdict stays down.
+    past its drain, it stays passive, and turns active only as a passive
+    link does: by the promotion's tests on its pairs, announced and
+    coordinated (decision 10). It retires once another link to a dialable
+    node of its directory serves, or once its verdict stays down.
 5.  **A broken floor is restored within a window.** When a directory's last
     link to a dialable node goes down, or its peer retires it, the node
     dials, at its next window, the dialable node there with the least round
@@ -123,54 +123,52 @@ Chosen option: **one passive link per directory**, realized as follows:
     where the floor of active links or a stranded tier needs it. A priced
     case is decided as a promotion is today, on the candidate's binding
     requests, announced, held, coordinated, and where the cap holds a slot
-    or a link to evict; but it proposes its link: it dials it asking for the
-    proposed mode, and each end sends its initial beaconing over it once,
-    the beacons it would send an active neighbor. Their paths serve as a
-    promoted link's would, and go stale within five minutes unless the link
-    is promoted.
-10. **A proposed link proves itself before it takes a slot.** Either end
-    promotes a proposed link to active, at the cap once the eviction's pick
-    leaves, as soon as either proves it: its pairs, the echoes the node
-    sends each window over the link, each back to back with one over the
-    route the link would beat, pass the promotion's tests and hold; or data
-    crosses it in each window of the hold. A queue in the node's own line
-    reaches both echoes of a pair alike, so pairs across that line beat no
-    route through it. Traffic that moves onto the link's paths quiets the
-    route its pairs read, and proves the link itself. So that a link behind
-    the node's own full line draws no traffic as a path that reads cool only
-    because it is empty, the node marks what comes back over its passive
-    links while any of its links was throttled within the reading's span,
-    and a lease takes their paths only where every path reads hot. A
-    dormant link, neither proposed nor draining, is promoted on its pairs
-    as a promotion is: announced, held, and coordinated.
-11. **Every link leaves passive.** A retirement turns the link draining. No
+    or a link to evict; but it proposes its link: it dials it passive, and
+    turns it active once the link's pairs confirm it (decision 10). The
+    promotion is its window's change, and its announcement stands until it
+    lands: a proposal its pairs do not confirm stays announced until its link
+    turns active or its span ends.
+10. **A proposed link proves itself before it takes a slot.** The node
+    that proposed a link, or of two that proposed it at once the one whose
+    request opened it, promotes it to active, at the cap once the eviction's
+    pick leaves, on its pairs: echoes over the link, each back to back with
+    one over the route the link would beat. The window that
+    proposes the link sends fourteen, the least the 80th percentile's upper
+    bound rests on, and a verdict that passes the promotion's tests turns
+    the link active in that window, for the binding requests that proposed
+    it held their verdict already. A queue in the node's own line reaches
+    both echoes of a pair alike, so pairs across that line beat no route
+    through it. A link its first pairs do not confirm stays passive, and is
+    promoted as any passive link the node dialed is: on the pairs the node
+    sends over it each window, their verdict held and coordinated as a
+    promotion's, its promotion announced already.
+11. **Every link leaves passive.** A retirement turns the link passive. No
     beacon crosses it from then, so the segments across it go stale within
     five minutes everywhere, and a lease leaves a stale path once a fresh
-    healthy one serves. The link closes once its paths have gone stale, and
-    only the floor or a stranded tier turns it active meanwhile. A proposed
-    link closes so if it has not been promoted, and its candidate waits on
-    the node's retry schedule before a promotion proposes it again. A link
-    whose verdict stays down closes at once.
+    healthy one serves. Its dialer closes it once its paths have gone stale,
+    unless the link's pairs promote it again meanwhile. A proposed link
+    closes so if it has not been promoted. A link that closes so, or whose
+    activation the peer refuses, waits on the node's retry schedule before
+    a priced case takes its peer again. A link whose verdict stays down
+    closes at once.
 
 This narrows ADR-0017's decisions 6 and 7, ADR-0036's decision 6, and
 [ADR-0039](/docs/adrs/0039-let-paths-react-links-settle-and-clusters-hold-still.md)'s
 principle 6 to active links, and ADR-0030's decision 3 to the fastest reflector.
 It changes the beaconing loops that
 [ADR-0009](/docs/adrs/0009-keep-a-minimal-node-core-and-move-everything-else-to-apps.md),
-decision 1, keeps in the core: they send over, and accept from, active links,
-and send each end's initial beaconing once over a proposed link. It replaces
-proposal 0133's rule. ADR-0032's decision 4 stands: entries travel along every
-link. Decisions 9 to 11 keep ADR-0017's decision 5 as the proposal of a priced
-link, add its promotion on its pairs or its traffic, and give
+decision 1, keeps in the core: they send over, and accept from, active links.
+It replaces proposal 0133's rule. ADR-0032's decision 4 stands: entries travel
+along every link. Decisions 9 to 11 keep ADR-0017's decision 5 as the proposal
+of a priced link, add its promotion on its pairs, and give
 [ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)'s drain
 its form.
 
 ### Positive consequences
 
-*   A proposed link serves paths as soon as today's promoted one would, but
-    takes a slot only once its pairs, its echoes read beside the route's at
-    the same moments, or its traffic prove it; a link behind the node's own
-    full line proves neither.
+*   A priced link takes a slot only once its pairs, its echoes read beside
+    the route's at the same moments, confirm it; a link behind the node's
+    own full line is not confirmed.
 *   A node behind a NAT keeps a reflector and a current directory whatever
     the link policy decides, and regains both within a window of losing
     them, with no punch.
@@ -186,8 +184,8 @@ its form.
 
 ### Negative consequences
 
-*   The beaconing loops in the core read each link's mode and send a
-    proposed link's initial beaconing: a core change that no draft asks for.
+*   The beaconing loops in the core read each link's mode: a core change
+    that no draft asks for.
 *   The link service carries the mode, and both ends must agree on it.
 *   A passive link still carries its liveness and the directory's traffic,
     and a dialable node pays both for each one, up to its bound.
@@ -198,15 +196,17 @@ its form.
     them.
 *   A passive link that paths come to need waits for the promotion's tests,
     where the active link it replaced served at once.
-*   A proposed link carries paths for up to five minutes before it holds a slot:
-    its initial beaconing beyond what the cap bounds, and, where the link proves
-    nothing, a handshake and paths every node takes and then leaves.
-*   A priced link turns active about a minute and a half after today's
-    promotion would turn it active, once its pairs' verdict has held: the
-    capacity a lasting load buys carries less of it at first, and a network
-    settles minutes later.
-*   While a node's links run hot, the flows that take its passive links'
-    paths are paced as hot until the link turns active.
+*   A proposal its pairs do not confirm costs a handshake, and a passive
+    link for five minutes and a half.
+*   A priced link's window waits on its fourteen pairs, and a link its first
+    pairs do not confirm turns active only once their later verdict has
+    held: the capacity a lasting load buys can carry less of it at first,
+    and a network settles later.
+*   A passive link the peer dialed is the peer's to promote: a node that
+    would gain from it waits on the peer, or on the link's close.
+*   A second route's hold, drawn up to five minutes, can outlast a passive
+    link's span: the link closes first, and the node's binding requests
+    propose it afresh once its retry schedule allows.
 *   A lease leaves a stale path once a fresh one serves, which beaconing's
     own choices also trigger.
 

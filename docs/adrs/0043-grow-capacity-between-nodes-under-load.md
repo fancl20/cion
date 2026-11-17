@@ -197,8 +197,9 @@ proof**, realized as follows:
         [ADR-0037](/docs/adrs/0037-coordinate-link-changes-through-the-node-directory.md)
         has every promotion: a load that outlasts the path policy's answer
         slows those routes, while one the leases settle, or a stray mark,
-        leaves them. The link is proposed: it opens passive with paths, and
-        is promoted on the load that moves onto them
+        leaves them. The link is proposed: it opens passive, and turns
+        active once its own echoes, each beside an echo over the route it
+        would beat, confirm it
         ([ADR-0044](/docs/adrs/0044-keep-a-dialable-neighbor-in-each-directory-on-a-passive-link.md),
         decision 10). A link leaves only after a drain: it turns passive, so
         every node's paths move off it as they go stale, and it closes once
