@@ -117,3 +117,30 @@ between throttles reads the queue.
     build.
 
 ## Implementation history
+
+*   **The code:** `loaded`, which the direct side's reading and the window's
+    record of a loaded link read, in
+    [selection.go](/pkg/modules/topology/impl/measured/selection.go); the
+    record's first link in a route's reading, in
+    [health.go](/pkg/libs/scion/health.go); `PathProvider.Throttles` and the
+    view's read of it, in [provider.go](/pkg/libs/scion/provider.go), which
+    the services wire in
+    [controlplane.go](/internal/services/controlplane.go).
+*   **The lab,** against `7fa6a02`: none of 80 runs failed, against two of
+    40.
+*   **The hub benchmarks,** 13 runs of the loaded hub and five of the falling
+    rate, against `7fa6a02`. Under load the link policy promoted 9.6 links a
+    run against 9.9, and drained and retired none, as today. The transit
+    flows delivered 0.86 of their datagrams on average against 0.89, the
+    medians 0.88 and 0.89: two runs fell to 0.69 and 0.80, the other eleven
+    within today's 0.85 to 0.93. The hub's own flow delivered 0.93, as today,
+    and the falling rate's phases fared as today.
+*   **The declarations under load,** instrumented over three runs of each
+    build and two more of this one. Across every node's links, a fifth of the
+    declarations under load exceeded one and a half times their unloaded
+    value, in both builds. The hub's links throttled within the span declared
+    their unloaded delay in 152 of their 153 windows, and 8.1 ms against 5.1
+    in the other. Its links whose own rate held nothing back declared up to
+    29, 55, and 96 ms: their echoes waited in the uplink queue the other links
+    filled, a queue no throttle of theirs reports.
+*   **Mutations:** 7 of 7 killed.

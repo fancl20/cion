@@ -509,6 +509,7 @@ func (n *node) buildBeaconing() error {
 		InterfaceDown: n.bus.InterfaceDown(),
 		Links:         n.bus.Links(),
 		Measurements:  n.bus.PathMeasurements(),
+		Throttles:     n.bus.Throttles(),
 		Arrivals:      n.ecn.Arrivals,
 		Requests:      n.bus.PathRequests(),
 		Changes:       n.bus.Changes(),

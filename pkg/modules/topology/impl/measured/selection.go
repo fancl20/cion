@@ -150,7 +150,8 @@ type SelectionConfig struct {
 	Requests *bus.Topic[bus.PathRequests]
 	// Throttles is the node's link throttle topic: an echo across a link
 	// throttled at or after it went counts for nothing in the direct side's
-	// reading. Nil throttles none.
+	// reading, and the reading keeps its last value while the link was
+	// throttled within scion.ReadingSpan. Nil throttles none.
 	Throttles *bus.Topic[bus.LinkThrottles]
 	// Conn carries the neighbors' SCMP echo probes and the service
 	// resolution that names each neighbor's host for them; its port is the
@@ -290,7 +291,7 @@ type selection struct {
 	history map[instrument][]heard
 	last    map[addr.IA]instrument
 	// kept holds each instrument's last value: the reading and bounds its
-	// cool samples gave while no loaded one lay within the reading's span,
+	// cool samples gave while no load lay within the reading's span,
 	// resting on scion.ReadingSamples answered or more.
 	kept map[instrument]keptReading
 	// reserve holds the peers the last window's clustering holds in reserve
@@ -410,8 +411,9 @@ type sample struct {
 	// scion.ReadingSpan, divided by their delivery — the SCMP echo over the
 	// one-hop path for an established neighbor, the binding request for a
 	// candidate, the punch probe for a candidate no binding request
-	// reaches — or the instrument's last value while a loaded probe lies
-	// within the span. Zero when none of the window's probes answered.
+	// reaches — or the instrument's last value while load lies within the
+	// span, as loaded reports it. Zero when none of the window's probes
+	// answered.
 	direct time.Duration
 	// lo and hi bound the direct side's round trip over the instrument's
 	// last scion.BoundSamples cool probes within scion.BoundSpan, or come
@@ -428,9 +430,10 @@ type sample struct {
 	// baseline points into candidates at the peer's freshest clean route,
 	// which the window requests priced; nil when no clean route resolves.
 	baseline *scion.Candidate
-	// loaded reports that a probe of the instrument within
-	// scion.ReadingSpan was taken while loaded: load reaches the neighbor's
-	// link, which neither the useless test nor the cap's eviction takes.
+	// loaded reports that load lay within scion.ReadingSpan for the
+	// instrument, as selection.loaded reports it: load reaches the
+	// neighbor's link, which neither the useless test nor the cap's
+	// eviction takes.
 	loaded bool
 }
 
@@ -782,12 +785,22 @@ func (s *selection) ran(t target, sm sample) {
 	s.runs[t.IA] = run{at: time.Now(), to: t}
 }
 
-// loadedBy reports whether a probe of the instrument within
-// scion.ReadingSpan of now was taken while loaded.
+// loadedBy reports whether load lies within scion.ReadingSpan of now for
+// the instrument, over the outcomes it holds, as loaded reports it.
 func (s *selection) loadedBy(by instrument, now time.Time) bool {
-	return slices.ContainsFunc(s.history[by], func(h heard) bool {
-		return h.loaded && now.Sub(h.at) <= scion.ReadingSpan
-	})
+	return s.loaded(by, s.history[by], now)
+}
+
+// loaded reports whether load lies within scion.ReadingSpan of now for the
+// instrument: one of the outcomes within the span was taken while loaded,
+// or the link the instrument echoes across was throttled within it. A probe
+// that goes between two throttles can wait in a line the node's own traffic
+// fills beyond the brake, and still count as cool. The binding requests and
+// the punch probe cross no link, interface zero, and read their outcomes
+// alone.
+func (s *selection) loaded(by instrument, hs []heard, now time.Time) bool {
+	return slices.ContainsFunc(hs, func(h heard) bool { return h.loaded && now.Sub(h.at) <= scion.ReadingSpan }) ||
+		s.cfg.Throttles.Latest().Throttled(by.ifID, now.Add(-scion.ReadingSpan))
 }
 
 // held reads a candidate the window does not probe now: the reading and
@@ -846,13 +859,13 @@ func (s *selection) read(by instrument, got outcomes, now time.Time) (reading, b
 }
 
 // reading returns the estimates an instrument's direct side reads over the
-// outcomes heard before now: while a loaded one lies within
-// scion.ReadingSpan, the instrument's last value, else what its cool
+// outcomes heard before now: while load lies within scion.ReadingSpan, as
+// loaded reports it, the instrument's last value, else what its cool
 // outcomes give, as readingOf returns them, its last value once they rest on
 // scion.ReadingSamples answered or more. An instrument with no last value
 // reads its cool outcomes.
 func (s *selection) reading(by instrument, hs []heard, now time.Time) (reading, bounds evidence.Estimate) {
-	if slices.ContainsFunc(hs, func(h heard) bool { return h.loaded && now.Sub(h.at) <= scion.ReadingSpan }) {
+	if s.loaded(by, hs, now) {
 		if k, ok := s.kept[by]; ok {
 			return k.reading, k.bounds
 		}
@@ -1165,9 +1178,10 @@ func (s *selection) tagGroups(v *coordView) {
 // declare publishes the window's per-link one-way estimates, which the
 // beaconer's entries declare: each established link's direct reading
 // halved, active or passive — half a round trip is the node's estimate of
-// the one-way delay the extension defines — so a link whose echoes ran
-// loaded declares its last value, and a passive link turns active with its
-// delay declared. A link the window did not measure declares nothing.
+// the one-way delay the extension defines — so a link load reached within
+// the reading's span declares its last value, and a passive link turns
+// active with its delay declared. A link the window did not measure
+// declares nothing.
 func (s *selection) declare(neighbors, passive map[addr.IA]*links.Link, samples map[addr.IA]sample) {
 	if s.cfg.Latencies == nil {
 		return

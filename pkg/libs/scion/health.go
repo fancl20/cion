@@ -85,10 +85,10 @@ var (
 )
 
 // lastReadings holds each path's last value: the reading and the bounds its
-// cool probes gave while no loaded one lay within ReadingSpan, resting on
-// ReadingSamples answered or more. A path's reading keeps them while a
-// loaded probe lies within the span, and they go with its record. Its mutex
-// guards the map, which every call that composes reads and writes.
+// cool probes gave while no load lay within ReadingSpan, resting on
+// ReadingSamples answered or more. A path's reading keeps them while load
+// lies within the span, and they go with its record. Its mutex guards the
+// map, which every call that composes reads and writes.
 type lastReadings struct {
 	mtx sync.Mutex
 	by  map[bus.PathID]lastReading
@@ -169,7 +169,7 @@ func (r report) lostSince(since, within time.Time) int {
 // is the cost estimate's value, and its reading the reading estimate's, each
 // else twice its declared one-way sum. Its health, cost, hot mark, and offer
 // read every probe; its reading and bounds read its cool probes, or are its
-// last value while a loaded probe lies within ReadingSpan, which it reports.
+// last value while load lies within ReadingSpan, as reading reports it.
 // The reading is read once ReadingSamples of the probes it rests on
 // answered, and bounded where they give bounds; the offer stands once
 // ReadingSamples of all its probes within ReadingSpan answered, and is zero
@@ -204,7 +204,7 @@ func (v view) assess(c *Candidate) {
 		prior := 2 * *c.Latency
 		c.Cost = &prior
 	}
-	reading, bounds, loaded := v.reading(c.ID, r.Samples)
+	reading, bounds, loaded := v.reading(c.ID, r)
 	c.ReadingEvidence, c.Loaded = reading, loaded
 	if reading.Answered > 0 {
 		c.Reading, c.Read = &reading.Value, reading.Answered >= ReadingSamples
@@ -222,16 +222,20 @@ func (v view) assess(c *Candidate) {
 }
 
 // reading returns the estimates a path's reading and its bounds come from
-// over its probes, beside whether a loaded one lies within ReadingSpan:
-// while one does, the path's last value, else what its cool probes give, its
-// last value once they rest on ReadingSamples answered or more. A path with
-// no last value reads its cool probes.
-func (v view) reading(id bus.PathID, samples []bus.PathSample) (reading, bounds evidence.Estimate, loaded bool) {
-	cool := slices.DeleteFunc(slices.Clone(samples), func(s bus.PathSample) bool { return !s.Cool() })
+// over its record's probes, beside whether load lies within ReadingSpan: a
+// probe taken while loaded, or a throttle of the node's link the record
+// leaves by, its first, within the span — a probe that goes between two
+// throttles can wait in a line the node's own traffic fills beyond the
+// brake, and still count as cool. While load lies within the span, the
+// path's last value, else what its cool probes give, its last value once
+// they rest on ReadingSamples answered or more. A path with no last value
+// reads its cool probes.
+func (v view) reading(id bus.PathID, r bus.PathRecord) (reading, bounds evidence.Estimate, loaded bool) {
+	cool := slices.DeleteFunc(slices.Clone(r.Samples), func(s bus.PathSample) bool { return !s.Cool() })
 	reading, bounds = readingKind.Of(cool, v.now), boundKind.Of(cool, v.now)
-	loaded = slices.ContainsFunc(samples, func(s bus.PathSample) bool {
+	loaded = slices.ContainsFunc(r.Samples, func(s bus.PathSample) bool {
 		return !s.Cool() && v.now.Sub(s.At) <= ReadingSpan
-	})
+	}) || len(r.Links) > 0 && v.throttles.Throttled(r.Links[0].IfID, v.now.Add(-ReadingSpan))
 	switch {
 	case loaded:
 		if last, ok := v.last.of(id); ok {

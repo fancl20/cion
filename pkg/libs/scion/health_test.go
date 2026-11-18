@@ -655,6 +655,74 @@ func TestCandidateReadingLeavesLoadedProbesOut(t *testing.T) {
 	}
 }
 
+// TestCandidateReadingHoldsWhileItsLinkThrottled checks a candidate's
+// reading beside cool probes that waited in a line, as the probes that go
+// between two throttles do: while the node's link its record leaves by has
+// a throttle standing, or one that ended within ReadingSpan, the path keeps
+// its last value and reports itself loaded; a throttle that ended past the
+// span, another link's throttle, and a provider with no topic leave it
+// reading its cool probes, unloaded.
+func TestCandidateReadingHoldsWhileItsLinkThrottled(t *testing.T) {
+	ms := time.Millisecond
+	now := time.Now()
+	probes := func(at time.Time, n int, rtt time.Duration) []bus.PathSample {
+		return slices.Repeat([]bus.PathSample{{At: at, RTT: rtt}}, n)
+	}
+	cool := probes(now.Add(-2*time.Minute), 10, 10*ms)
+	queued := slices.Concat(cool, probes(now.Add(-time.Minute), 10, 300*ms))
+	var none bus.LinkThrottles
+	for _, tc := range []struct {
+		name      string
+		throttles func(link uint16) *bus.Topic[bus.LinkThrottles]
+		reading   time.Duration
+		loaded    bool
+	}{
+		{"the link's throttle stands", func(link uint16) *bus.Topic[bus.LinkThrottles] {
+			return throttlesOf(none.Began(link))
+		}, 10 * ms, true},
+		{"the link's throttle ended within the span", func(link uint16) *bus.Topic[bus.LinkThrottles] {
+			return throttlesOf(none.Ended(link, now.Add(-30*time.Second)))
+		}, 10 * ms, true},
+		{"the link's throttle ended past the span", func(link uint16) *bus.Topic[bus.LinkThrottles] {
+			return throttlesOf(none.Ended(link, now.Add(-ReadingSpan-time.Minute)))
+		}, 300 * ms, false},
+		{"another link's throttle stands", func(link uint16) *bus.Topic[bus.LinkThrottles] {
+			return throttlesOf(none.Began(link + 1))
+		}, 300 * ms, false},
+		{"no topic", func(uint16) *bus.Topic[bus.LinkThrottles] { return nil }, 300 * ms, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMeasuredFixture(t, time.Minute)
+			read := func(samples []bus.PathSample) Candidate {
+				t.Helper()
+				f.measure(map[*Candidate]bus.PathRecord{&f.viaMid: {Samples: samples,
+					LastAnswer: samples[len(samples)-1].At}})
+				candidates, err := f.p.Enumerate(context.Background(), iaDest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return candidates[slices.IndexFunc(candidates, func(c Candidate) bool { return c.ID == f.viaMid.ID })]
+			}
+			if first := read(cool); *first.Reading != 10*ms || first.Loaded {
+				t.Fatalf("the cool record read %v, loaded %v; want 10ms, unloaded", *first.Reading, first.Loaded)
+			}
+			f.p.Throttles = tc.throttles(f.viaMid.Crossed[0].IfID)
+			c := read(queued)
+			if *c.Reading != tc.reading || c.Loaded != tc.loaded {
+				t.Errorf("beside the queued cool probes the reading = %v, loaded %v; want %v, loaded %v",
+					*c.Reading, c.Loaded, tc.reading, tc.loaded)
+			}
+		})
+	}
+}
+
+// throttlesOf returns a throttle topic holding the throttles.
+func throttlesOf(s bus.LinkThrottles) *bus.Topic[bus.LinkThrottles] {
+	topic := new(bus.Topic[bus.LinkThrottles])
+	topic.Publish(s)
+	return topic
+}
+
 // deref returns the duration pointed at, zero for nil.
 func deref(d *time.Duration) time.Duration {
 	if d == nil {

@@ -57,6 +57,10 @@ type PathProvider struct {
 	// each candidate its health and measured cost. A nil topic, or one
 	// nothing has been published on, measures nothing.
 	Measurements *bus.Topic[bus.PathMeasurements]
+	// Throttles is the node's link throttle topic: a path's reading keeps
+	// its last value while the node's link the path's record leaves by was
+	// throttled within ReadingSpan. A nil topic throttles nothing.
+	Throttles *bus.Topic[bus.LinkThrottles]
 	// Arrivals returns how many datagrams a destination sent the node's
 	// sockets within hotSpan of now, and how many came marked: a lease
 	// counts the path it holds hot where they came marked more than half the
@@ -330,8 +334,9 @@ type Candidate struct {
 	// its bounds come from, as ReadingEstimate and BoundsEstimate read its
 	// cool probes, or its last value's; zero without a measurement.
 	ReadingEvidence, BoundsEvidence evidence.Estimate
-	// Loaded reports that a probe within ReadingSpan was taken while
-	// loaded, which holds its reading at its last value.
+	// Loaded reports that load lay within ReadingSpan: a probe taken while
+	// loaded, or a throttle of the node's link its record leaves by, which
+	// holds its reading at its last value.
 	Loaded bool
 	// OfferEvidence is the estimate of what the path delivers, as the
 	// topology selection's promotions price it: the one BoundsEstimate reads
@@ -685,23 +690,24 @@ func (p *PathProvider) containing(ia addr.IA, v view) ([]Candidate, error) {
 
 // view is the state one call composes from, read once: the node's usable
 // links, the interface-down signals that stand at now, the path
-// measurements, the links the measured failed paths share, and the callers'
-// reports; beside the provider's last values, which the call reads and
-// keeps.
+// measurements, the node's link throttles, the links the measured failed
+// paths share, and the callers' reports; beside the provider's last values,
+// which the call reads and keeps.
 type view struct {
-	live     map[uint16]addr.IA
-	down     bus.InterfaceDownState
-	measured bus.PathMeasurements
-	suspect  map[segment.LinkID]bool
-	reports  map[bus.PathID]report
-	last     *lastReadings
-	now      time.Time
+	live      map[uint16]addr.IA
+	down      bus.InterfaceDownState
+	measured  bus.PathMeasurements
+	throttles bus.LinkThrottles
+	suspect   map[segment.LinkID]bool
+	reports   map[bus.PathID]report
+	last      *lastReadings
+	now       time.Time
 }
 
 // view reads the link state, the interface-down state, the path
-// measurements, and the callers' reports, dropping the reports nothing
-// added to for RequestLapse and the last values of the paths the
-// measurements no longer record.
+// measurements, the link throttles, and the callers' reports, dropping the
+// reports nothing added to for RequestLapse and the last values of the paths
+// the measurements no longer record.
 func (p *PathProvider) view() view {
 	now := time.Now()
 	measured := p.Measurements.Latest()
@@ -717,13 +723,14 @@ func (p *PathProvider) view() view {
 	p.mtx.Unlock()
 	p.last.prune(measured)
 	return view{
-		live:     p.Links.Latest().Usable(),
-		down:     p.InterfaceDown.Latest(),
-		measured: measured,
-		suspect:  suspectLinks(measured, now),
-		reports:  reports,
-		last:     &p.last,
-		now:      now,
+		live:      p.Links.Latest().Usable(),
+		down:      p.InterfaceDown.Latest(),
+		measured:  measured,
+		throttles: p.Throttles.Latest(),
+		suspect:   suspectLinks(measured, now),
+		reports:   reports,
+		last:      &p.last,
+		now:       now,
 	}
 }
 

@@ -1447,6 +1447,95 @@ func TestSelectionTalliesLoadedEchoes(t *testing.T) {
 	}
 }
 
+// TestSelectionLoadedReadsTheLinksThrottle checks when load lies within
+// scion.ReadingSpan for an instrument: an outcome taken while loaded within
+// the span, or a throttle of the link it echoes across that stands or ended
+// within the span, its edge included; not for cool outcomes alone, a
+// throttle that ended past the span, another link's throttle, an instrument
+// that crosses no link, or a selection with no topic.
+func TestSelectionLoadedReadsTheLinksThrottle(t *testing.T) {
+	ms := time.Millisecond
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var none bus.LinkThrottles
+	throttlesOf := func(s bus.LinkThrottles) *bus.Topic[bus.LinkThrottles] {
+		topic := new(bus.Topic[bus.LinkThrottles])
+		topic.Publish(s)
+		return topic
+	}
+	link := instrument{ia: selPeer, ifID: 1}
+	rendezvous := instrument{ia: selPeer, at: netip.MustParseAddrPort("192.0.2.1:30043")}
+	cool := []heard{{at: now.Add(-time.Minute), rtt: 10 * ms}}
+	for _, tc := range []struct {
+		name      string
+		throttles *bus.Topic[bus.LinkThrottles]
+		by        instrument
+		hs        []heard
+		want      bool
+	}{
+		{"cool outcomes", throttlesOf(none), link, cool, false},
+		{"a loaded outcome within the span", throttlesOf(none), link,
+			append(slices.Clone(cool), heard{at: now.Add(-time.Minute), rtt: 10 * ms, loaded: true}), true},
+		{"the link's throttle stands", throttlesOf(none.Began(1)), link, cool, true},
+		{"the link's throttle ended at the span's edge", throttlesOf(none.Ended(1, now.Add(-scion.ReadingSpan))),
+			link, cool, true},
+		{"the link's throttle ended past the span",
+			throttlesOf(none.Ended(1, now.Add(-scion.ReadingSpan-time.Nanosecond))), link, cool, false},
+		{"another link's throttle stands", throttlesOf(none.Began(2)), link, cool, false},
+		{"binding requests beside a standing throttle", throttlesOf(none.Began(1)), rendezvous, cool, false},
+		{"no topic", nil, link, cool, false},
+	} {
+		s := &selection{cfg: SelectionConfig{Throttles: tc.throttles}}
+		if got := s.loaded(tc.by, tc.hs, now); got != tc.want {
+			t.Errorf("%s: loaded %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestSelectionReadKeepsWhileItsLinkThrottled checks a link's reading while
+// its link was throttled within scion.ReadingSpan and every outcome in the
+// span came cool, as the echoes that go between two throttles do: the
+// reading keeps its last value and its bounds, and the window records the
+// link loaded, its edge included; once the throttle's end lies past the
+// span, the link reads unloaded and the reading takes the cool outcomes
+// within the span again.
+func TestSelectionReadKeepsWhileItsLinkThrottled(t *testing.T) {
+	ms := time.Millisecond
+	throttles := new(bus.Topic[bus.LinkThrottles])
+	s := &selection{cfg: SelectionConfig{Throttles: throttles}}
+	link := instrument{ia: selPeer, ifID: 1}
+	start := time.Now()
+	last, lastBounds := s.read(link, outcomes{rtts: slices.Repeat([]time.Duration{10 * ms}, 10)}, start)
+	if last.Value != 10*ms {
+		t.Fatalf("a cool window read %v, want 10ms", last.Value)
+	}
+	ended := start.Add(3 * SelectionInterval)
+	throttles.Publish(bus.LinkThrottles{}.Began(1).Ended(1, ended))
+	for i := 1; i <= 2; i++ {
+		at := start.Add(time.Duration(i) * SelectionInterval)
+		r, b := s.read(link, outcomes{rtts: slices.Repeat([]time.Duration{120 * ms}, 3)}, at)
+		if diff := cmp.Diff(last, r); diff != "" {
+			t.Errorf("window %d within the throttle's span: the reading moved (-last +read):\n%s", i, diff)
+		}
+		if diff := cmp.Diff(lastBounds, b); diff != "" {
+			t.Errorf("window %d within the throttle's span: the bounds moved (-last +read):\n%s", i, diff)
+		}
+		if !s.loadedBy(link, at) {
+			t.Errorf("window %d within the throttle's span: the link reads unloaded", i)
+		}
+	}
+	if !s.loadedBy(link, ended.Add(scion.ReadingSpan)) {
+		t.Error("at the span's edge past the throttle's end, the link reads unloaded")
+	}
+	cleared := ended.Add(scion.ReadingSpan + time.Nanosecond)
+	if s.loadedBy(link, cleared) {
+		t.Error("past the throttle's span, the link reads loaded")
+	}
+	r, _ := s.read(link, outcomes{rtts: slices.Repeat([]time.Duration{20 * ms}, 5)}, cleared)
+	if r.Value != 20*ms || r.Answered != 5 {
+		t.Errorf("past the throttle's span the reading = %v over %d, want 20ms over five", r.Value, r.Answered)
+	}
+}
+
 // TestSelectionForgetsUnprobedInstruments checks the window's upkeep of the
 // samples: an instrument no window probes any longer goes once its samples
 // all lie past scion.BoundSpan, and stays while one lies within it, past the
