@@ -492,6 +492,7 @@ func (n *node) buildBeaconing() error {
 		Sender:               n.peerClt,
 		Core:                 coreTier,
 		PropagationInterval:  n.cfg.Pacing.Propagation,
+		OriginationInterval:  n.cfg.Pacing.Origination,
 		RegistrationInterval: n.cfg.Pacing.Registration,
 	})
 	if err != nil {

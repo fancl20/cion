@@ -29,8 +29,10 @@ import (
 )
 
 // Test intervals, fast enough for the integration tests to watch the loops.
+// Origination keeps the daemon's ratio to Propagation.
 const (
 	Propagation  = 100 * time.Millisecond
+	Origination  = 12 * Propagation
 	Registration = 200 * time.Millisecond
 	EnrollRetry  = 100 * time.Millisecond
 	TestTimeout  = 20 * time.Second

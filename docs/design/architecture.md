@@ -244,10 +244,15 @@ Among the routes each neighbor can take, the beacon policy chooses what the
 node sends: each core's cheapest route, backups, and each link's cheapest
 route ([ADR-0036](/docs/adrs/0036-select-beacons-per-origin-and-link.md)),
 and to its fellow group members also the cheapest route over each link into
-their group. The node registers its own selection: up segments locally, down
-segments at the originating core. The path provider composes segments into
-end-to-end paths, the one seam every consumer uses, the control endpoint's
-transport included.
+their group. A node sends each neighbor only the routes it does not hold yet,
+or holds an older origination of, counting a route delivered once an enrolled
+neighbor accepted it. The cores originate on each link once a minute, and a
+route qualifies for two minutes after its newest copy arrived
+([ADR-0045](/docs/adrs/0045-send-each-route-once-and-refresh-it-every-minute.md)).
+The node registers its own selection: up segments locally, down segments at
+the originating core. The path provider composes segments into end-to-end
+paths, the one seam every consumer uses, the control endpoint's transport
+included.
 
 ### Topology and liveness
 

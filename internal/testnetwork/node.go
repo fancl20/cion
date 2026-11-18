@@ -23,6 +23,7 @@ import (
 // drops a session on one side does not retire the link on that side alone.
 var fastPacing = services.NodePacing{
 	Propagation:      Propagation,
+	Origination:      Origination,
 	Registration:     Registration,
 	Enrollment:       EnrollRetry,
 	Selection:        2 * time.Second,

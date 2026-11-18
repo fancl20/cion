@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash"
 	"log/slog"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -26,9 +27,17 @@ import (
 )
 
 const (
-	// PropagationInterval is the beaconing period: the draft's intra-ISD
-	// floor of five seconds (Section 2.3.4).
+	// PropagationInterval is the period of the propagation pass: the draft's
+	// intra-ISD floor of five seconds (Section 2.3.4). A pass sends each
+	// neighbor only the routes of its set the link has not delivered, and
+	// those whose origination is fresher than the one it delivered.
 	PropagationInterval = 5 * time.Second
+
+	// OriginationInterval is how often a core originates on each link: the
+	// draft's floor for core beaconing (Section 2.3.4), and the refresh that
+	// keeps every route qualifying downstream. A link that holds no record
+	// of its last origination gets one at the next pass.
+	OriginationInterval = time.Minute
 
 	// RegistrationInterval is the registration period (Section 3.1), on the
 	// order of a minute.
@@ -38,11 +47,16 @@ const (
 	// long a peer that went dark holds its slot.
 	SendTimeout = 5 * time.Second
 
-	// qualifyingIntervals is how many propagation intervals a route
+	// qualifyingOriginations is how many origination intervals a route
 	// qualifies for after its latest origination arrived: a route whose
-	// beacons stop, through a link that died, leaves every set that much
-	// later, while its candidate stays unexpired for hours.
-	qualifyingIntervals = 3
+	// beacons stop, its sender having dropped it or a link upstream having
+	// died, leaves every set that much later, while its candidate stays
+	// unexpired for hours.
+	qualifyingOriginations = 2
+
+	// downIntervals is how many propagation intervals the routes over a down
+	// link keep qualifying, riding out a flap.
+	downIntervals = 3
 )
 
 // clockSkewAllowance is how far in the future a PCB timestamp may lie; the
@@ -90,7 +104,19 @@ type Beaconer struct {
 	sender       SegmentSender
 	core         bool
 	propagation  time.Duration
+	origination  time.Duration
 	registration time.Duration
+
+	// recordsMtx guards what the passes recorded of each link: when the core
+	// last originated on it, the origination of each route its neighbor was
+	// sent, and since when the link has been down. A link keeps the records
+	// of what it carried only while its neighbor has enrolled, the one
+	// receiver that stores what it is sent, so a pass sends each neighbor
+	// only what the link holds no record of.
+	recordsMtx sync.Mutex
+	originated map[linkKey]time.Time
+	delivered  map[linkKey]map[beaconKey]time.Time
+	downSince  map[uint16]time.Time
 
 	// bootstrap keeps the freshest beacon of each origin the node heard
 	// before it pinned the TRC, and the interface it arrived on — unverified
@@ -125,6 +151,14 @@ const (
 	registering
 	probing
 )
+
+// linkKey names a link's records by the interface and the neighbor it leads
+// to, so an interface that comes to lead to another neighbor carries
+// everything anew.
+type linkKey struct {
+	ifID     uint16
+	neighbor addr.IA
+}
 
 // sendTarget is one pass's slot for one peer.
 type sendTarget struct {
@@ -165,9 +199,10 @@ type BeaconerConfig struct {
 	// which originate beacons beside propagating them and terminate core
 	// beacons into core segments.
 	Core bool
-	// PropagationInterval and RegistrationInterval override the defaults;
-	// zero keeps them.
+	// PropagationInterval, OriginationInterval, and RegistrationInterval
+	// override the defaults; zero keeps them.
 	PropagationInterval  time.Duration
+	OriginationInterval  time.Duration
 	RegistrationInterval time.Duration
 }
 
@@ -183,6 +218,10 @@ func NewBeaconer(cfg BeaconerConfig) (*Beaconer, error) {
 	propagation := cfg.PropagationInterval
 	if propagation == 0 {
 		propagation = PropagationInterval
+	}
+	origination := cfg.OriginationInterval
+	if origination == 0 {
+		origination = OriginationInterval
 	}
 	registration := cfg.RegistrationInterval
 	if registration == 0 {
@@ -200,7 +239,11 @@ func NewBeaconer(cfg BeaconerConfig) (*Beaconer, error) {
 		sender:           cfg.Sender,
 		core:             cfg.Core,
 		propagation:      propagation,
+		origination:      origination,
 		registration:     registration,
+		originated:       make(map[linkKey]time.Time),
+		delivered:        make(map[linkKey]map[beaconKey]time.Time),
+		downSince:        make(map[uint16]time.Time),
 		bootstraps:       make(map[addr.IA]*segment.PCB),
 		bootstrapIngress: make(map[addr.IA]uint16),
 		busy:             make(map[sendTarget]bool),
@@ -217,9 +260,11 @@ func (b *Beaconer) egressLatency(ifID uint16) time.Duration {
 // Run executes the beaconing loops until the context is canceled:
 // propagation on every tier, origination and core-beacon termination on the
 // core tiers, down-segment registration on the others, and the expired-
-// segment sweep of the path database. It returns once every loop has exited
-// and every RPC a pass started has returned, so a caller that waits for Run
-// closes no store beneath an in-flight pass.
+// segment sweep of the path database. The origination pass runs at the
+// propagation pass's cadence, so a link due an origination gets it within a
+// propagation interval. Run returns once every loop has exited and every RPC
+// a pass started has returned, so a caller that waits for Run closes no store
+// beneath an in-flight pass.
 func (b *Beaconer) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	loop := func(interval time.Duration, f func(context.Context)) {
@@ -290,9 +335,9 @@ func (b *Beaconer) goSend(t sendTarget, rpcs func()) {
 // route to a core it links to. A non-core opens none after its pin: its
 // slots stay the origins it heard before, the founder's alone when its
 // neighbors sent it the founder's beacons alone. A pinned node stores no
-// beacon that arrived over a passive link, and takes from it the bootstrap
-// route alone: a core the TRC names that has not enrolled yet locates the
-// founder by it.
+// beacon that arrived over a passive link and refuses it, so its sender
+// records no delivery, taking from it the bootstrap route alone: a core the
+// TRC names that has not enrolled yet locates the founder by it.
 func (b *Beaconer) HandleBeacon(
 	ctx context.Context,
 	pcb *segment.PCB,
@@ -316,8 +361,7 @@ func (b *Beaconer) HandleBeacon(
 	}
 	b.recordBootstrap(ingress, pcb, b.core)
 	if !b.links.Latest().Active(ingress) {
-		slog.Debug("Dropping a beacon that arrived over a passive link", "interface", ingress)
-		return nil
+		return serrors.New("beacon arrived over a passive link", "interface", ingress)
 	}
 	b.store.Insert(ingress, pcb)
 	return nil
@@ -573,16 +617,20 @@ func (b *Beaconer) coreASes() (map[addr.IA]bool, error) {
 	return set, nil
 }
 
-// originateOnce originates a fresh PCB on each of the core's links (draft
-// Sections 2.3.4 and 2.3.5.1): new segment information and the core's own
-// signed AS entry, delivered to the neighbor's beacon service — the
+// originateOnce originates a fresh PCB on each of the core's links whose last
+// origination is an origination interval old, or that holds no record of one
+// (draft Sections 2.3.4 and 2.3.5.1): new segment information and the core's
+// own signed AS entry, delivered to the neighbor's beacon service — the
 // neighbor's control service as a service destination on the one-hop path,
 // the drafts' own control-traffic pattern, the neighbor's ISD-AS read from
 // the store's snapshot. A core other than the founder originates nothing
 // toward a peer that has not enrolled, which receives the founder's beacons
 // alone. A passive link carries a beacon only toward a peer whose beacon
 // channel presented no chain the pinned TRC anchors — a joiner, or a core
-// the TRC names that has yet to enroll — which bootstraps over it. Each
+// the TRC names that has yet to enroll — which bootstraps over it. A link
+// records its last origination only toward a neighbor that has enrolled, and
+// loses the record when the origination fails or a pass skips the link, so a
+// neighbor that has not enrolled, storing nothing, gets one every pass. Each
 // neighbor's send runs off the loop; a neighbor whose previous beacon is
 // still in flight gets none this round.
 func (b *Beaconer) originateOnce(ctx context.Context) {
@@ -597,6 +645,8 @@ func (b *Beaconer) originateOnce(ctx context.Context) {
 		return
 	}
 	state := b.links.Latest()
+	kept := make(map[linkKey]bool)
+	defer forget(&b.recordsMtx, b.originated, kept)
 	for ifID, neighborIA := range state.Table() {
 		if neighborIA.IsZero() {
 			continue // a link whose neighbor establishment has not named
@@ -604,18 +654,31 @@ func (b *Beaconer) originateOnce(ctx context.Context) {
 		if !state.Up(ifID) {
 			continue // a down interface originates nothing
 		}
-		enrolled := cores[neighborIA] || b.sender.Enrolled(neighborIA)
-		if !b.ia.Equal(founder) && !enrolled {
+		enrolled := b.sender.Enrolled(neighborIA)
+		if !b.ia.Equal(founder) && !cores[neighborIA] && !enrolled {
 			continue
 		}
-		if !state.Active(ifID) && b.sender.Enrolled(neighborIA) {
+		if !state.Active(ifID) && enrolled {
 			continue
 		}
+		link := linkKey{ifID: ifID, neighbor: neighborIA}
+		kept[link] = enrolled
 		target := sendTarget{originating, neighborIA}
 		if b.pending(target) {
 			continue
 		}
-		pcb, err := segment.NewPCB(time.Now())
+		now := time.Now()
+		b.recordsMtx.Lock()
+		last, ok := b.originated[link]
+		due := !enrolled || !ok || now.Sub(last) >= b.origination
+		if due && enrolled {
+			b.originated[link] = now
+		}
+		b.recordsMtx.Unlock()
+		if !due {
+			continue
+		}
+		pcb, err := segment.NewPCB(now)
 		if err != nil {
 			slog.Error("Creating beacon", "err", err)
 			continue
@@ -632,26 +695,49 @@ func (b *Beaconer) originateOnce(ctx context.Context) {
 		b.goSend(target, func() {
 			if err := b.sendBeacon(ctx, peer, pcb.PB); err != nil {
 				slog.Warn("Propagating origin beacon", "interface", ifID, "err", err)
+				b.recordsMtx.Lock()
+				delete(b.originated, link)
+				b.recordsMtx.Unlock()
 			}
 		})
 	}
 }
 
-// propagateOnce sends each neighbor a set of its own, each route extended
-// with this AS's signed entry, on every external interface except interfaces
-// whose neighbor the TRC names as a core — beacons never travel toward a
-// core (Section 2.3.5). A neighbor's set is the policy's answer among the
-// qualifying routes that do not cross it, which it would discard as a loop
-// (Section 2.3.1): the neighbor a route arrived from, and on links between
-// non-cores, which carry beacons both ways, any neighbor it passed on its
-// way here. A neighbor that has not enrolled is offered the founder's routes
-// alone, and a probe that records its enrollment once it has; a passive link
-// carries beacons only to such a neighbor, which bootstraps over them. The
-// propagation targets are the neighbors' control services as service
-// destinations on the one-hop paths. Each neighbor's beacons go out off the
-// loop in the policy's order, until a call fails short of the neighbor's
-// answer — a refused or failed dial, which every further call would repeat —
-// while a beacon the neighbor rejects as invalid leaves the rest to go; the
+// forget drops the records of the links a pass did not keep, so a link that
+// turns eligible again carries everything anew. The caller holds no lock on
+// mtx, which guards the records.
+func forget[V any](mtx *sync.Mutex, records map[linkKey]V, kept map[linkKey]bool) {
+	mtx.Lock()
+	defer mtx.Unlock()
+	for link := range records {
+		if !kept[link] {
+			delete(records, link)
+		}
+	}
+}
+
+// propagateOnce sends each neighbor the routes of its set the link has not
+// delivered, and those whose origination is fresher than the one it
+// delivered, each route extended with this AS's signed entry, on every
+// external interface except interfaces whose neighbor the TRC names as a
+// core — beacons never travel toward a core (Section 2.3.5). A neighbor's set
+// is the policy's answer among the qualifying routes that do not cross it,
+// which it would discard as a loop (Section 2.3.1): the neighbor a route
+// arrived from, and on links between non-cores, which carry beacons both
+// ways, any neighbor it passed on its way here. A neighbor that has not
+// enrolled is offered the founder's routes alone, and a probe that records
+// its enrollment once it has; a passive link carries beacons only to such a
+// neighbor, which bootstraps over them. A link records each route it sends
+// toward a neighbor that has enrolled, the one receiver that stores what it
+// is sent, and keeps the records of its set's routes alone. A pass that skips
+// the link — down, passive toward the enrolled neighbor, or gone — or finds
+// its neighbor not enrolled drops them all, so a neighbor that has not
+// enrolled is offered its routes every pass. The propagation targets are the
+// neighbors' control services as service destinations on the one-hop paths.
+// Each neighbor's beacons go out off the loop in the policy's order, until a
+// call fails short of the neighbor's answer — a refused or failed dial, which
+// every further call would repeat — while a beacon the neighbor rejects
+// leaves the rest to go; a beacon not delivered loses its record, and the
 // next round retries. A neighbor whose previous beacons are still in flight
 // gets none this round.
 func (b *Beaconer) propagateOnce(ctx context.Context) {
@@ -667,6 +753,8 @@ func (b *Beaconer) propagateOnce(ctx context.Context) {
 	}
 	state := b.links.Latest()
 	qualifying := b.qualifying(state)
+	kept := make(map[linkKey]bool)
+	defer forget(&b.recordsMtx, b.delivered, kept)
 	for egress, neighborIA := range state.Table() {
 		if neighborIA.IsZero() {
 			continue // a link whose neighbor establishment has not named
@@ -689,6 +777,8 @@ func (b *Beaconer) propagateOnce(ctx context.Context) {
 			}
 			origin = founder
 		}
+		link := linkKey{ifID: egress, neighbor: neighborIA}
+		kept[link] = enrolled
 		target := sendTarget{propagating, neighborIA}
 		if b.pending(target) {
 			continue
@@ -699,8 +789,22 @@ func (b *Beaconer) propagateOnce(ctx context.Context) {
 				takeable = append(takeable, c)
 			}
 		}
+		var carried map[beaconKey]time.Time
+		if enrolled {
+			b.recordsMtx.Lock()
+			carried = maps.Clone(b.delivered[link])
+			b.recordsMtx.Unlock()
+		}
+		records := make(map[beaconKey]time.Time)
 		var beacons []*control_plane.PathSegment
+		var keys []beaconKey
 		for _, cand := range b.choose(neighborIA, founder, takeable) {
+			key := beaconKey{ingress: cand.Ingress, route: cand.PCB.RouteKey()}
+			origination := cand.PCB.Timestamp()
+			if last, ok := carried[key]; ok && !origination.After(last) {
+				records[key] = last
+				continue
+			}
 			extended, err := cand.PCB.Clone()
 			if err != nil {
 				slog.Error("Copying candidate beacon", "err", err)
@@ -716,23 +820,42 @@ func (b *Beaconer) propagateOnce(ctx context.Context) {
 				continue
 			}
 			beacons = append(beacons, extended.PB)
+			keys = append(keys, key)
+			records[key] = origination
+		}
+		if enrolled {
+			b.recordsMtx.Lock()
+			b.delivered[link] = records
+			b.recordsMtx.Unlock()
 		}
 		if len(beacons) == 0 {
 			continue
 		}
 		peer := &scion.Addr{IA: neighborIA, Service: addr.SvcCS}
 		b.goSend(target, func() {
-			for _, pb := range beacons {
+			for i, pb := range beacons {
 				err := b.sendBeacon(ctx, peer, pb)
 				if err == nil {
 					continue
 				}
 				slog.Warn("Propagating beacon", "interface", egress, "err", err)
 				if connect.CodeOf(err) != connect.CodeInvalidArgument {
+					b.unrecord(link, keys[i:])
 					return
 				}
+				b.unrecord(link, keys[i:i+1])
 			}
 		})
+	}
+}
+
+// unrecord drops the link's records of the routes whose beacons it did not
+// deliver, so the next pass sends them again.
+func (b *Beaconer) unrecord(link linkKey, keys []beaconKey) {
+	b.recordsMtx.Lock()
+	defer b.recordsMtx.Unlock()
+	for _, key := range keys {
+		delete(b.delivered[link], key)
 	}
 }
 
@@ -821,19 +944,40 @@ func (b *Beaconer) registerCoreOnce(ctx context.Context) {
 }
 
 // qualifying returns the candidates whose latest origination arrived within
-// qualifyingIntervals propagation intervals, among those whose arrival
+// qualifyingOriginations origination intervals, among those whose arrival
 // interface the link table still binds to the neighbor that sent them — the
-// beacon's last entry, the binding reception checked — over an active link.
-// A beacon that arrived over a link since retired, or since re-established
-// under a new interface ID, names an ingress interface that no longer leads
-// to its sender, and a hop extended or terminated through it would publish
-// a route the data plane cannot carry: the beaconer neither propagates nor
-// terminates it. Nor one whose link has since turned passive, which no
-// route crosses.
+// beacon's last entry, the binding reception checked — over an active link
+// that has not been down for downIntervals propagation intervals. A beacon
+// that arrived over a link since retired, or since re-established under a new
+// interface ID, names an ingress interface that no longer leads to its
+// sender, and a hop extended or terminated through it would publish a route
+// the data plane cannot carry: the beaconer neither propagates nor terminates
+// it. Nor one whose link has since turned passive, which no route crosses,
+// or has stayed down past a flap.
 func (b *Beaconer) qualifying(state bus.LinkState) []beaconing.Candidate {
 	table := state.Table()
-	return b.store.Qualifying(qualifyingIntervals*b.propagation, func(c beaconing.Candidate) bool {
-		return table[c.Ingress].Equal(c.PCB.LastIA()) && state.Active(c.Ingress)
+	now := time.Now()
+	gone := make(map[uint16]bool)
+	b.recordsMtx.Lock()
+	for ifID := range b.downSince {
+		if _, ok := table[ifID]; !ok || state.Up(ifID) {
+			delete(b.downSince, ifID)
+		}
+	}
+	for ifID := range table {
+		if state.Up(ifID) {
+			continue
+		}
+		since, ok := b.downSince[ifID]
+		if !ok {
+			since = now
+			b.downSince[ifID] = now
+		}
+		gone[ifID] = now.Sub(since) >= downIntervals*b.propagation
+	}
+	b.recordsMtx.Unlock()
+	return b.store.Qualifying(qualifyingOriginations*b.origination, func(c beaconing.Candidate) bool {
+		return table[c.Ingress].Equal(c.PCB.LastIA()) && state.Active(c.Ingress) && !gone[c.Ingress]
 	})
 }
 

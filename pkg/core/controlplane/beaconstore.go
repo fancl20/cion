@@ -24,7 +24,8 @@ type beaconKey struct {
 // BeaconStore holds candidate PCBs in memory (draft Section 2.3.2): keyed by
 // ingress interface and route, keeping each route's latest origination and
 // when it arrived, expiring entries with their hops. A restarted node is
-// rebuilt by the next period's beacons.
+// rebuilt by its neighbors' beacons: at once by those whose passes saw its
+// link down, else by the next origination of each route.
 type BeaconStore struct {
 	mtx     sync.Mutex
 	beacons map[beaconKey]candidate

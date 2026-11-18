@@ -47,9 +47,10 @@ func macFactory() func() hash.Hash {
 }
 
 // fakeSender records the beacon and registration RPCs the beaconer sends; a
-// peer in failFor answers every RPC with its error, and an RPC to a peer in
-// dark waits until the peer's channel closes or the RPC's deadline passes —
-// a peer gone silent. attempts counts every RPC per peer, the waiting ones
+// peer in failFor answers every RPC with its error, a peer in refuse rejects
+// that many of its next beacons as invalid, and an RPC to a peer in dark
+// waits until the peer's channel closes or the RPC's deadline passes — a
+// peer gone silent. attempts counts every RPC per peer, the waiting ones
 // included. Every peer has enrolled but those in unenrolled, and probes
 // records the peers probed.
 type fakeSender struct {
@@ -57,6 +58,7 @@ type fakeSender struct {
 	beacons       []sentBeacon
 	registrations []sentRegistration
 	failFor       map[addr.IA]error
+	refuse        map[addr.IA]int
 	dark          map[addr.IA]chan struct{}
 	attempts      map[addr.IA]int
 	unenrolled    map[addr.IA]bool
@@ -81,6 +83,10 @@ func (s *fakeSender) Beacon(ctx context.Context, peer *scion.Addr, pcb *cppb.Pat
 	defer s.mtx.Unlock()
 	if err := s.failFor[peer.IA]; err != nil {
 		return err
+	}
+	if s.refuse[peer.IA] > 0 {
+		s.refuse[peer.IA]--
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("refused"))
 	}
 	s.beacons = append(s.beacons, sentBeacon{peer: peer, pcb: pcb})
 	return nil
@@ -1197,6 +1203,87 @@ func TestOriginationSkipsPassiveLinks(t *testing.T) {
 	}
 }
 
+// TestOriginationRefreshesEachLinkEveryInterval checks the origination's
+// records: the founder A originates on every link at its first pass and on
+// none at the next, then on every link once an origination interval has
+// passed. A new link gets an origination at once; a neighbor that has not
+// enrolled gets one every pass; a failed origination goes again at the next
+// pass; and a link back from a down verdict gets one at once.
+func TestOriginationRefreshesEachLinkEveryInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBeaconFixture(t)
+		ctx := context.Background()
+		table := map[uint16]addr.IA{1: nodeIATest, 2: iaCore2Test}
+		links := tableTopic(table)
+		core, err := NewBeaconer(BeaconerConfig{
+			IA:     coreIATest,
+			Engine: f.engines[coreIATest],
+			MACKey: []byte(testMACKey),
+			Store:  NewBeaconStore(),
+			DB:     f.pathDB,
+			Links:  links,
+			Sender: f.sender,
+			Core:   true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// check runs an origination pass and compares the peers it sent a
+		// beacon with want.
+		check := func(step string, want ...addr.IA) {
+			t.Helper()
+			f.sender.mtx.Lock()
+			f.sender.beacons = nil
+			f.sender.mtx.Unlock()
+			core.originateOnce(ctx)
+			core.sends.Wait()
+			var got []addr.IA
+			for _, sent := range snapshotBeacons(t, f) {
+				got = append(got, sent.peer.IA)
+			}
+			slices.Sort(got)
+			slices.Sort(want)
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("%s (-want +got):\n%s", step, diff)
+			}
+		}
+		check("the first pass", nodeIATest, iaCore2Test)
+		check("the next pass")
+		time.Sleep(OriginationInterval)
+		check("an interval on", nodeIATest, iaCore2Test)
+
+		table[3] = iaLineC
+		links.Publish(tableState(table))
+		check("a new link", iaLineC)
+
+		f.sender.mtx.Lock()
+		f.sender.unenrolled = map[addr.IA]bool{iaLineC: true}
+		f.sender.mtx.Unlock()
+		check("a neighbor that has not enrolled", iaLineC)
+		check("the next pass toward it", iaLineC)
+
+		f.sender.mtx.Lock()
+		f.sender.unenrolled = nil
+		f.sender.failFor = map[addr.IA]error{iaLineC: errors.New("refused")}
+		f.sender.mtx.Unlock()
+		check("its enrollment, the origination failing")
+		f.sender.mtx.Lock()
+		f.sender.failFor = nil
+		f.sender.mtx.Unlock()
+		check("the pass after the failure", iaLineC)
+		check("the next pass")
+
+		links.Publish(tableState(table, 1))
+		check("B's link down")
+		links.Publish(tableState(table))
+		check("B's link up", nodeIATest)
+
+		table[1] = iaLineD
+		links.Publish(tableState(table))
+		check("interface 1 leading to another neighbor", iaLineD)
+	})
+}
+
 // crossingBeacon builds the beacon the hops forwarded in order to B: the
 // first hop originates it, each entry names the next hop, and the last entry
 // names B.
@@ -1389,7 +1476,7 @@ func TestChooseKeepsWhatAReceiverStores(t *testing.T) {
 
 // TestBeaconingDropsARouteWhoseBeaconsStopped checks the window on the
 // passes: B holds [A] over link 1, which C receives and B registers until
-// three propagation intervals pass without a fresher origination; then C
+// two origination intervals pass without a fresher origination; then C
 // receives nothing and B registers nothing, though the candidate stays
 // stored, until a fresher origination arrives.
 func TestBeaconingDropsARouteWhoseBeaconsStopped(t *testing.T) {
@@ -1413,7 +1500,7 @@ func TestBeaconingDropsARouteWhoseBeaconsStopped(t *testing.T) {
 		if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(qualifyingIntervals * PropagationInterval)
+		time.Sleep(qualifyingOriginations * OriginationInterval)
 		if beacons, regs := pass(); beacons != 1 || regs != 1 {
 			t.Fatalf("at the window's end: %d beacons, %d registrations; want 1 and 1", beacons, regs)
 		}
@@ -1430,6 +1517,44 @@ func TestBeaconingDropsARouteWhoseBeaconsStopped(t *testing.T) {
 		if beacons, regs := pass(); beacons != 1 || regs != 1 {
 			t.Errorf("after a fresher origination: %d beacons, %d registrations; want 1 and 1",
 				beacons, regs)
+		}
+	})
+}
+
+// TestQualifyingRidesOutADownLinksFlap checks the down links' hold: the route
+// B holds over link 1 keeps qualifying while the link has been down for less
+// than downIntervals propagation intervals, stops once it has been down that
+// long, and qualifies again once the link is back up, a later down verdict
+// starting the hold anew.
+func TestQualifyingRidesOutADownLinksFlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBeaconFixture(t)
+		ctx := context.Background()
+		table := map[uint16]addr.IA{1: coreIATest, 2: iaLineC, 3: iaCore2Test}
+		if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
+			t.Fatal(err)
+		}
+		// qualifying returns how many routes qualify, the down interfaces'
+		// verdicts down.
+		qualifying := func(down ...uint16) int {
+			return len(f.beaconer.qualifying(tableState(table, down...)))
+		}
+		if got := qualifying(1); got != 1 {
+			t.Fatalf("as link 1 goes down: %d qualifying, want 1", got)
+		}
+		time.Sleep(downIntervals*PropagationInterval - time.Second)
+		if got := qualifying(1); got != 1 {
+			t.Fatalf("within the hold: %d qualifying, want 1", got)
+		}
+		time.Sleep(time.Second)
+		if got := qualifying(1); got != 0 {
+			t.Fatalf("past the hold: %d qualifying, want 0", got)
+		}
+		if got := qualifying(); got != 1 {
+			t.Fatalf("back up: %d qualifying, want 1", got)
+		}
+		if got := qualifying(1); got != 1 {
+			t.Errorf("down again: %d qualifying, want 1, the hold starting anew", got)
 		}
 	})
 }
@@ -1476,6 +1601,224 @@ func TestPropagateOnceEndsARoundAtAFailedCall(t *testing.T) {
 				t.Errorf("propagated hops by peer (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestPropagateOnceSendsEachRouteOnce checks the records: B holds [A] over
+// link 1, which C receives at the first pass and not at the second. A
+// fresher origination of the route goes out at the next pass, and a route
+// that joins C's set, [A2] over link 3, goes out alone.
+func TestPropagateOnceSendsEachRouteOnce(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	// pass runs a propagation pass and returns what C received.
+	pass := func() [][]addr.IA {
+		t.Helper()
+		f.sender.mtx.Lock()
+		f.sender.beacons = nil
+		f.sender.mtx.Unlock()
+		f.beaconer.propagateOnce(ctx)
+		f.beaconer.sends.Wait()
+		return propagatedHops(t, f)[iaLineC]
+	}
+	now := time.Now()
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, now), 1); err != nil {
+		t.Fatal(err)
+	}
+	line := [][]addr.IA{{coreIATest, nodeIATest}}
+	if diff := cmp.Diff(line, pass()); diff != "" {
+		t.Errorf("the first pass (-want +got):\n%s", diff)
+	}
+	if got := pass(); len(got) != 0 {
+		t.Errorf("the second pass sent C %v, want nothing: C holds the route", got)
+	}
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, now.Add(time.Second)), 1); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(line, pass()); diff != "" {
+		t.Errorf("after a fresher origination (-want +got):\n%s", diff)
+	}
+	if err := f.beaconer.HandleBeacon(ctx, core2Beacon(t, f, now), 3); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([][]addr.IA{{iaCore2Test, nodeIATest}}, pass()); diff != "" {
+		t.Errorf("after a route joined C's set (-want +got):\n%s", diff)
+	}
+}
+
+// TestPropagateOnceRecordsWhatAnEnrolledNeighborTook checks whose deliveries
+// count: C, not enrolled, receives the founder's route [A, B] at every pass,
+// for it stores none of them. Once C has enrolled it receives its set, [A, B]
+// again beside [A2, B], and then nothing. Shown as not enrolled again, it
+// loses its records, so its enrollment brings the whole set anew.
+func TestPropagateOnceRecordsWhatAnEnrolledNeighborTook(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, now), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.beaconer.HandleBeacon(ctx, core2Beacon(t, f, now), 3); err != nil {
+		t.Fatal(err)
+	}
+	// pass runs a propagation pass, C enrolled or not, and returns what C
+	// received.
+	pass := func(enrolled bool) [][]addr.IA {
+		t.Helper()
+		f.sender.mtx.Lock()
+		f.sender.beacons = nil
+		f.sender.unenrolled = map[addr.IA]bool{iaLineC: !enrolled}
+		f.sender.mtx.Unlock()
+		f.beaconer.propagateOnce(ctx)
+		f.beaconer.sends.Wait()
+		return propagatedHops(t, f)[iaLineC]
+	}
+	founders := [][]addr.IA{{coreIATest, nodeIATest}}
+	set := [][]addr.IA{{coreIATest, nodeIATest}, {iaCore2Test, nodeIATest}}
+	for i, step := range []struct {
+		enrolled bool
+		want     [][]addr.IA
+	}{
+		{false, founders},
+		{false, founders},
+		{true, set},
+		{true, nil},
+		{false, founders},
+		{true, set},
+	} {
+		if diff := cmp.Diff(step.want, pass(step.enrolled)); diff != "" {
+			t.Errorf("pass %d, C enrolled %v (-want +got):\n%s", i+1, step.enrolled, diff)
+		}
+	}
+}
+
+// TestPropagateOnceSendsAgainWhatALinkMissed checks the records' loss: C
+// holds [A, B] after the first pass, but a link that sits out a pass — down,
+// or passive toward C — loses its records, so the pass after its return
+// sends C the route again, as does the pass after the route returns to C's
+// set, its arrival link having turned passive and active again.
+func TestPropagateOnceSendsAgainWhatALinkMissed(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	table := map[uint16]addr.IA{1: coreIATest, 2: iaLineC, 3: iaCore2Test}
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
+		t.Fatal(err)
+	}
+	// pass runs a propagation pass over the state and returns how many
+	// beacons C received.
+	pass := func(state bus.LinkState) int {
+		t.Helper()
+		f.links.Publish(state)
+		f.sender.mtx.Lock()
+		f.sender.beacons = nil
+		f.sender.mtx.Unlock()
+		f.beaconer.propagateOnce(ctx)
+		f.beaconer.sends.Wait()
+		return len(propagatedHops(t, f)[iaLineC])
+	}
+	for i, step := range []struct {
+		name  string
+		state bus.LinkState
+		want  int
+	}{
+		{"the first pass", tableState(table), 1},
+		{"the next pass", tableState(table), 0},
+		{"C's link down", tableState(table, 2), 0},
+		{"C's link up", tableState(table), 1},
+		{"C's link passive", modeState(table, []uint16{2}), 0},
+		{"C's link active", tableState(table), 1},
+		{"the arrival link passive", modeState(table, []uint16{1}), 0},
+		{"the arrival link active", tableState(table), 1},
+		{"the next pass", tableState(table), 0},
+	} {
+		if got := pass(step.state); got != step.want {
+			t.Errorf("pass %d, %s: C received %d beacons, want %d", i+1, step.name, got, step.want)
+		}
+	}
+}
+
+// TestPropagateOnceRecordsPerNeighbor checks whose records a link holds: C
+// holds [A, B] over interface 2 after the first pass, and once interface 2
+// leads to D instead, D receives the route at the next pass.
+func TestPropagateOnceRecordsPerNeighbor(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
+		t.Fatal(err)
+	}
+	f.beaconer.propagateOnce(ctx)
+	f.beaconer.sends.Wait()
+	f.links.Publish(tableState(map[uint16]addr.IA{1: coreIATest, 2: iaLineD, 3: iaCore2Test}))
+	f.beaconer.propagateOnce(ctx)
+	f.beaconer.sends.Wait()
+	want := map[addr.IA][][]addr.IA{
+		iaLineC: {{coreIATest, nodeIATest}},
+		iaLineD: {{coreIATest, nodeIATest}},
+	}
+	if diff := cmp.Diff(want, propagatedHops(t, f)); diff != "" {
+		t.Errorf("propagated hops by peer (-want +got):\n%s", diff)
+	}
+}
+
+// TestPropagateOnceSendsAgainWhatItFailedToDeliver checks a failed
+// delivery's records: B holds [A] and [A, D], both bound for C. A refused
+// dial delivers neither, and the next pass sends both. Of their next
+// originations, the beacon C rejects loses its record alone, and the pass
+// after sends it alone.
+func TestPropagateOnceSendsAgainWhatItFailedToDeliver(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	b := beaconerOver(t, f, tableTopic(map[uint16]addr.IA{1: coreIATest, 2: iaLineC, 4: iaLineD}))
+	// originate has B hold fresh originations of [A] and [A, D].
+	originate := func(now time.Time) {
+		t.Helper()
+		if err := b.HandleBeacon(ctx, lineBeacon(t, f, now), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.HandleBeacon(ctx, crossingBeacon(t, f, now, coreIATest, iaLineD), 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// pass runs a propagation pass and returns what C received.
+	pass := func() [][]addr.IA {
+		t.Helper()
+		f.sender.mtx.Lock()
+		f.sender.beacons = nil
+		f.sender.mtx.Unlock()
+		b.propagateOnce(ctx)
+		b.sends.Wait()
+		return propagatedHops(t, f)[iaLineC]
+	}
+	now := time.Now()
+	originate(now)
+	f.sender.mtx.Lock()
+	f.sender.failFor = map[addr.IA]error{
+		iaLineC: connect.NewError(connect.CodeUnavailable, errors.New("refused")),
+	}
+	f.sender.mtx.Unlock()
+	if got := pass(); len(got) != 0 {
+		t.Fatalf("under a refused dial C received %v, want nothing", got)
+	}
+	f.sender.mtx.Lock()
+	f.sender.failFor = nil
+	f.sender.mtx.Unlock()
+	both := [][]addr.IA{{coreIATest, nodeIATest}, {coreIATest, iaLineD, nodeIATest}}
+	if diff := cmp.Diff(both, pass()); diff != "" {
+		t.Fatalf("after the refused dial (-want +got):\n%s", diff)
+	}
+
+	originate(now.Add(time.Second))
+	f.sender.mtx.Lock()
+	f.sender.refuse = map[addr.IA]int{iaLineC: 1}
+	f.sender.mtx.Unlock()
+	if diff := cmp.Diff(both[1:], pass()); diff != "" {
+		t.Fatalf("with the first beacon rejected (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(both[:1], pass()); diff != "" {
+		t.Errorf("after the rejection (-want +got):\n%s", diff)
+	}
+	if got := pass(); len(got) != 0 {
+		t.Errorf("once both were delivered C received %v, want nothing", got)
 	}
 }
 
@@ -1638,8 +1981,13 @@ func TestPropagateOnceDeclaresLatency(t *testing.T) {
 		t.Fatalf("declaring entry does not verify: %v", err)
 	}
 
-	// An egress the latencies lack declares nothing.
+	// An egress the latencies lack declares nothing, from the route's next
+	// origination on: a declaration rides the origination it extends.
 	f.beaconer.latencies.Publish(bus.NewLinkLatencies(nil))
+	fresher := lineBeacon(t, f, time.Now().Add(time.Second))
+	if err := f.beaconer.HandleBeacon(ctx, fresher, 1); err != nil {
+		t.Fatal(err)
+	}
 	f.sender.mtx.Lock()
 	f.sender.beacons = nil
 	f.sender.mtx.Unlock()
@@ -2305,10 +2653,10 @@ func TestBeaconerPausesOnDownInterface(t *testing.T) {
 }
 
 // TestBeaconerSkipsPassiveLinks checks the modes' read: no beacon crosses a
-// passive link — a pinned node stores none arriving over it, and propagates
-// none over it — but the founder's routes to a neighbor that has not
-// enrolled, which bootstraps over them; a beacon that arrived over a link
-// since turned passive is propagated no further; and the link's turn to
+// passive link — a pinned node refuses and stores every one arriving over it,
+// and propagates none over it — but the founder's routes to a neighbor that
+// has not enrolled, which bootstraps over them; a beacon that arrived over a
+// link since turned passive is propagated no further; and the link's turn to
 // active resumes it.
 func TestBeaconerSkipsPassiveLinks(t *testing.T) {
 	f := newBeaconFixture(t)
@@ -2320,12 +2668,12 @@ func TestBeaconerSkipsPassiveLinks(t *testing.T) {
 		return len(f.sender.beacons)
 	}
 
-	// Interface 1 — toward the core — is passive: its beacon is stored
-	// nowhere.
+	// Interface 1 — toward the core — is passive: its beacon is refused, so
+	// that its sender records no delivery, and stored nowhere.
 	table := map[uint16]addr.IA{1: coreIATest, 2: iaLineC, 3: iaCore2Test}
 	f.links.Publish(modeState(table, []uint16{1}))
-	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
-		t.Fatal(err)
+	if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err == nil {
+		t.Error("a beacon that arrived over a passive link was accepted, want it refused")
 	}
 	if got := f.store.Len(); got != 0 {
 		t.Errorf("stored %d beacons that arrived over a passive link, want 0", got)
@@ -2372,7 +2720,7 @@ func TestBeaconerSkipsPassiveLinks(t *testing.T) {
 // TestPinnedCoreBootstrapsOverAPassiveLink checks the one thing a pinned
 // node takes from a beacon over a passive link: a core that has yet to
 // enroll records the founder's route it brings, which its enrollment aims
-// at, and stores the beacon nowhere.
+// at, and refuses the beacon, storing it nowhere.
 func TestPinnedCoreBootstrapsOverAPassiveLink(t *testing.T) {
 	f := newBeaconFixture(t)
 	links := new(bus.Topic[bus.LinkState])
@@ -2390,8 +2738,8 @@ func TestPinnedCoreBootstrapsOverAPassiveLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := core.HandleBeacon(context.Background(), lineBeacon(t, f, time.Now()), 1); err != nil {
-		t.Fatal(err)
+	if err := core.HandleBeacon(context.Background(), lineBeacon(t, f, time.Now()), 1); err == nil {
+		t.Error("the beacon over the passive link was accepted, want it refused")
 	}
 	if core.BootstrapRoute(coreIATest) == nil {
 		t.Error("the founder's route over the passive link was not recorded")
@@ -2419,6 +2767,7 @@ func TestBeaconingRunReturnsOnCancel(t *testing.T) {
 			Sender:               f.sender,
 			Core:                 true,
 			PropagationInterval:  time.Millisecond,
+			OriginationInterval:  time.Millisecond,
 			RegistrationInterval: 2 * time.Millisecond,
 		})
 		if err != nil {

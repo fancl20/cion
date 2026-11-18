@@ -161,7 +161,8 @@ type DERPOptions struct {
 
 // NodePacing carries the test pacing of the node's loops.
 type NodePacing struct {
-	Propagation       time.Duration // beacon origination and propagation
+	Propagation       time.Duration // beacon propagation
+	Origination       time.Duration // beacon origination on each link
 	Registration      time.Duration // segment registration
 	Enrollment        time.Duration // enrollment retry; the rotation watch's retry and inspection
 	EnrollmentInspect time.Duration // enrollment inspection of a valid chain
