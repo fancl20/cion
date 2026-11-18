@@ -304,7 +304,10 @@ func (s *selection) close(ctx context.Context, passive map[addr.IA]*links.Link) 
 // ends hold different modes, an answer having been lost. A refusal turns
 // the node's side to the mode the peer holds, and no answer turns it
 // passive. A link down at either end decides nothing here; its verdict
-// does.
+// does. Each link is read again before its peer is asked: a drain the peer
+// asked for while the window probed holds it passive already, the two ends
+// agreeing, and a link that replaced it meanwhile waits for a window of its
+// own.
 func (s *selection) reconcile(ctx context.Context, neighbors map[addr.IA]*links.Link, view bus.Directory) {
 	if s.activeSince == nil {
 		s.activeSince = make(map[addr.IA]time.Time)
@@ -325,8 +328,17 @@ func (s *selection) reconcile(ctx context.Context, neighbors map[addr.IA]*links.
 		if !ok || r.IfID != 0 || !published.After(since.Add(SelectionInterval)) || !s.linkUp(l.IfID) {
 			continue
 		}
-		if !s.turn(ctx, l, links.ModeActive) && (!l.Active() || s.hold(ctx, l, links.ModePassive)) {
-			s.drained(l, verdict{why: "its peer holds it passive"})
+		current, err := s.cfg.Store.ByNeighbor(ctx, ia)
+		if err != nil {
+			slog.Error("Selection reading the link store", "err", err)
+			return
+		}
+		if current == nil || current.IfID != l.IfID || !current.Active() {
+			continue
+		}
+		if !s.turn(ctx, current, links.ModeActive) &&
+			(!current.Active() || s.hold(ctx, current, links.ModePassive)) {
+			s.drained(current, verdict{why: "its peer holds it passive"})
 		}
 	}
 }

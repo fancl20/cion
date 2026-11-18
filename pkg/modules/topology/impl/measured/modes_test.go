@@ -1,6 +1,7 @@
 package measured
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -49,6 +50,18 @@ func (f *selFixture) entryOfPeer(t *testing.T, ia addr.IA) *links.Link {
 		t.Fatalf("no live entry for %s: %v", ia, err)
 	}
 	return l
+}
+
+// meanwhile runs the change as the window probes the peer, after the window
+// read the store: as a request of the peer's lands on the node meanwhile.
+func (f *selFixture) meanwhile(ia addr.IA, change func(ctx context.Context)) {
+	probe := f.sel.probeFn
+	f.sel.probeFn = func(ctx context.Context, e target, l *links.Link) sample {
+		if e.IA.Equal(ia) {
+			change(ctx)
+		}
+		return probe(ctx, e, l)
+	}
 }
 
 // pairsLead is the windows the pairs of a passive link take to weigh it
@@ -616,7 +629,10 @@ func TestSelectionStartsANewLinksRecordsOver(t *testing.T) {
 // TestSelectionReconcilesModes checks a lost answer's repair: a peer whose
 // entry, signed a window after the node found the link active, names no
 // link to the node is asked again; a refusal turns the node's side to the
-// mode the peer holds, and no answer turns it passive.
+// mode the peer holds, and no answer turns it passive. The link is read
+// again first: a drain the peer asked for while the window probed stands,
+// and a link that replaced the window's waits for a window of its own, the
+// peer asked nothing.
 func TestSelectionReconcilesModes(t *testing.T) {
 	// publish signs A's entry, naming no link to the node, at the offset
 	// from now.
@@ -664,6 +680,42 @@ func TestSelectionReconcilesModes(t *testing.T) {
 					f.changesOf(selA))
 			}
 		})
+	})
+	t.Run("a drain landed meanwhile", func(t *testing.T) {
+		f := newSelFixture(t, selPeer, selA)
+		f.pass(t)
+		f.meanwhile(selA, func(ctx context.Context) {
+			drained := f.entryOfPeer(t, selA)
+			drained.Mode = links.ModePassive
+			if err := f.store.Update(ctx, drained); err != nil {
+				t.Error(err)
+			}
+		})
+		publish(f, 2*SelectionInterval)
+		f.pass(t)
+		if l := f.entryOfPeer(t, selA); f.asked[selA] != 0 || l.Active() {
+			t.Errorf("asked A %d activations, its link %v; want none, the drain standing", f.asked[selA],
+				l.Mode)
+		}
+	})
+	t.Run("a link replaced meanwhile", func(t *testing.T) {
+		f := newSelFixture(t, selPeer, selA)
+		f.pass(t)
+		f.meanwhile(selA, func(ctx context.Context) {
+			old := f.entryOfPeer(t, selA)
+			old.State, old.Retired = links.StateRetired, time.Now()
+			if err := f.store.Update(ctx, old); err != nil {
+				t.Error(err)
+			}
+			if err := f.store.Insert(ctx, neighborLink(selA, links.StateEstablished)); err != nil {
+				t.Error(err)
+			}
+		})
+		publish(f, 2*SelectionInterval)
+		f.pass(t)
+		if f.asked[selA] != 0 {
+			t.Errorf("asked A %d activations of the link that replaced the window's, want none", f.asked[selA])
+		}
 	})
 }
 
