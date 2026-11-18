@@ -173,6 +173,23 @@ func newCoordView(d bus.Directory) *coordView {
 	return v
 }
 
+// atFloor reports whether the peer holds its link to the node at its floor:
+// the pair is linked, and the directory counts the peer no more linked pairs
+// than NeighborFloor, so the peer would turn the link active again for its
+// floor once the node drained it.
+func (v *coordView) atFloor(peer, node addr.IA) bool {
+	if !v.linked[pairOf(peer, node)] {
+		return false
+	}
+	held := 0
+	for p := range v.linked {
+		if p.lo == peer || p.hi == peer {
+			held++
+		}
+	}
+	return held <= NeighborFloor
+}
+
 // cheapestPaths prices the cheapest path between every two nodes over the
 // linked pairs a report weighs: each path's estimate the sum of its pairs',
 // charged transitCost for every node between the ends, as evidence.Sum has

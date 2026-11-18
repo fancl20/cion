@@ -1701,7 +1701,11 @@ func (s *selection) count(
 // measured against — and only while the active up links this node dialed
 // exceed the floor. Meanwhile each dialed link a window found useless is
 // announced until a window finds it useful, with the links the routes its last
-// useless window judged it by cross. Of the links announced since an earlier
+// useless window judged it by cross. A link its peer holds at its floor —
+// the directory counting the peer no more linked pairs than the floor, this
+// link's among them — is neither announced nor drained, and a standing
+// announcement of it is withdrawn: its drain would only see the peer turn
+// it active again for the floor. Of the links announced since an earlier
 // window whose useless hold stands, and whose judgment no other node's
 // announced retirement would undo, the one whose exclusion moves its tier's
 // price least drains, ties to the slower direct sample. A link a peer dialed
@@ -1740,11 +1744,12 @@ func (s *selection) prune(
 	}
 	s.close(ctx, passive)
 	if dialedUp <= NeighborFloor {
-		s.withdrawRetirements(entries, nil, "the dialed links stand at the floor")
+		s.withdrawRetirements(entries, nil, func(addr.IA) string { return "the dialed links stand at the floor" })
 		clear(s.coord.retiring)
 		return
 	}
 	announced := make(map[addr.IA]ownRetirement)
+	peerFloor := make(map[addr.IA]bool)
 	var worst *links.Link
 	var worstHarm, worstDirect time.Duration
 	for _, l := range entries {
@@ -1755,6 +1760,10 @@ func (s *selection) prune(
 		u := s.useless[ia]
 		r, ok := s.coord.retiring[ia]
 		if u.verdict != evidence.Better && (!ok || u.verdict == evidence.NotBetter) {
+			continue
+		}
+		if v.atFloor(ia, s.cfg.IA) {
+			peerFloor[ia] = true
 			continue
 		}
 		t := tierOf(ts, ia)
@@ -1797,14 +1806,22 @@ func (s *selection) prune(
 			delete(announced, ia)
 		}
 	}
-	s.withdrawRetirements(entries, announced, "a window found its link useful")
+	s.withdrawRetirements(entries, announced, func(ia addr.IA) string {
+		if peerFloor[ia] {
+			return "its peer holds it at its floor"
+		}
+		return "a window found its link useful"
+	})
 	s.coord.retiring = announced
 }
 
 // withdrawRetirements records the withdrawal of each retirement the node
-// announced that kept leaves out, beside why it ended; a link drained or
-// retired meanwhile, its entry no longer active, ends without a record.
-func (s *selection) withdrawRetirements(entries []*links.Link, kept map[addr.IA]ownRetirement, why string) {
+// announced that kept leaves out, beside why it ended, as why names it for
+// the peer; a link drained or retired meanwhile, its entry no longer active,
+// ends without a record.
+func (s *selection) withdrawRetirements(
+	entries []*links.Link, kept map[addr.IA]ownRetirement, why func(addr.IA) string,
+) {
 	for _, ia := range slices.Sorted(maps.Keys(s.coord.retiring)) {
 		if _, ok := kept[ia]; ok {
 			continue
@@ -1814,7 +1831,7 @@ func (s *selection) withdrawRetirements(entries []*links.Link, kept map[addr.IA]
 		}) {
 			continue
 		}
-		s.record(RetirementWithdrawn, ia.String(), "", "", verdict{why: why})
+		s.record(RetirementWithdrawn, ia.String(), "", "", verdict{why: why(ia)})
 	}
 }
 

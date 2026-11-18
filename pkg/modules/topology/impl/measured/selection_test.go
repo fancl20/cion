@@ -2359,6 +2359,61 @@ func TestSelectionOwnFloor(t *testing.T) {
 	}
 }
 
+// TestSelectionPeerFloorHoldsTheLink checks the useless retirement's guard of
+// the peer's floor: a useless dialed link stands, unannounced, while the
+// directory counts its peer two linked pairs, the node's among them. Once the
+// peer reports a third link the link is announced; back at the peer's floor,
+// the announcement is withdrawn for it; and above it again, the link drains a
+// window after its announcement.
+func TestSelectionPeerFloorHoldsTheLink(t *testing.T) {
+	f := newSelFixture(t, selPeer, selA, selB) // the dialed links above the floor
+	f.carried(selA, 18*time.Millisecond, 8*time.Millisecond, f.via(t, selPeer, 0, selPeer, selA))
+	atFloor := []bus.PeerReport{
+		{IA: selIA, RTT: 18 * time.Millisecond, IfID: 1},
+		{IA: selPeer, RTT: 3 * time.Millisecond, IfID: 2},
+	}
+	aboveFloor := append(slices.Clone(atFloor), bus.PeerReport{IA: selB, RTT: 5 * time.Millisecond, IfID: 3})
+	f.report(selA, atFloor...)
+	for range 2 * DemoteWindows {
+		f.pass(t)
+	}
+	if !f.active(t, selA) {
+		t.Fatal("a useless link drained with its peer at its floor")
+	}
+	if r, _ := f.reported(selA); r.Retiring {
+		t.Fatal("a retirement was announced with the peer at its floor")
+	}
+
+	f.report(selA, aboveFloor...)
+	f.pass(t)
+	if r, _ := f.reported(selA); !r.Retiring || !f.active(t, selA) {
+		t.Fatalf("above the peer's floor the report of A = %+v, active %v; want announced, not yet drained",
+			r, f.active(t, selA))
+	}
+	f.report(selA, atFloor...)
+	f.pass(t)
+	if r, _ := f.reported(selA); r.Retiring || !f.active(t, selA) {
+		t.Fatalf("back at the peer's floor the report of A = %+v, active %v; want withdrawn, active",
+			r, f.active(t, selA))
+	}
+	var withdrawn []string
+	for _, r := range f.records(t) {
+		if r.Change == RetirementWithdrawn && r.Subject == selA.String() {
+			withdrawn = append(withdrawn, r.Why)
+		}
+	}
+	if want := []string{"its peer holds it at its floor"}; !slices.Equal(withdrawn, want) {
+		t.Errorf("withdrawals of A's retirement = %q, want %q", withdrawn, want)
+	}
+
+	f.report(selA, aboveFloor...)
+	f.pass(t)
+	f.pass(t)
+	if f.active(t, selA) {
+		t.Error("a useless dialed link stood with its peer above its floor")
+	}
+}
+
 // TestSelectionSecondRouteKept checks the route count's half of the useless
 // test: a link bought as its tier's second route never decides useless
 // while it is one of the tier's two routes, though its exclusion leaves the

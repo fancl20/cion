@@ -91,3 +91,29 @@ this change, and in one of three before
     today's build.
 
 ## Implementation history
+
+*   **The code:** the floor count, `atFloor`, in
+    [coordination.go](/pkg/modules/topology/impl/measured/coordination.go),
+    and its guard in `prune`, beside the withdrawal's reason, in
+    [selection.go](/pkg/modules/topology/impl/measured/selection.go).
+*   **The delay raise,** against today's build. The regions settled in all
+    30 runs, within 320 seconds and with 0.2 link changes on average,
+    against seven of nine and 6.6. Instrumented, the guard held the link in
+    three runs of twelve, and each of the three settled with no link change.
+*   **A drain taken for a lost answer.** In one run of the 30, the peer
+    turned a drained link active again a second after the drain, and the
+    dialer drained it again 105 seconds later, for good: the peer's
+    reconcile ([modes.go](/pkg/modules/topology/impl/measured/modes.go))
+    had read the link active before the drain landed, and the dialer's
+    entry, signed after the drain, named no link. The peer stood above its
+    floor, so the guard played no part.
+*   **The other benchmarks,** against today's build. The regions settled in
+    9.0 minutes over nine runs, against 8.7, and the metros in 6.3 over
+    nine, against 6.0, with 19.2 and 9.2 link changes against 20.9 and 9.6.
+    One metros run settled in 11.2 minutes, its clusters retiring three
+    links one after another; instrumented, the guard held no link in nine
+    more metros runs, which settled in 6.5. The cuts recovered in 10
+    seconds, as today. The NAT lab settled in 10.5 minutes over six runs,
+    against 11.7, and the site lab's three ways of joining in 5.4, 8.2, and
+    5.8 over two, against 5.4, 9.5, and 5.5, every run reaching every pair.
+*   **Mutations:** 4 of 4 killed.
