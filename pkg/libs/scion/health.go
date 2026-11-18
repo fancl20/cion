@@ -372,15 +372,16 @@ func backoff(lostBursts int) time.Duration {
 
 // request updates the requester's entries for the destination about the
 // path in use: that path; the best other when it ranks above the one in use,
-// weighed, so a lease measures the path it would move to as often as its
-// own; the best other candidate crossing none of its links, else the best
-// other, standby unless weighed; the best suspect candidate besides those
-// whose prior order beats the one in use, suspect, for the verification
-// that decides; and the best ejected candidate whose prior order beats the
-// one in use, half-open once its backoff elapses. Each entry carries the
-// destination's last pick or use, and when callers last confirmed and
-// doubted its path. A provider without the requests topic, and a path in use
-// without an identity, request nothing.
+// or the best fresh other while the one in use is stale, weighed, so a lease
+// measures the path it would move to as often as its own; the best other
+// candidate crossing none of its links, else the best other, standby unless
+// weighed; the best suspect candidate besides those whose prior order beats
+// the one in use, suspect, for the verification that decides; and the best
+// ejected candidate whose prior order beats the one in use, half-open once
+// its backoff elapses. Each entry carries the destination's last pick or
+// use, and when callers last confirmed and doubted its path. A provider
+// without the requests topic, and a path in use without an identity, request
+// nothing.
 func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, picked time.Time,
 	candidates []Candidate, v view) {
 
@@ -388,7 +389,7 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 		return
 	}
 	entries := []bus.PathRequest{v.entry(dst, inUse, bus.PathInUse, time.Time{}, picked)}
-	var best, disjoint, halfOpen *Candidate
+	var best, fresh, disjoint, halfOpen *Candidate
 	for i := range candidates {
 		c := &candidates[i]
 		if c.ID == "" || c.ID == inUse.ID {
@@ -403,6 +404,9 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 		if best == nil || ranksAbove(c, best) {
 			best = c
 		}
+		if !c.Stale && (fresh == nil || ranksAbove(c, fresh)) {
+			fresh = c
+		}
 		if !sharesLink(c, inUse) && (disjoint == nil || ranksAbove(c, disjoint)) {
 			disjoint = c
 		}
@@ -412,8 +416,13 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 		standby = disjoint
 	}
 	var weighed *Candidate
-	if best != nil && ranksAbove(best, inUse) {
+	switch {
+	case inUse.Stale && fresh != nil:
+		weighed = fresh
+	case best != nil && ranksAbove(best, inUse):
 		weighed = best
+	}
+	if weighed != nil {
 		entries = append(entries, v.entry(dst, weighed, bus.PathWeighed, time.Time{}, picked))
 	}
 	if standby != nil && standby != weighed {

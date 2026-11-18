@@ -587,6 +587,70 @@ func TestLeaseKeepsAStalePathForAnUnprovenOne(t *testing.T) {
 	})
 }
 
+// TestLeaseReadsItsPathByItsFreshestComposition checks that a leased path
+// reads stale only while no fresh composition serves it: a stale
+// composition of fewer hops leaves it fresh, so a cheaper path takes the
+// lease by the switch's hold, not at once as from a stale path.
+func TestLeaseReadsItsPathByItsFreshestComposition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := time.Millisecond
+		f := newRankFixture(t, time.Minute)
+		// A segment the destination originated, down through the core and
+		// the middle, crosses the links the middle's join with the core's
+		// segment to the destination does, in one segment of fewer hops; it
+		// went stale.
+		fromDest := signedLine(t, time.Now().Add(-(StaleAfter + time.Minute)),
+			linkHop{ia: iaDest, eg: 32, latency: 5 * ms},
+			linkHop{ia: iaCore, in: 31, eg: 21, latency: 5 * ms},
+			linkHop{ia: iaMid, in: 22, eg: 23, latency: 5 * ms},
+			linkHop{ia: iaLeaf, in: 24})
+		p := f.provider(t, f.upDirect, f.upMid, fromDest)
+		p.Measurements = new(bus.Topic[bus.PathMeasurements])
+		candidates, err := p.Enumerate(context.Background(), iaDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var direct, joined, branch *Candidate
+		for i := range candidates {
+			switch c := &candidates[i]; {
+			case c.Segments[0].PCB == f.upDirect:
+				direct = c
+			case c.Segments[0].PCB == f.upMid:
+				joined = c
+			case c.Segments[0].PCB == fromDest && len(c.Segments) == 1:
+				branch = c
+			}
+		}
+		if direct == nil || joined == nil || branch == nil || branch.ID != joined.ID ||
+			branch.Hops >= joined.Hops || !branch.Stale || joined.Stale {
+
+			t.Fatalf("direct %v, joined %v, branch %v; want the path through the middle composed twice, "+
+				"the stale composition of fewer hops", direct, joined, branch)
+		}
+		measure := func(records map[*Candidate]bus.PathRecord) {
+			m := make(map[bus.PathID]bus.PathRecord, len(records))
+			for c, r := range records {
+				r.Links = c.Crossed
+				m[c.ID] = r
+			}
+			p.Measurements.Publish(bus.NewPathMeasurements(m))
+		}
+		measure(map[*Candidate]bus.PathRecord{joined: answered(time.Now(), 30*ms)})
+		lease := p.Lease(iaDest)
+		if got := leased(t, lease).ID; got != joined.ID {
+			t.Fatalf("the first read leased %q, want the path through the middle %q", got, joined.ID)
+		}
+		measure(map[*Candidate]bus.PathRecord{
+			joined: answered(time.Now(), 30*ms),
+			direct: answered(time.Now(), 5*ms),
+		})
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != joined.ID {
+			t.Errorf("the lease left %q, fresh, for the cheaper %q at once; want it held", joined.ID, got)
+		}
+	})
+}
+
 // TestLeaseEvaluates checks the lease's reads: the reads within
 // LeaseEvaluation share one evaluation; Path reads the lookups' held answers
 // without waiting, and Await waits for the destination's lookup while
@@ -756,6 +820,115 @@ func TestLeaseRequestsItsChallenger(t *testing.T) {
 		}
 		if diff := cmp.Diff(want, roles); diff != "" {
 			t.Errorf("requests (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// staleBranches builds the leaf's provider over its routes to the core: the
+// first branch through the middle, originated four minutes before now; a
+// second branch through the middle, sharing the leaf's link to the middle
+// with the first, declaring 20ms; and either the direct route, 40ms,
+// crossing none of their links, or, where stalePeer, a third branch through
+// the middle as old as the first. It returns the provider, the publisher of
+// records by the candidates they measure, and the candidates of the first
+// and second branches and of the third route.
+func staleBranches(t *testing.T, stalePeer bool) (
+	p *PathProvider, measure func(map[*Candidate]bus.PathRecord), first, second, third *Candidate,
+) {
+	t.Helper()
+	f := newRankFixture(t, StaleAfter-time.Minute)
+	secondUp := signedLine(t, time.Now(),
+		linkHop{ia: iaCore, eg: 26, latency: 15 * time.Millisecond},
+		linkHop{ia: iaMid, in: 25, eg: 23, latency: 5 * time.Millisecond},
+		linkHop{ia: iaLeaf, in: 24})
+	thirdUp := f.upDirect
+	if stalePeer {
+		thirdUp = signedLine(t, time.Now().Add(-(StaleAfter - time.Minute)),
+			linkHop{ia: iaCore, eg: 28, latency: 5 * time.Millisecond},
+			linkHop{ia: iaMid, in: 27, eg: 23, latency: 5 * time.Millisecond},
+			linkHop{ia: iaLeaf, in: 24})
+	}
+	p = f.provider(t, f.upMid, secondUp, thirdUp)
+	p.Measurements = new(bus.Topic[bus.PathMeasurements])
+	p.Requests = new(bus.Topic[bus.PathRequests])
+	candidates, err := p.Enumerate(context.Background(), iaCore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := map[*segment.PCB]*Candidate{}
+	for i := range candidates {
+		branch[candidates[i].Segments[0].PCB] = &candidates[i]
+	}
+	measure = func(records map[*Candidate]bus.PathRecord) {
+		m := make(map[bus.PathID]bus.PathRecord, len(records))
+		for c, r := range records {
+			r.Links = c.Crossed
+			m[c.ID] = r
+		}
+		p.Measurements.Publish(bus.NewPathMeasurements(m))
+	}
+	return p, measure, branch[f.upMid], branch[secondUp], branch[thirdUp]
+}
+
+// TestLeaseLeavesAStalePathForTheBestFreshHealthyOne checks that a lease
+// leaves its path once it reads stale for the best fresh path a probe proved
+// healthy, though an unproven fresh path ranks above that one by its
+// declared cost.
+func TestLeaseLeavesAStalePathForTheBestFreshHealthyOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := time.Millisecond
+		p, measure, first, _, direct := staleBranches(t, false)
+		measure(map[*Candidate]bus.PathRecord{first: answered(time.Now(), 10*ms), direct: answered(time.Now(), 90*ms)})
+		lease := p.Lease(iaCore)
+		if got := leased(t, lease).ID; got != first.ID {
+			t.Fatalf("the first read leased %q, want the first branch %q", got, first.ID)
+		}
+		time.Sleep(2 * time.Minute)
+		measure(map[*Candidate]bus.PathRecord{first: answered(time.Now(), 10*ms), direct: answered(time.Now(), 90*ms)})
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != direct.ID {
+			t.Errorf("the lease holds %q gone stale, want the fresh healthy direct route %q", got, direct.ID)
+		}
+	})
+}
+
+// TestLeaseWeighsAFreshPathAgainstAStaleOne checks that a lease on a stale
+// path measures the fresh path it would leave it for, though the stale
+// path's answers price below it and a stale path answering cheaper stands
+// by: the best fresh path, unmeasured, is requested weighed, and once it
+// answers the lease moves to it.
+func TestLeaseWeighsAFreshPathAgainstAStaleOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := time.Millisecond
+		p, measure, first, second, third := staleBranches(t, true)
+		stale := func() map[*Candidate]bus.PathRecord {
+			return map[*Candidate]bus.PathRecord{first: answered(time.Now(), 10*ms), third: answered(time.Now(), 12*ms)}
+		}
+		measure(stale())
+		lease := p.Lease(iaCore)
+		if got := leased(t, lease).ID; got != first.ID {
+			t.Fatalf("the first read leased %q, want the first branch %q", got, first.ID)
+		}
+		time.Sleep(2 * time.Minute)
+		measure(stale())
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != first.ID {
+			t.Fatalf("the lease left the stale first branch for %q, unproven", got)
+		}
+		roles := map[bus.PathID]bus.PathRole{}
+		for r := range p.Requests.Latest().All() {
+			roles[r.ID] = r.Role
+		}
+		if role, ok := roles[second.ID]; !ok || role != bus.PathWeighed {
+			t.Fatalf("requests %v, want the fresh second branch %q weighed", roles, second.ID)
+		}
+		records := stale()
+		records[second] = answered(time.Now(), 40*ms)
+		measure(records)
+		time.Sleep(LeaseEvaluation)
+		if got := leased(t, lease).ID; got != second.ID {
+			t.Errorf("the lease holds %q gone stale, want the fresh second branch %q once it answered", got,
+				second.ID)
 		}
 	})
 }

@@ -73,8 +73,9 @@ type Leased struct {
 
 // Lease is the path every flow to one destination rides. It keeps its path
 // while the path composes and is not ejected, moves at once when it is
-// ejected, no longer composes, nears its hop fields' expiry, or went stale
-// while a fresh healthy path serves — the beacons stopped refreshing it, as
+// ejected, no longer composes, or nears its hop fields' expiry, and to the
+// best fresh healthy path once it went stale while one serves — no fresh
+// composition serves it, the beacons having stopped refreshing it, as
 // across a link turned passive — leaves a hot path for the fastest healthy
 // path that is not hot after a hold drawn at random within LeaseHotHold,
 // and moves to a healthy path cheaper beyond the band once confident of it:
@@ -228,7 +229,10 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		}
 	}
 	best := bestOf(candidates)
-	if slices.ContainsFunc(candidates, func(c Candidate) bool { return !c.Stale && c.Health == HealthHealthy }) {
+	freshHealthy := bestOf(slices.DeleteFunc(slices.Clone(candidates), func(c Candidate) bool {
+		return c.Stale || c.Health != HealthHealthy
+	}))
+	if freshHealthy != nil {
 		best = bestOf(slices.DeleteFunc(slices.Clone(candidates), func(c Candidate) bool { return c.Stale }))
 	}
 	if best == nil {
@@ -260,8 +264,8 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		l.cur = best
 		l.hold.Release()
 		l.record(prev, whyEjected, 0, nil, now)
-	case cur.Stale && !best.Stale && best.Health == HealthHealthy:
-		l.cur = best
+	case cur.Stale && freshHealthy != nil:
+		l.cur = freshHealthy
 		l.hold.Release()
 		l.record(prev, whyStale, 0, nil, now)
 	case leaving:
@@ -335,14 +339,19 @@ func leaseName(c *Candidate) string {
 }
 
 // freshest returns the freshest composition of the leased path among the
-// candidates, nil when none composes it.
+// candidates — a fresh one before any stale one, then by composition's own
+// order — nil when none composes it.
 func (l *Lease) freshest(candidates []Candidate) *Candidate {
 	if l.cur == nil || l.cur.ID == "" {
 		return nil
 	}
 	var out *Candidate
 	for i := range candidates {
-		if c := &candidates[i]; c.ID == l.cur.ID && (out == nil || c.Before(out)) {
+		c := &candidates[i]
+		if c.ID != l.cur.ID {
+			continue
+		}
+		if out == nil || out.Stale && !c.Stale || out.Stale == c.Stale && c.Before(out) {
 			out = c
 		}
 	}
