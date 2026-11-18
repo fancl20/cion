@@ -101,14 +101,14 @@ propagation intervals.
 ### Positive consequences
 
 *   Control traffic per node falls from 11.9 to 4.0 kB/s in the regions lab
-    and from 6.8 to 3.3 in the metros lab; in the meshes from 62 to 7.5 at
+    and from 6.8 to 3.4 in the metros lab; in the meshes from 62 to 7.5 at
     16 links and from 267 to 27 at 32. Signing and verification fall with
     the PCBs.
 *   The network settles as today. Over nine runs each, the metros settled
-    in 5.7 minutes against 5.8, and the regions in 9.0 against 8.5. The NAT
-    and site labs form today's links in today's time, cuts recover within
-    ten seconds, a delay raise changes fewer links, and a restarted peer
-    recovers in 12.8 seconds, as today.
+    in 6.0 minutes against 5.8, and the regions in 8.7 against 8.5. The NAT
+    and site labs settle in today's time, reaching every pair, cuts recover
+    within ten seconds, and the delay raise and a restarted peer fare as
+    today, the peer recovering in 12.9 seconds.
 *   Nothing on the wire changes.
 
 ### Negative consequences

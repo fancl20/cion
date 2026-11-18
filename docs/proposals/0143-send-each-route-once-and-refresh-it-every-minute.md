@@ -166,20 +166,23 @@ start afresh, as none is in production.
     in [config.go](/internal/services/config.go), and the labs' in
     [network.go](/internal/testnetwork/network.go).
 *   **The benchmarks,** against today's build. The metros settled in a mean
-    5.7 minutes over nine runs, against 5.8, and the regions in 9.0 over
-    nine, against 8.5, with 9.4 and 20.4 link changes against 9.2 and 20.2.
-    The NAT lab settled in 11.9 minutes over six runs, against 12.0, and the
-    site lab's three ways of joining in 5.4, 8.0, and 5.7 over two, against
-    4.8, 9.3, and 4.8, every run forming today's links. Cuts were detected in
-    3 seconds. After the delay raise the regions changed 0.3 links, against
-    10, and a restarted peer recovered in 12.8 seconds, as today. Control
-    traffic per node fell from 11.9 to 4.0 kB/s in the regions and from 6.8
-    to 3.3 in the metros; in the meshes, from 62 to 7.5 at 16 links and from
-    267 to 27 at 32.
-*   **A late loss of reach.** In one metros cut run of nine, two nodes'
+    6.0 minutes over nine runs, against 5.8, and the regions in 8.7 over
+    nine, against 8.5, with 9.6 and 20.9 link changes against 9.2 and 20.2.
+    The NAT lab settled in 11.7 minutes over six runs, against 12.0, one run
+    keeping a sixteenth link, and the site lab's three ways of joining in
+    5.5, 9.5, and 5.4 over two, against 4.8, 9.3, and 4.8, every run
+    reaching every pair. Cuts were detected in 3 seconds. After the delay
+    raise the regions changed 6.6 links on average over nine runs, against
+    10 over three: two of the nine never settled, as one of the three, a
+    drained link turning active again for its peer's floor. A restarted
+    peer recovered in 12.9 seconds, against 12.8. Control traffic per node
+    fell from 11.9 to 4.0 kB/s in the regions and from 6.8 to 3.4 in the
+    metros; in the meshes, from 62 to 7.5 at 16 links and from 267 to 27 at
+    32.
+*   **A late loss of reach.** In one metros cut run of eighteen, two nodes'
     leases still crossed a drained link when its passive span closed it,
     two minutes after its paths went stale, and a pair went unreached until
-    the leases moved: the reach recovered at 830 seconds. The other eight
-    recovered at 10 seconds, as today's nine did.
+    the leases moved: the reach recovered at 830 seconds. The other
+    seventeen recovered at 10 seconds, as today's nine did.
 *   **Mutations:** 17 of 19 killed. The two survivors record a send toward a
     neighbor that has not enrolled, which the pass's end drops anyway.
