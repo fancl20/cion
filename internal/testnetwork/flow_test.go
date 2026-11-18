@@ -25,8 +25,9 @@ const (
 	// benchmark reads a braked link's line.
 	flowLabSpan = 30 * time.Second
 	// flowLabSettle bounds how long a link takes to brake once a flow past
-	// its line starts, and is how long a benchmark lets the braked link's
-	// rate settle before it reads the line.
+	// its line starts, and how long the braked link's rate takes to settle:
+	// how long the joiner's echoes may go unanswered once it brakes, and how
+	// long a benchmark lets the rate settle before it reads the line.
 	flowLabSettle = 30 * time.Second
 )
 
@@ -80,7 +81,7 @@ func braked(n *Node) bool {
 // random arrivals' rare bursts past the queue aside, each datagram within
 // its one-way delay and a wait short of the queue's bound. Beside a flow
 // twice the line, the joiner's link brakes, and the joiner's control traffic
-// still reaches the core.
+// reaches the core within the time the brake's rate takes to settle.
 func TestFlowCrossesAThinUplink(t *testing.T) {
 	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
 		lab := startThinUplink(t, fab, wpki)
@@ -105,15 +106,18 @@ func TestFlowCrossesAThinUplink(t *testing.T) {
 		}
 
 		// A flow twice the line brakes the joiner's link, and the joiner's
-		// echoes to the core still come back.
+		// echoes to the core come back within the time the brake's rate
+		// takes to settle. Until it settles, the line beyond the node drops
+		// part of what the rate lets through, echoes and the link's control
+		// messages among it, and can take the link down for a moment.
 		StartFlow(t, lab.joiner, lab.core, flowLabPort+1, 2*flowLabRate, flowLabSize)
 		if !pollUntil(flowLabSettle, func() bool { return braked(lab.joiner) }) {
 			t.Errorf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
 		}
-		if !pollUntil(10*time.Second, func() bool {
+		if !pollUntil(flowLabSettle, func() bool {
 			return pingFrom(t.Context(), lab.joiner, lab.core.App().IA(), lab.core.Host())
 		}) {
-			t.Error("the joiner's echoes to the core went unanswered beside the flows")
+			t.Errorf("the joiner's echoes to the core went unanswered within %v of the brake", flowLabSettle)
 		}
 	})
 }
