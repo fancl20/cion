@@ -329,17 +329,12 @@ func TestJoiningCoreMeshesWithTheFounder(t *testing.T) {
 	t.Parallel()
 	wpki := webpkitest.New(t)
 	ipA, ipB := HostSlot(t), HostSlot(t)
-	// The shared host ports are drawn from the pinned band, for a WireGuard
-	// interface on the test host may hold the default. The two need not
+	// The shared host ports are drawn from the pinned band. The two need not
 	// match: the mesh rides SCION, and each host dials its own node.
-	hostPort := func(ip netip.Addr) uint16 {
-		return netip.MustParseAddrPort(PinnedUDPAddrOn(t, ip)).Port()
-	}
-
 	a := bootAssembly(t, func(cfg *services.NodeConfig) {
 		cfg.Core = true
 		cfg.Applications = []string{"wireguard", "voting"}
-		cfg.AppArguments.Wireguard.HostPort = hostPort(ipA)
+		cfg.AppArguments.Wireguard.HostPort = pinnedHostPort(t, ipA)
 		cfg.State = t.TempDir()
 		cfg.Internal = PinnedUDPAddrOn(t, ipA)
 		cfg.Control = FreeUDPAddrOn(t, ipA)
@@ -349,7 +344,7 @@ func TestJoiningCoreMeshesWithTheFounder(t *testing.T) {
 	})
 	b := bootAssembly(t, func(cfg *services.NodeConfig) {
 		cfg.Core = true
-		cfg.AppArguments.Wireguard.HostPort = hostPort(ipB)
+		cfg.AppArguments.Wireguard.HostPort = pinnedHostPort(t, ipB)
 		cfg.State = t.TempDir()
 		cfg.Internal = PinnedUDPAddrOn(t, ipB)
 		cfg.Control = FreeUDPAddrOn(t, ipB)

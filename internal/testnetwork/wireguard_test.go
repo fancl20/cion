@@ -98,6 +98,16 @@ func nodeHostPort(n *Node) netip.AddrPort {
 	return netip.AddrPortFrom(n.host, wireguardOf(n).HostPort())
 }
 
+// pinnedHostPort draws the shared host-facing port for a node on the host
+// from the pinned band: the default port lies in the kernel's ephemeral
+// range, where any bind(:0) — the node's own sockets, or another process's
+// on the wildcard — can take it before the application binds it, and a
+// WireGuard interface on the test host may hold it.
+func pinnedHostPort(t *testing.T, host netip.Addr) uint16 {
+	t.Helper()
+	return netip.MustParseAddrPort(PinnedUDPAddrOn(t, host)).Port()
+}
+
 // registerHost records one host's registry entry in the core's store — the
 // record the coordination service's gate writes, handed here by the tests that
 // stand in for the service.
@@ -123,8 +133,7 @@ func startWireguardNodes(t *testing.T) (a, b *Node) {
 		mutate: func(cfg *services.NodeConfig) {
 			cfg.Applications = []string{"wireguard"}
 			host := netip.MustParseAddrPort(cfg.Control).Addr()
-			cfg.AppArguments.Wireguard.HostPort =
-				netip.MustParseAddrPort(PinnedUDPAddrOn(t, host)).Port()
+			cfg.AppArguments.Wireguard.HostPort = pinnedHostPort(t, host)
 		},
 	})
 	a, b = nodes[wireguardA].Node, nodes[wireguardB].Node

@@ -17,7 +17,6 @@ import (
 	"tailscale.com/tsnet"
 
 	"github.com/fancl20/cion/internal/services"
-	"github.com/fancl20/cion/pkg/apps"
 	"github.com/fancl20/cion/pkg/apps/wireguard"
 	"github.com/fancl20/cion/pkg/core/webpki/webpkitest"
 	"github.com/fancl20/cion/pkg/modules/enrollauth"
@@ -96,9 +95,9 @@ func (labPolicy) Authorize(_ context.Context, f enrollauth.AdmissionFacts) enrol
 
 // coordCore boots the core of the coordination topology on its suite's
 // loopback host: the WebPKI certificate files, the wireguard application —
-// its tailnet slice the directory's assignment, its hosts dialed on the
-// default shared port — and the coordination endpoint beside it, the labs'
-// policy admitting where the suite names no method.
+// its tailnet slice the directory's assignment, its hosts dialed on a shared
+// port from the pinned band — and the coordination endpoint beside it, the
+// labs' policy admitting where the suite names no method.
 func coordCore(t *testing.T, wpki *webpkitest.CA, host netip.Addr,
 	place coordinationPlacement, mutate func(*services.NodeConfig)) *Node {
 
@@ -110,7 +109,7 @@ func coordCore(t *testing.T, wpki *webpkitest.CA, host netip.Addr,
 		cfg.Control = FreeUDPAddrOn(t, host)
 		cfg.CertFile = wpki.CertFile
 		cfg.KeyFile = wpki.KeyFile
-		cfg.AppArguments.Wireguard.HostPort = apps.DefaultHostPort
+		cfg.AppArguments.Wireguard.HostPort = pinnedHostPort(t, host)
 		cfg.Coordination = &services.CoordinationOptions{
 			Addr: place.addr,
 			DERP: services.DERPOptions{URL: place.derpURL, IPv4: "127.0.0.1"},
@@ -128,7 +127,7 @@ func coordCore(t *testing.T, wpki *webpkitest.CA, host netip.Addr,
 // coordLeaf boots the leaf of the coordination topology on its suite's
 // loopback host: it joins by rendezvous and runs the wireguard application
 // with its relay presence, its tailnet slice the directory's assignment and
-// its hosts dialed on the default shared port.
+// its hosts dialed on a shared port from the pinned band.
 func coordLeaf(t *testing.T, wpki *webpkitest.CA, host netip.Addr, core *Node,
 	place coordinationPlacement, mutate func(*services.NodeConfig)) *Node {
 
@@ -139,7 +138,7 @@ func coordLeaf(t *testing.T, wpki *webpkitest.CA, host netip.Addr, core *Node,
 		cfg.Control = FreeUDPAddrOn(t, host)
 		cfg.Neighbors = []string{core.Rendezvous()}
 		cfg.RootCAs = wpki.Pool
-		cfg.AppArguments.Wireguard.HostPort = apps.DefaultHostPort
+		cfg.AppArguments.Wireguard.HostPort = pinnedHostPort(t, host)
 		cfg.Coordination = &services.CoordinationOptions{
 			DERP: services.DERPOptions{URL: place.derpURL, IPv4: "127.0.0.1"},
 		}

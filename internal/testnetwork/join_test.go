@@ -571,7 +571,7 @@ func TestJoinerStopsWhereTheIdentityIsNotHeld(t *testing.T) {
 	}
 }
 
-// TestHeldHostPortRefusesBoot checks the default's failure mode: a boot
+// TestHeldHostPortRefusesBoot checks the shared port's failure mode: a boot
 // against a shared port another socket already holds — the machine's
 // existing WireGuard interface — fails loudly at the bind, the argument's
 // override the remedy. The refusal releases what the boot acquired: once the
@@ -584,8 +584,8 @@ func TestHeldHostPortRefusesBoot(t *testing.T) {
 	t.Parallel()
 	wpki := webpkitest.New(t)
 	ip := HostSlot(t)
-	held, err := net.ListenUDP("udp",
-		net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, apps.DefaultHostPort)))
+	hostPort := pinnedHostPort(t, ip)
+	held, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, hostPort)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestHeldHostPortRefusesBoot(t *testing.T) {
 		KeyFile:      wpki.KeyFile,
 		Coordination: &services.CoordinationOptions{Addr: PinnedTCPAddrOn(t, ip)},
 		AppArguments: apps.Arguments{
-			Wireguard: apps.WireguardArguments{HostPort: apps.DefaultHostPort},
+			Wireguard: apps.WireguardArguments{HostPort: hostPort},
 		},
 	}
 	_, err = services.BootApp(t.Context(), cfg, underlay.Kernel)
@@ -667,9 +667,7 @@ func TestCoreRestartsInPlace(t *testing.T) {
 	ipA, ipB := HostSlot(t), HostSlot(t)
 	state := t.TempDir()
 	internal, control := PinnedUDPAddrOn(t, ipA), FreeUDPAddrOn(t, ipA)
-	// The shared host port is drawn from the pinned band, for a WireGuard
-	// interface on the test host may hold the default.
-	hostPort := netip.MustParseAddrPort(PinnedUDPAddrOn(t, ipA)).Port()
+	hostPort := pinnedHostPort(t, ipA)
 	boot := func() *Node {
 		return bootAssembly(t, func(cfg *services.NodeConfig) {
 			cfg.Core = true
