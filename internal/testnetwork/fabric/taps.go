@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 // tap is one drawn impairment: the host pair it covers, the one-way time
@@ -73,6 +75,45 @@ func (f *Fabric) Blackhole(a, b netip.Addr) func() {
 // Cut drops the pair's packets; the returned lift restores them.
 func (f *Fabric) Cut(a, b netip.Addr) func() {
 	return f.Loss(a, b, 1)
+}
+
+// filter is one drawn drop of a kind of packet: the direction it covers, and
+// whether it drops a UDP datagram, by the datagram's payload.
+type filter struct {
+	src, dst netip.Addr
+	match    func(payload []byte) bool
+}
+
+// DropWhere drops the UDP datagrams from src to dst whose payload match
+// reports, the other datagrams of the direction and every one of the other
+// direction carried as before: a loss that takes one kind of packet, as a
+// line loses one flow's packets where another's cross. The returned lift
+// removes the filter.
+func (f *Fabric) DropWhere(src, dst netip.Addr, match func(payload []byte) bool) func() {
+	flt := &filter{src: src, dst: dst, match: match}
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.filters = append(f.filters, flt)
+	return func() {
+		f.mtx.Lock()
+		defer f.mtx.Unlock()
+		f.filters = slices.DeleteFunc(f.filters, func(x *filter) bool { return x == flt })
+	}
+}
+
+// filtered reports whether a filter drops the packet from src to dst.
+func (f *Fabric) filtered(src, dst netip.Addr, pkt []byte) bool {
+	ip := header.IPv4(pkt)
+	if ip.TransportProtocol() != header.UDPProtocolNumber ||
+		len(pkt) < int(ip.HeaderLength())+header.UDPMinimumSize {
+		return false
+	}
+	payload := udpOf(pkt).Payload()
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	return slices.ContainsFunc(f.filters, func(flt *filter) bool {
+		return flt.src == src && flt.dst == dst && flt.match(payload)
+	})
 }
 
 // draw enters a tap into the fabric's set.

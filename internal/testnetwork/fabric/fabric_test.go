@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -143,6 +144,37 @@ func TestDropTapsDropAndLiftRestores(t *testing.T) {
 		if !exchange() {
 			t.Fatalf("the pair did not carry after %s lifted", tap.name)
 		}
+	}
+}
+
+// TestDropWhereDropsOneKind checks the filter: it drops the datagrams of its
+// direction whose payload it matches, while those it does not match, and
+// every datagram of the other direction, cross; its lift restores the kind.
+func TestDropWhereDropsOneKind(t *testing.T) {
+	f := New(t)
+	a, b := f.Node(insideAddr), f.Node(upstreamAddr)
+	ca, aa := listen(t, a)
+	cb, ab := listen(t, b)
+	lift := f.DropWhere(insideAddr, upstreamAddr, func(payload []byte) bool {
+		return strings.HasPrefix(string(payload), "drop")
+	})
+
+	send(t, ca, ab, "drop me")
+	if got, _ := recv(t, cb, testWait); got != "" {
+		t.Fatalf("the filter let a matching datagram through as %q", got)
+	}
+	send(t, ca, ab, "keep me")
+	if got, _ := recv(t, cb, testWait); got != "keep me" {
+		t.Fatalf("the other stack received %q, want the datagram the filter does not match", got)
+	}
+	send(t, cb, aa, "drop me the other way")
+	if got, _ := recv(t, ca, testWait); got != "drop me the other way" {
+		t.Fatalf("the first stack received %q, want the other direction's datagram", got)
+	}
+	lift()
+	send(t, ca, ab, "drop me no more")
+	if got, _ := recv(t, cb, testWait); got != "drop me no more" {
+		t.Fatalf("the other stack received %q after the lift, want the datagram", got)
 	}
 }
 

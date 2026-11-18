@@ -68,9 +68,9 @@ type Fabric struct {
 	wg     sync.WaitGroup
 
 	// mtx guards the drawn network: the stacks by host, the uplinks and the
-	// downlinks by the hosts they carry, the taps, the NATs, the names, the
-	// watches, and the tallies, beside when the last packet of each jittered
-	// direction is due. A packet's walk from one stack to another reads it
+	// downlinks by the hosts they carry, the taps, the filters, the NATs, the
+	// names, the watches, and the tallies, beside when the last packet of each
+	// jittered direction is due. A packet's walk from one stack to another reads it
 	// apart for the uplink and the taps, for the downlink, and for the
 	// destination, so no tap draw or node boot waits on a packet in flight.
 	mtx       sync.Mutex
@@ -78,6 +78,7 @@ type Fabric struct {
 	uplinks   map[netip.Addr]*Uplink
 	downlinks map[netip.Addr]*Downlink
 	taps      []*tap
+	filters   []*filter
 	due       map[[2]netip.Addr]tcpip.MonotonicTime
 	nats      []*NAT
 	names     map[string]netip.Addr
@@ -417,16 +418,20 @@ func (f *Fabric) forward(n *Node) {
 	}
 }
 
-// carry moves one wire packet the forwarder drained: its source's uplink
-// and the taps shape it, the NATs translate it, its destination's downlink
-// takes it, and the destination's stack receives it. A packet the uplink, a
-// delay tap, or the downlink holds goes on on the fabric's clock.
+// carry moves one wire packet the forwarder drained: a filter may drop it,
+// its source's uplink and the taps shape it, the NATs translate it, its
+// destination's downlink takes it, and the destination's stack receives it.
+// A packet the uplink, a delay tap, or the downlink holds goes on on the
+// fabric's clock.
 func (f *Fabric) carry(pkt []byte) {
 	if len(pkt) < header.IPv4MinimumSize || pkt[0]>>4 != 4 {
 		return
 	}
 	src := header.IPv4(pkt).SourceAddress()
 	dst := header.IPv4(pkt).DestinationAddress()
+	if f.filtered(toNetip(src), toNetip(dst), pkt) {
+		return
+	}
 	drop, delay := f.shape(toNetip(src), toNetip(dst), len(pkt))
 	if drop {
 		return
