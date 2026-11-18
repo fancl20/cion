@@ -651,9 +651,10 @@ func (n *node) connConfig(port uint16) scion.ConnConfig {
 // enrolls with, the one whose voting application decides its submissions
 // and whose directories serve it — the drafts' own way of reaching a core:
 // the one-hop path when the founder is a direct neighbor with its verdict
-// up, addressed to its control service; else the reversed freshest up
-// segment from the founder — or, before any is verified, the bootstrap
-// beacon's route — addressed to the control service the same way. The
+// up, addressed to its control service; else the reversal of a segment from
+// the founder that ends at the node — a non-core's up segment, a core's core
+// segment — or, before any is verified, the bootstrap beacon's route,
+// addressed to the control service the same way. The
 // founder is the core the newest pinned TRC's sensitive voting certificate
 // names; before any TRC is pinned, the origin of the freshest bootstrap
 // beacon, the founder's when the neighbors send a node not enrolled the
@@ -680,8 +681,8 @@ func (n *node) founderRoute() *scion.Addr {
 			return &scion.Addr{IA: founder, Service: addr.SvcCS, IfID: ifID}
 		}
 	}
-	// At distance: the founder's freshest up segment, or the bootstrap
-	// beacon's before any is verified, reversed.
+	// At distance: a segment from the founder that ends at the node, or the
+	// bootstrap beacon's before any is verified, reversed.
 	path, err := n.pathProvider.LocalPath(founder)
 	if err != nil {
 		return nil
@@ -716,8 +717,8 @@ func (n *node) issuerRoutes() []*scion.Addr {
 
 // orderIssuerRoutes orders the routes to the issuers: those a usable link
 // reaches, by ISD-AS, over the one-hop path, then the others in the order
-// freshest lists them — the freshest up segment's origin first — over the
-// path localPath composes to each.
+// freshest lists them — the origin of the freshest segment ending at the
+// node first — over the path localPath composes to each.
 func orderIssuerRoutes(
 	issuers map[addr.IA]bool,
 	usable map[uint16]addr.IA,
@@ -761,12 +762,12 @@ func (n *node) issuerASes() map[addr.IA]bool {
 	return set
 }
 
-// freshestUpCores returns the cores among the given ones that originated an
-// up segment the node has verified, the one whose freshest segment is
-// freshest first: the cores its own termination stands behind. Empty when
-// none is stored.
+// freshestUpCores returns the cores among the given ones that originated a
+// segment ending at the node — a non-core's up segment, a core's core
+// segment — the one whose freshest segment is freshest first: the cores its
+// own termination stands behind. Empty when none is stored.
 func (n *node) freshestUpCores(cores map[addr.IA]bool) []addr.IA {
-	segs, err := n.pathDB.Get(context.Background(), pathdb.Query{Type: pathdb.SegmentTypeUp})
+	segs, err := n.pathDB.Get(context.Background(), pathdb.Query{DstIA: n.ident.ia})
 	if err != nil {
 		slog.Error("Reading the path database", "err", err)
 		return nil

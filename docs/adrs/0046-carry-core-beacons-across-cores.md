@@ -1,6 +1,6 @@
 # Carry Core Beacons Across Cores
 
-*   Status: proposed
+*   Status: accepted
 *   Date: 2026-11-18
 
 [TOC]

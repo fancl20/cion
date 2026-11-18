@@ -156,3 +156,27 @@ reach each other.
     benchmarks, three runs against today's build.
 
 ## Implementation history
+
+*   **The code:** the propagation rule, and the reception check beside the
+    origin check, in [beacon.go](/pkg/core/controlplane/beacon.go);
+    `upSegments` in [provider.go](/pkg/libs/scion/provider.go);
+    `freshestUpCores` in
+    [controlplane.go](/internal/services/controlplane.go), and the founder
+    route's account of itself there and in the locator the WebPKI channel
+    dials by ([remote.go](/pkg/core/webpki/remote.go)).
+*   **The test doubles.** The provider asks the path database for the
+    segments that end at the node, so two doubles that served up segments
+    whatever the query's destination now honor it, and the mesh socket's
+    tests in [bind_test.go](/pkg/apps/wireguard/bind_test.go) serve up
+    segments that end at the socket's node, as a node's own up segments do.
+*   **The core line** also checks that each end composes its path to the
+    other across B: once the far core's beacons reach a core, its bootstrap
+    slot for that core carries the pings alone. It passed 20 runs of 20, and
+    two under the race detector. Against `4db592b` it fails waiting for C's
+    core segment of A's.
+*   **The benchmarks,** three runs each against `7fa6a02`. The regions settled
+    in 8.6 minutes against 9.2, with 20.3 link changes as today, and the
+    metros in 5.6 against 9.6, with 8.7 against 10.0, one of today's runs
+    settling in 14.7; every run reached every pair at today's ratios.
+*   **Mutations:** 10 of 10 killed, the core line killing a provider that
+    reads up segments alone.

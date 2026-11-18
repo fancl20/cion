@@ -350,6 +350,71 @@ func TestProviderCorePath(t *testing.T) {
 	checkHops(t, path, down.Entries...)
 }
 
+// TestProviderCoreComposesFromItsCoreSegments checks a core's composition:
+// its core segment [A, B, local] serves as an up segment does, reversed to
+// the core at its origin and truncated to the core mid-segment, locally and
+// enumerated; the down segments registered with the core, which its
+// database holds beside its core segments, compose the routes below it from
+// the lookup alone: the one to the node a segment ends at, and none to a
+// node mid-segment the lookup serves nothing for, for they end below the
+// core and serve as no up segment.
+func TestProviderCoreComposesFromItsCoreSegments(t *testing.T) {
+	ctx := context.Background()
+	core := linePCB(t, time.Now(), iaCore, iaMid, iaCore2)
+	down := linePCB(t, time.Now(), iaCore2, iaLeaf)
+	deep := linePCB(t, time.Now(), iaCore2, iaBelow, iaDest)
+	db := &fakePathDB{}
+	for _, seg := range []*pathdb.Segment{
+		{Type: pathdb.SegmentTypeCore, PCB: core},
+		{Type: pathdb.SegmentTypeDown, PCB: down},
+		{Type: pathdb.SegmentTypeDown, PCB: deep},
+	} {
+		if _, err := db.Insert(ctx, seg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &PathProvider{
+		IA: iaCore2,
+		DB: db,
+		Lookup: func(_ context.Context, dst addr.IA) []*pathdb.Segment {
+			if dst.Equal(iaLeaf) {
+				return []*pathdb.Segment{{Type: pathdb.SegmentTypeDown, PCB: down}}
+			}
+			return nil
+		},
+	}
+
+	path, err := p.LocalPath(iaCore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path.InfoFields[0].ConsDir {
+		t.Error("route to the origin core is not reversed")
+	}
+	checkHops(t, path, core.Entries[2], core.Entries[1], core.Entries[0])
+	for _, tc := range []struct {
+		dst     addr.IA
+		entries []segment.ASEntry
+	}{
+		{iaCore, []segment.ASEntry{core.Entries[2], core.Entries[1], core.Entries[0]}},
+		{iaMid, []segment.ASEntry{core.Entries[2], core.Entries[1]}},
+		{iaLeaf, []segment.ASEntry{down.Entries[0], down.Entries[1]}},
+	} {
+		candidates, err := p.Enumerate(ctx, tc.dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(candidates) != 1 {
+			t.Fatalf("candidates to %v = %d, want 1", tc.dst, len(candidates))
+		}
+		checkHops(t, candidates[0].Path, tc.entries...)
+	}
+	if candidates, err := p.Enumerate(ctx, iaBelow); err != nil || len(candidates) != 0 {
+		t.Errorf("candidates to a node mid-way down a registered segment = %d (%v), want none",
+			len(candidates), err)
+	}
+}
+
 // TestProviderPrefersFewestHops checks the order behind the declared sums: of
 // fresh candidates declaring none, a staler up segment through a deeper parent
 // wins on hops — the reason every candidate enters the computation, not the

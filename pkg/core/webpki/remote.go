@@ -77,10 +77,10 @@ type CoreClientConfig struct {
 	RootCAs *x509.CertPool
 	// Locator resolves the core's SCION address: its IA, the destination — the
 	// core's control service as a service destination, or an underlay address —
-	// and path — the one-hop path when the core is a neighbor, else the reversed
-	// freshest up segment. It is consulted at dial time and only then, so later
-	// dials pick up fresh paths, and a nil address means the locator is unknown
-	// yet.
+	// and path — the one-hop path when the core is a neighbor, else the
+	// reversal of a segment from the core that ends at the node. It is
+	// consulted at dial time and only then, so later dials pick up fresh
+	// paths, and a nil address means the locator is unknown yet.
 	Locator func() *scion.Addr
 	// ResolveService resolves a service-destined locator through the drafts'
 	// service discovery (control plane draft, Section 5): the request the

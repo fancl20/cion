@@ -1,21 +1,27 @@
 package services
 
 import (
+	"context"
 	"errors"
+	"hash"
 	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/scionproto/scion/pkg/addr"
+	"github.com/scionproto/scion/pkg/scrypto"
 	spath "github.com/scionproto/scion/pkg/slayers/path/scion"
 	"go.etcd.io/bbolt"
 
 	"github.com/fancl20/cion/internal/supervise"
 	"github.com/fancl20/cion/pkg/libs/scion"
+	"github.com/fancl20/cion/pkg/libs/segment"
+	"github.com/fancl20/cion/pkg/modules/pathdb"
 )
 
 // TestOpenStateRefusesHeldDatabase checks a database another process holds
@@ -74,5 +80,74 @@ func TestOrderIssuerRoutes(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got, cmpopts.EquateComparable(netip.AddrPort{})); diff != "" {
 		t.Errorf("the issuer routes (-want +got):\n%s", diff)
+	}
+}
+
+// segmentsDB is an in-memory path database.
+type segmentsDB struct{ segs []*pathdb.Segment }
+
+func (d *segmentsDB) Insert(_ context.Context, seg *pathdb.Segment) (bool, error) {
+	d.segs = append(d.segs, seg)
+	return true, nil
+}
+
+func (d *segmentsDB) Get(_ context.Context, q pathdb.Query) ([]*pathdb.Segment, error) {
+	var out []*pathdb.Segment
+	for _, s := range d.segs {
+		if (q.Type == pathdb.SegmentTypeUnspecified || q.Type == s.Type) &&
+			(q.SrcIA.IsZero() || q.SrcIA.Equal(s.FirstIA())) && (q.DstIA.IsZero() || q.DstIA.Equal(s.LastIA())) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func (d *segmentsDB) DeleteExpired(context.Context, time.Time) (int, error) { return 0, nil }
+func (d *segmentsDB) Close() error                                          { return nil }
+
+// TestFreshestUpCoresReadsTheSegmentsEndingAtTheNode checks the cores a
+// renewal's issuer order stands behind: the origins of the segments that end
+// at the node, the freshest first — a core's core segments as a non-core's
+// up segments — and not the origin of a down segment registered with the
+// node, which ends below it.
+func TestFreshestUpCoresReadsTheSegmentsEndingAtTheNode(t *testing.T) {
+	ia := func(as addr.AS) addr.IA { return addr.MustIAFrom(20, as) }
+	local, older, newer, below := ia(1), ia(2), ia(3), ia(4)
+	mac := func() hash.Hash {
+		h, err := scrypto.InitMac(make([]byte, 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	route := func(ts time.Time, ias ...addr.IA) *segment.PCB {
+		pcb, err := segment.PCBWithID(ts, 0x111)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, ia := range ias {
+			var opts segment.EntryOptions
+			if i > 0 {
+				opts.IngressIfID = 1
+			}
+			if i < len(ias)-1 {
+				opts.EgressIfID = 2
+			}
+			if _, err := pcb.AppendRouteHop(ia, opts, mac); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return pcb
+	}
+	now := time.Now()
+	db := &segmentsDB{segs: []*pathdb.Segment{
+		{Type: pathdb.SegmentTypeCore, PCB: route(now.Add(-time.Minute), older, newer, local)},
+		{Type: pathdb.SegmentTypeCore, PCB: route(now, newer, local)},
+		{Type: pathdb.SegmentTypeDown, PCB: route(now.Add(time.Minute), local, below)},
+	}}
+	n := &node{pathDB: db, ident: identity{ia: local}}
+	got := n.freshestUpCores(map[addr.IA]bool{local: true, older: true, newer: true})
+	if diff := cmp.Diff([]addr.IA{newer, older}, got); diff != "" {
+		t.Errorf("the cores behind the node's segments (-want +got):\n%s", diff)
 	}
 }

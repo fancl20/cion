@@ -24,7 +24,8 @@ import (
 type PathProvider struct {
 	// IA is the local ISD-AS.
 	IA addr.IA
-	// DB holds the local up segments.
+	// DB holds the segments that end at the local node: a non-core's up
+	// segments, and a core's core segments, which serve as its up segments.
 	DB pathdb.DB
 	// Lookup resolves down segments for a destination, fetched with
 	// expiry-aware caching — the narrowed piece of the control plane's
@@ -655,11 +656,16 @@ func meeting(up, down *pathdb.Segment) (mUp, mDown int, ok bool) {
 	return mUp, mDown, ok
 }
 
-// upSegments returns every stored up segment. Each is a candidate meeting —
-// not only the freshest per origin core — because a staler segment through a
-// deeper parent can meet a down segment the freshest one cannot.
+// upSegments returns every stored segment that ends at the node: a
+// non-core's up segments, and a core's core segments, which it terminated as
+// a non-core terminates its up segments and which serve as its up segments.
+// A core's core segments cross cores alone, and the down segments it holds
+// start at itself, so it composes no path that turns down and up again. Each
+// is a candidate meeting — not only the freshest per origin core — because a
+// staler segment through a deeper parent can meet a down segment the
+// freshest one cannot.
 func (p *PathProvider) upSegments() []*pathdb.Segment {
-	segs, err := p.DB.Get(context.Background(), pathdb.Query{Type: pathdb.SegmentTypeUp})
+	segs, err := p.DB.Get(context.Background(), pathdb.Query{DstIA: p.IA})
 	if err != nil {
 		return nil
 	}

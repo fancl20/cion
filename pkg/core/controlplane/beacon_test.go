@@ -2105,7 +2105,8 @@ func TestCoreTierBeaconerRunsTheCoreLoops(t *testing.T) {
 	}
 
 	// The fellow core's beacon arrives over the core link and propagates to
-	// the non-core neighbor alone — beacons never travel toward a core.
+	// the non-core neighbor alone: the route crosses the fellow core, which
+	// would discard it.
 	fromCore2, err := segment.NewPCB(time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -2169,6 +2170,225 @@ func snapshotBeacons(t *testing.T, f *beaconFixture) []sentBeacon {
 	f.sender.mtx.Lock()
 	defer f.sender.mtx.Unlock()
 	return append([]sentBeacon(nil), f.sender.beacons...)
+}
+
+// iaCore3Test is the third core of the core line.
+var iaCore3Test = addr.MustIAFrom(20, 0xff0000000006)
+
+// coreLineFixture is a line of three cores the TRC names — the founder A,
+// the core A2 under test, and A3 — beside C, a non-core under A2: A2 links A
+// on interface 1, A3 on 2, and C on 4.
+type coreLineFixture struct {
+	engines  map[addr.IA]*trust.Engine
+	pathDB   pathdb.DB
+	store    *BeaconStore
+	sender   *fakeSender
+	policy   *askRecorder
+	beaconer *Beaconer
+}
+
+func newCoreLineFixture(t *testing.T) *coreLineFixture {
+	t.Helper()
+	founder := newFounderOf(t, coreIATest, iaCore2Test, iaCore3Test)
+	pathDB, err := pathdbbbolt.New(filepath.Join(founder.Dir, "path.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pathDB.Close() })
+	f := &coreLineFixture{
+		engines: make(map[addr.IA]*trust.Engine),
+		pathDB:  pathDB,
+		store:   NewBeaconStore(),
+		sender:  &fakeSender{},
+		policy:  &askRecorder{},
+	}
+	for _, ia := range []addr.IA{coreIATest, iaCore2Test, iaCore3Test, iaLineC} {
+		f.engines[ia] = founder.Engine(t, ia)
+	}
+	f.beaconer, err = NewBeaconer(BeaconerConfig{
+		IA:     iaCore2Test,
+		Engine: f.engines[iaCore2Test],
+		MACKey: []byte(testMACKey),
+		Store:  f.store,
+		DB:     pathDB,
+		Links:  tableTopic(map[uint16]addr.IA{1: coreIATest, 2: iaCore3Test, 4: iaLineC}),
+		Policy: f.policy,
+		Sender: f.sender,
+		Core:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// route builds the beacon that crosses the ASes in order and arrives at A2,
+// each entry signed by its AS, each leaving by interface 7 and entering by
+// interface 8.
+func (f *coreLineFixture) route(t *testing.T, now time.Time, ias ...addr.IA) *segment.PCB {
+	t.Helper()
+	pcb, err := segment.NewPCB(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ia := range ias {
+		opts := segment.EntryOptions{Next: iaCore2Test, EgressIfID: 7}
+		if i > 0 {
+			opts.IngressIfID = 8
+		}
+		if i < len(ias)-1 {
+			opts.Next = ias[i+1]
+		}
+		if err := pcb.AppendEntry(context.Background(), ia, opts, macFactory(), f.engines[ia]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reparsed, err := segment.ParsePCB(pcb.PB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reparsed
+}
+
+// propagated returns the ASes each beacon the sender sent crosses, by peer.
+func (f *coreLineFixture) propagated(t *testing.T) map[addr.IA][][]addr.IA {
+	t.Helper()
+	f.sender.mtx.Lock()
+	defer f.sender.mtx.Unlock()
+	out := make(map[addr.IA][][]addr.IA)
+	for _, sent := range f.sender.beacons {
+		parsed, err := segment.ParsePCB(sent.pcb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hops []addr.IA
+		for _, e := range parsed.Entries {
+			hops = append(hops, e.IA)
+		}
+		out[sent.peer.IA] = append(out[sent.peer.IA], hops)
+	}
+	return out
+}
+
+// TestCorePropagatesAcrossCores checks a core's propagation toward the
+// cores it links to: A2 holds [A] from the founder and [A3] from A3, and
+// sends each core the other's route extended with its own entry, never a
+// route back to the core it crosses, while the non-core C receives both.
+func TestCorePropagatesAcrossCores(t *testing.T) {
+	f := newCoreLineFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if err := f.beaconer.HandleBeacon(ctx, f.route(t, now, coreIATest), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.beaconer.HandleBeacon(ctx, f.route(t, now, iaCore3Test), 2); err != nil {
+		t.Fatal(err)
+	}
+	f.beaconer.propagateOnce(ctx)
+	f.beaconer.sends.Wait()
+	want := map[addr.IA][][]addr.IA{
+		coreIATest:  {{iaCore3Test, iaCore2Test}},
+		iaCore3Test: {{coreIATest, iaCore2Test}},
+		iaLineC:     {{coreIATest, iaCore2Test}, {iaCore3Test, iaCore2Test}},
+	}
+	if diff := cmp.Diff(want, f.propagated(t)); diff != "" {
+		t.Errorf("propagated (-want +got):\n%s", diff)
+	}
+}
+
+// TestCoreTerminatesAChainOfCores checks a core's reception and
+// termination of a route across cores: [A, A3] arriving from A3 is stored,
+// and terminates into the core segment [A, A3, A2], which a core reaches A
+// over without a link to it.
+func TestCoreTerminatesAChainOfCores(t *testing.T) {
+	f := newCoreLineFixture(t)
+	ctx := context.Background()
+	if err := f.beaconer.HandleBeacon(ctx, f.route(t, time.Now(), coreIATest, iaCore3Test), 2); err != nil {
+		t.Fatalf("handle a route of cores: %v", err)
+	}
+	f.beaconer.registerCoreOnce(ctx)
+	segs, err := f.pathDB.Get(ctx, pathdb.Query{Type: pathdb.SegmentTypeCore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]addr.IA
+	for _, seg := range segs {
+		var hops []addr.IA
+		for _, e := range seg.PCB.Entries {
+			hops = append(hops, e.IA)
+		}
+		got = append(got, hops)
+	}
+	if diff := cmp.Diff([][]addr.IA{{coreIATest, iaCore3Test, iaCore2Test}}, got); diff != "" {
+		t.Errorf("core segments (-want +got):\n%s", diff)
+	}
+}
+
+// TestCoreRefusesARouteAcrossANonCore checks a core's reception rule: a
+// route that crosses a non-core — [A, C] arriving from C — is refused with
+// the non-core named before the store sees it, while a non-core takes the
+// same route.
+func TestCoreRefusesARouteAcrossANonCore(t *testing.T) {
+	f := newCoreLineFixture(t)
+	ctx := context.Background()
+	err := f.beaconer.HandleBeacon(ctx, f.route(t, time.Now(), coreIATest, iaLineC), 4)
+	if err == nil || !strings.Contains(err.Error(), iaLineC.String()) {
+		t.Fatalf("error = %v, want the non-core named", err)
+	}
+	if got := f.store.Len(); got != 0 {
+		t.Errorf("store length = %d, want 0", got)
+	}
+
+	b := newBeaconFixture(t)
+	nonCore := beaconerOver(t, b, tableTopic(map[uint16]addr.IA{2: iaLineC}))
+	pcb, err := segment.NewPCB(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ia := range []addr.IA{coreIATest, iaLineC} {
+		opts := segment.EntryOptions{Next: iaLineC, EgressIfID: 7}
+		if i > 0 {
+			opts = segment.EntryOptions{Next: nodeIATest, IngressIfID: 8, EgressIfID: 2}
+		}
+		if err := pcb.AppendEntry(ctx, ia, opts, macFactory(), b.engines[ia]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nonCore.HandleBeacon(ctx, pcb, 2); err != nil {
+		t.Errorf("a non-core refused the route across a non-core: %v", err)
+	}
+}
+
+// TestUnnamedCoreSendsNothingTowardACore checks the rule for a node the TRC
+// does not name a core, a core configured to join among them: holding [A],
+// it sends the route to the non-core C alone, and nothing to the cores it
+// links to.
+func TestUnnamedCoreSendsNothingTowardACore(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	joining, err := NewBeaconer(BeaconerConfig{
+		IA:     nodeIATest,
+		Engine: f.engines[nodeIATest],
+		MACKey: []byte(testMACKey),
+		Store:  f.store,
+		DB:     f.pathDB,
+		Links:  f.links,
+		Policy: f.policy,
+		Sender: f.sender,
+		Core:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := joining.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
+		t.Fatal(err)
+	}
+	joining.propagateOnce(ctx)
+	joining.sends.Wait()
+	want := map[addr.IA][][]addr.IA{iaLineC: {{coreIATest, nodeIATest}}}
+	if diff := cmp.Diff(want, propagatedHops(t, f)); diff != "" {
+		t.Errorf("propagated (-want +got):\n%s", diff)
+	}
 }
 
 // TestRegisterOnceRegistersPerOrigin checks the registration's per-origin

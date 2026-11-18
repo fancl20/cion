@@ -451,7 +451,7 @@ func (d *flipPathDB) Insert(context.Context, *pathdb.Segment) (bool, error) {
 }
 
 func (d *flipPathDB) Get(_ context.Context, q pathdb.Query) ([]*pathdb.Segment, error) {
-	if q.Type != pathdb.SegmentTypeUp {
+	if q.Type != pathdb.SegmentTypeUnspecified && q.Type != pathdb.SegmentTypeUp {
 		return nil, nil
 	}
 	seg := d.fresh
@@ -459,7 +459,7 @@ func (d *flipPathDB) Get(_ context.Context, q pathdb.Query) ([]*pathdb.Segment, 
 		seg = d.stale
 		d.served = true
 	}
-	if !q.SrcIA.IsZero() && !q.SrcIA.Equal(seg.FirstIA()) {
+	if !q.SrcIA.IsZero() && !q.SrcIA.Equal(seg.FirstIA()) || !q.DstIA.IsZero() && !q.DstIA.Equal(seg.LastIA()) {
 		return nil, nil
 	}
 	return []*pathdb.Segment{seg}, nil

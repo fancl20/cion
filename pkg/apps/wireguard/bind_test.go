@@ -62,6 +62,9 @@ func (d *memDB) Get(_ context.Context, q pathdb.Query) ([]*pathdb.Segment, error
 		if !q.SrcIA.IsZero() && !q.SrcIA.Equal(seg.FirstIA()) {
 			continue
 		}
+		if !q.DstIA.IsZero() && !q.DstIA.Equal(seg.LastIA()) {
+			continue
+		}
 		segs = append(segs, seg)
 	}
 	return segs, nil
@@ -92,6 +95,10 @@ func upSegmentAt(t *testing.T, now time.Time, core, leaf addr.IA) *pathdb.Segmen
 	return &pathdb.Segment{Type: pathdb.SegmentTypeUp, PCB: pcb}
 }
 
+// meshIA is the ISD-AS of the mesh socket testMeshSocket builds, at which
+// the up segments its database serves end.
+var meshIA = addr.MustIAFrom(20, 1)
+
 // testMeshSocket builds a mesh socket over a provider of the database's
 // segments, returning the path requests the provider publishes. Its conn
 // submits to a throwaway internal link: the path library's socket without
@@ -104,13 +111,13 @@ func testMeshSocket(t *testing.T, db pathdb.DB) (*meshSocket, *bus.Topic[bus.Pat
 	}
 	t.Cleanup(func() { _ = internal.Close() })
 	requests := new(bus.Topic[bus.PathRequests])
-	provider := &scion.PathProvider{IA: addr.MustIAFrom(20, 1), DB: db, Requests: requests}
+	provider := &scion.PathProvider{IA: meshIA, DB: db, Requests: requests}
 	linkState := new(bus.Topic[bus.LinkState])
 	linkState.Publish(bus.NewLinkState(bus.Link{
 		Entry: links.Link{IfID: 1, NeighborIA: addr.MustIAFrom(20, 2)},
 	}))
 	conn, err := scion.NewConn(scion.ConnConfig{
-		IA:           addr.MustIAFrom(20, 1),
+		IA:           meshIA,
 		Bind:         "127.0.0.1:0",
 		InternalAddr: internal.LocalAddr().String(),
 		MACKey:       testMACKey,
@@ -139,8 +146,8 @@ func dataPacket() []byte {
 // the sends within LeaseEvaluation share one evaluation, and every datagram
 // counts.
 func TestMeshSocketRidesTheLease(t *testing.T) {
-	core, leaf := addr.MustIAFrom(20, 0xff0000000021), addr.MustIAFrom(20, 0xff0000000022)
-	counting := &countingDB{inner: &memDB{segs: []*pathdb.Segment{upSegmentAt(t, time.Now(), core, leaf)}}}
+	core := addr.MustIAFrom(20, 0xff0000000021)
+	counting := &countingDB{inner: &memDB{segs: []*pathdb.Segment{upSegmentAt(t, time.Now(), core, meshIA)}}}
 	socket, _ := testMeshSocket(t, counting)
 
 	peer := &meshEndpoint{addr: scion.Addr{
@@ -165,10 +172,9 @@ func TestMeshSocketRidesTheLease(t *testing.T) {
 // while a keepalive's read requests nothing.
 func TestMeshSocketUsesTheLeaseForData(t *testing.T) {
 	data, idle := addr.MustIAFrom(20, 0xff0000000031), addr.MustIAFrom(20, 0xff0000000033)
-	leaf := addr.MustIAFrom(20, 0xff0000000032)
 	socket, requests := testMeshSocket(t, &memDB{segs: []*pathdb.Segment{
-		upSegmentAt(t, time.Now(), data, leaf),
-		upSegmentAt(t, time.Now(), idle, leaf),
+		upSegmentAt(t, time.Now(), data, meshIA),
+		upSegmentAt(t, time.Now(), idle, meshIA),
 	}})
 	for _, send := range []struct {
 		ia  addr.IA

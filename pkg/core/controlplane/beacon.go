@@ -86,12 +86,14 @@ type SegmentSender interface {
 // authoritative alike — originate signed path-segment beacons on their links
 // and terminate core beacons into core segments, every node verifies the
 // accumulated signatures against the TRC before storing or propagating them,
-// propagation floods outward — pruning the interfaces toward the cores the
-// TRC names and toward the neighbors a beacon already crosses — and
-// non-cores terminate accepted beacons into registered segments. Link roles
-// are not configured: the interface a beacon arrives on is the node's parent
-// side, the interfaces beacons are propagated to are child sides, and a link
-// whose neighbor the TRC names as a core is a core link.
+// propagation floods outward — pruning the neighbors a beacon already
+// crosses, and on a node the TRC does not name a core the interfaces toward
+// the cores it names — and non-cores terminate accepted beacons into
+// registered segments. Link roles are not configured: the interface a beacon
+// arrives on is the node's parent side, the interfaces beacons are
+// propagated to are child sides, and a link between two cores the TRC names
+// is a core link, which carries core beacons both ways: a core stores no
+// beacon that crosses a non-core.
 type Beaconer struct {
 	ia           addr.IA
 	engine       *trust.Engine
@@ -122,11 +124,10 @@ type Beaconer struct {
 	// before it pinned the TRC, and the interface it arrived on — unverified
 	// until the pin, verified after: a fresh node receives beacons before it
 	// has pinned the TRC and may use their reversed path — extended with its
-	// own hop — as the route for its enrollment fetch, and a core tier,
-	// which stores no up segments, keeps riding it to its neighboring cores;
-	// never for storing, propagating, or registering. BootstrapCore names the
-	// freshest origin: a node not enrolled receives the founder's beacons
-	// alone.
+	// own hop — as the route for its enrollment fetch, and a core tier rides
+	// it to a core until a core segment composes a route there; never for
+	// storing, propagating, or registering. BootstrapCore names the freshest
+	// origin: a node not enrolled receives the founder's beacons alone.
 	bootstrapMtx     sync.Mutex
 	bootstraps       map[addr.IA]*segment.PCB
 	bootstrapIngress map[addr.IA]uint16
@@ -331,13 +332,14 @@ func (b *Beaconer) goSend(t sendTarget, rpcs func()) {
 // same entries before it propagated them — whatever routes the node holds to
 // the core. It refreshes the slots it holds with each verified beacon, so
 // their routes name the interfaces the link's two ends use now. A core opens
-// a slot for every core it hears, whatever its pin: the slot is its only
-// route to a core it links to. A non-core opens none after its pin: its
-// slots stay the origins it heard before, the founder's alone when its
-// neighbors sent it the founder's beacons alone. A pinned node stores no
-// beacon that arrived over a passive link and refuses it, so its sender
-// records no delivery, taking from it the bootstrap route alone: a core the
-// TRC names that has not enrolled yet locates the founder by it.
+// a slot for every core it hears, whatever its pin: the slot routes it to
+// that core until a core segment composes a route there. A non-core opens
+// none after its pin: its slots stay the origins it heard before, the
+// founder's alone when its neighbors sent it the founder's beacons alone. A
+// pinned node stores no beacon that arrived over a passive link and refuses
+// it, so its sender records no delivery, taking from it the bootstrap route
+// alone: a core the TRC names that has not enrolled yet locates the founder
+// by it.
 func (b *Beaconer) HandleBeacon(
 	ctx context.Context,
 	pcb *segment.PCB,
@@ -400,15 +402,15 @@ func (b *Beaconer) HandleRegistration(
 
 // BootstrapRoute returns the reversed data-plane path of the freshest beacon
 // originating at dst, extended with the node's own unsigned hop — the route
-// of a node that has not verified any up segment to that core: a fresh
-// node's enrollment fetch and the trust fetches around it ride it, all
-// protected by the WebPKI-authenticated channel, and a core tier, which
-// stores no up segments, keeps riding it to its neighboring cores. It is
-// never stored, propagated, or registered, serves only its originating
-// core, and verified up segments take over the moment one exists. A beacon
-// whose arrival interface the link table no longer holds serves none: the
-// data plane carries no such interface, and a beacon over the link's new
-// interface takes over once one arrives.
+// of a node that has not verified any segment ending at it to that core: a
+// fresh node's enrollment fetch and the trust fetches around it ride it, all
+// protected by the WebPKI-authenticated channel, and a core tier rides it to
+// a core it heard until a core segment composes a route there. It is never
+// stored, propagated, or registered, serves only its originating core, and
+// verified segments take over the moment one exists. A beacon whose arrival
+// interface the link table no longer holds serves none: the data plane
+// carries no such interface, and a beacon over the link's new interface
+// takes over once one arrives.
 func (b *Beaconer) BootstrapRoute(dst addr.IA) *spath.Decoded {
 	b.bootstrapMtx.Lock()
 	defer b.bootstrapMtx.Unlock()
@@ -485,9 +487,9 @@ func (b *Beaconer) BootstrapNeighbor(origin addr.IA) addr.IA {
 
 // checkBeacon applies the structural reception checks of Section 2.3.1: PCB
 // validity in time, loop prevention, the identity-to-link binding of the
-// arrival interface, and entry continuity. Under emergent link roles
-// the arrival interface is by definition the parent side, so no link-type
-// check exists to apply.
+// arrival interface, and entry continuity, beside a core's own: a route of
+// cores alone. Under emergent link roles the arrival interface is by
+// definition the parent side, so no link-type check exists to apply.
 func (b *Beaconer) checkBeacon(pcb *segment.PCB, ingress uint16) error {
 	if len(pcb.Entries) == 0 {
 		return serrors.New("beacon without AS entries")
@@ -511,6 +513,18 @@ func (b *Beaconer) checkBeacon(pcb *segment.PCB, ingress uint16) error {
 	if cores != nil && !cores[pcb.FirstIA()] {
 		return serrors.New("beacon does not originate at a core the TRC names",
 			"origin", pcb.FirstIA())
+	}
+	// A core's routes cross cores alone: no non-core sends a beacon toward a
+	// core, so one that crosses a non-core comes from a sender that broke
+	// the rule, and a core would forward it to the cores and terminate it
+	// into core segments whose paths turn down and up again.
+	if cores[b.ia] {
+		for _, e := range pcb.Entries {
+			if !cores[e.IA] {
+				return serrors.New("beacon to a core crosses an AS the TRC does not name a core",
+					"isd_as", e.IA)
+			}
+		}
 	}
 	neighbor, ok := b.links.Latest().Table()[ingress]
 	if !ok {
@@ -719,14 +733,16 @@ func forget[V any](mtx *sync.Mutex, records map[linkKey]V, kept map[linkKey]bool
 // propagateOnce sends each neighbor the routes of its set the link has not
 // delivered, and those whose origination is fresher than the one it
 // delivered, each route extended with this AS's signed entry, on every
-// external interface except interfaces whose neighbor the TRC names as a
-// core — beacons never travel toward a core (Section 2.3.5). A neighbor's set
-// is the policy's answer among the qualifying routes that do not cross it,
-// which it would discard as a loop (Section 2.3.1): the neighbor a route
-// arrived from, and on links between non-cores, which carry beacons both
-// ways, any neighbor it passed on its way here. A neighbor that has not
-// enrolled is offered the founder's routes alone, and a probe that records
-// its enrollment once it has; a passive link carries beacons only to such a
+// external interface except, on a node the TRC does not name a core, the
+// interfaces whose neighbor the TRC names as a core: a non-core sends
+// nothing toward a core, while a core sends the cores it links to its routes
+// as it sends any neighbor (Section 2.3.5), every one a chain of cores. A
+// neighbor's set is the policy's answer among the qualifying routes that do
+// not cross it, which it would discard as a loop (Section 2.3.1): the
+// neighbor a route arrived from, and on links that carry beacons both ways,
+// any neighbor it passed on its way here. A neighbor that has not enrolled
+// is offered the founder's routes alone, and a probe that records its
+// enrollment once it has; a passive link carries beacons only to such a
 // neighbor, which bootstraps over them. A link records each route it sends
 // toward a neighbor that has enrolled, the one receiver that stores what it
 // is sent, and keeps the records of its set's routes alone. A pass that skips
@@ -759,7 +775,7 @@ func (b *Beaconer) propagateOnce(ctx context.Context) {
 		if neighborIA.IsZero() {
 			continue // a link whose neighbor establishment has not named
 		}
-		if cores[neighborIA] {
+		if cores[neighborIA] && !cores[b.ia] {
 			continue
 		}
 		if !state.Up(egress) {
