@@ -46,7 +46,8 @@ const bfdVersion = 1
 // messages, and the echoes keep the session up; once they stop for an
 // interval, it clears the bit, and its peer answers the Poll sequence and
 // resumes them. A change of the bit runs a Poll sequence, and a Poll from the
-// peer is answered at once with the Final bit. The session doubles as the
+// peer is answered at once with the Final bit; each switch of the bit is
+// logged beside why. The session doubles as the
 // link's verdict: up while the session is Up, which the three-way handshake
 // reaches, and down once it leaves Up, on silence past the detection time or
 // on the peer's signaled Down — so a loss in either direction downs both
@@ -142,6 +143,14 @@ func (s *BFDSession) IfID() uint16 { return s.ifID }
 // IsUp returns the session's verdict — the flag behind the data plane's
 // egress check.
 func (s *BFDSession) IsUp() bool { return s.up.Load() }
+
+// Demand reports whether the session set the Demand bit: load lost its
+// peer's control messages, and the link's echoes keep the session up.
+func (s *BFDSession) Demand() bool {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return s.demand
+}
 
 // Transmitted returns the count of control packets the session has sent —
 // the stream keeps leaving on the link's own socket, down verdict included.
@@ -308,14 +317,16 @@ func (s *BFDSession) tick(echoAt time.Time) {
 		now.Sub(last) >= detection {
 		if s.localState == layers.BFDStateUp && s.remoteState == layers.BFDStateUp &&
 			now.Sub(echoAt) < s.interval {
-			s.demand, s.polling = true, true
+			s.setDemand(true, "no control message within the detection time, an echo within the interval")
+			s.polling = true
 		} else {
 			s.localState = layers.BFDStateDown
 			s.diagnostic = layers.BFDDiagnosticTimeExpired
 		}
 	}
 	if s.demand && now.Sub(echoAt) >= s.interval {
-		s.demand, s.polling = false, true
+		s.setDemand(false, "no echo within the interval")
+		s.polling = true
 	}
 	s.settle()
 	s.refresh(now)
@@ -332,8 +343,23 @@ func (s *BFDSession) tick(echoAt time.Time) {
 // the mutex held.
 func (s *BFDSession) settle() {
 	if s.localState != layers.BFDStateUp || s.remoteState != layers.BFDStateUp {
-		s.demand, s.polling = false, false
+		s.setDemand(false, "the session or its peer left Up")
+		s.polling = false
 	}
+}
+
+// setDemand sets the Demand bit, logging each switch beside why. Must be
+// called with the mutex held.
+func (s *BFDSession) setDemand(on bool, why string) {
+	if s.demand == on {
+		return
+	}
+	s.demand = on
+	msg := "Link left demand mode"
+	if on {
+		msg = "Link entered demand mode"
+	}
+	slog.Info(msg, "interface", s.ifID, "neighbor", s.neighborIA, "why", why)
 }
 
 // transmit sends one control packet on the link's writer, the Final bit set

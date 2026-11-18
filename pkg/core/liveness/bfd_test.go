@@ -573,9 +573,9 @@ func TestBFDLeavesDemandMode(t *testing.T) {
 						s.ReceiveMessage(peerUp(s, true, false, false))
 						s.tick(echo)
 					}
-					if !s.IsUp() || s.demandOf() {
+					if !s.IsUp() || s.Demand() {
 						t.Fatalf("answered: up = %v, Demand bit = %v, want up in asynchronous mode",
-							s.IsUp(), s.demandOf())
+							s.IsUp(), s.Demand())
 					}
 					return
 				}
@@ -660,8 +660,8 @@ func TestBFDSessionPairDemand(t *testing.T) {
 			if a.IsUp() != up || b.IsUp() != up {
 				t.Fatalf("%s: verdicts %v/%v, want both %v", what, a.IsUp(), b.IsUp(), up)
 			}
-			if a.demandOf() != aDemand || b.demandOf() != bDemand {
-				t.Fatalf("%s: Demand bits %v/%v, want %v/%v", what, a.demandOf(), b.demandOf(),
+			if a.Demand() != aDemand || b.Demand() != bDemand {
+				t.Fatalf("%s: Demand bits %v/%v, want %v/%v", what, a.Demand(), b.Demand(),
 					aDemand, bDemand)
 			}
 		}
@@ -747,13 +747,6 @@ func (s *BFDSession) localStateOf() layers.BFDState {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	return s.localState
-}
-
-// demandOf reads the session's Demand bit for the assertions.
-func (s *BFDSession) demandOf() bool {
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-	return s.demand
 }
 
 // diagnosticOf reads the session's diagnostic for the assertions.
