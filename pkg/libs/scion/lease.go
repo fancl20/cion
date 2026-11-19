@@ -2,6 +2,7 @@ package scion
 
 import (
 	"context"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -34,6 +35,12 @@ const (
 	// random, before it leaves for the fastest healthy path that is not
 	// hot, so the leases crossing one hot node leave it over time.
 	LeaseHotHold = 10 * time.Second
+	// LeaseHotBar is how long a path a lease left for running hot reads hot
+	// to that lease: ReadingSpan, the horizon in which a link change plays
+	// out in every node's segments, so a link the load buys serves before
+	// the lease retakes the path. The path cools as its leases leave it, so
+	// a lease that took it back at once would heat it again.
+	LeaseHotBar = ReadingSpan
 	// leasesRequester names the leases' entries among the path requests.
 	leasesRequester = "leases"
 )
@@ -109,6 +116,9 @@ type Lease struct {
 	// reads cool.
 	hotSince time.Time
 	hotHold  time.Duration
+	// barred holds when each path the lease left for running hot stops
+	// reading hot to it.
+	barred map[bus.PathID]time.Time
 }
 
 // Lease returns the destination's lease, the one every caller shares. Once a
@@ -219,13 +229,23 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		expiring = expiring || late && prev != nil && prev.ID != "" && c.ID == prev.ID
 		return late
 	})
-	if l.cur != nil && l.cur.ID != "" && l.p.Arrivals != nil {
-		if arrived, marked := l.p.Arrivals(l.dst, now); hotShare(marked, arrived) {
-			for i := range candidates {
-				if candidates[i].ID == l.cur.ID {
-					candidates[i].Hot = true
-				}
-			}
+	var curID bus.PathID
+	if l.cur != nil {
+		curID = l.cur.ID
+	}
+	// The leased path reads hot while its source's rate holds the traffic
+	// back, whatever its probes' marks say: the rate the marks set holds a
+	// queue's marks at its own level, however far the load overflows the
+	// path. A path the lease left for running hot reads hot until its bar
+	// lapses.
+	held := curID != "" && l.p.Holds != nil && l.p.Holds(l.dst, now)
+	maps.DeleteFunc(l.barred, func(_ bus.PathID, until time.Time) bool { return !now.Before(until) })
+	for i := range candidates {
+		switch c := &candidates[i]; {
+		case curID != "" && c.ID == curID:
+			c.Hot = held
+		case !l.barred[c.ID].IsZero():
+			c.Hot = true
 		}
 	}
 	best := bestOf(candidates)
@@ -277,6 +297,10 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		if now.Sub(l.hotSince) < l.hotHold {
 			break
 		}
+		if l.barred == nil {
+			l.barred = make(map[bus.PathID]time.Time)
+		}
+		l.barred[cur.ID] = now.Add(LeaseHotBar)
 		l.cur, l.hotSince = best, time.Time{}
 		l.record(prev, whyHot, 0, nil, now)
 	case best.ID != cur.ID && best.Health == HealthHealthy && cheaper(best, cur):
@@ -313,12 +337,19 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 	return nil
 }
 
-// record appends to the provider's journal of changes the record of the
-// lease's move from prev to its path, why, the line, and the estimates it
-// weighed; nothing when its path is prev's.
+// record takes the lease's move from prev to its path, why, the line, and the
+// estimates it weighed; nothing when its path is prev's. A move from a path
+// restarts the destination's rate, which was learned on the path the traffic
+// left, and the move's record joins the provider's journal of changes.
 func (l *Lease) record(prev *Candidate, why string, line time.Duration, weighed []evidence.Weighed, now time.Time) {
 	from, to := leaseName(prev), leaseName(l.cur)
-	if l.p.Changes == nil || from == to {
+	if from == to {
+		return
+	}
+	if prev != nil && l.p.Restart != nil {
+		l.p.Restart(l.dst, now)
+	}
+	if l.p.Changes == nil {
 		return
 	}
 	l.p.Changes.Append(evidence.Record{At: now, Change: LeaseMoved, Subject: l.dst.String(), From: from, To: to,

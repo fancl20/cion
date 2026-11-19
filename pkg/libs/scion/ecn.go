@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
+
+	"github.com/fancl20/cion/pkg/libs/evidence"
 )
 
 // The ECN codepoints of the traffic class's low two bits.
@@ -42,9 +44,17 @@ const (
 	// rateUnset is how long a set rate goes neither cut nor climbed before
 	// it unsets: the marks stopped, or the traffic did.
 	rateUnset = 30 * time.Second
-	// arrivalBucket is how finely a destination's arrivals count, over the
-	// hotSpan a path's marks read.
-	arrivalBucket = hotSpan / 3
+	// heldSpan is how far back a destination's writes count toward the
+	// traffic its rate holds back: two of the prober's five-second
+	// heartbeats, so the span holds an answer and the drops its cut brings.
+	// heldLine is the share of those writes dropped over which the rate
+	// holds the traffic back, with hotConfidence: above the loss a transport
+	// that ignores loss keeps by itself, as BBR's first version keeps it
+	// under a fifth before it reads it as a policer's.
+	heldSpan = 10 * time.Second
+	heldLine = 0.25
+	// heldTicks is how many closed ticks heldSpan reaches back.
+	heldTicks = int(heldSpan / rateTick)
 )
 
 // ECN is the node's destination rates: one state, which every socket the
@@ -53,8 +63,7 @@ const (
 // answer to one of the node's echoes there comes back marked, which paces
 // those sockets' writes there. The writes and the answers move it; each
 // first closes the destination's ticks that ended, as a library runs no
-// loop. It also counts what each destination sends those sockets, and how
-// much of it comes marked.
+// loop. It also counts the writes to each destination its rate dropped.
 type ECN struct {
 	mtx   sync.Mutex
 	dests map[addr.IA]*destRate
@@ -62,9 +71,6 @@ type ECN struct {
 
 // destRate is one destination's counts and rate.
 type destRate struct {
-	// arrivals counts what the destination sent, by arrivalBucket, oldest
-	// first, within hotSpan.
-	arrivals []arrivals
 	// tickBytes is what the current tick sent, in bytes; bytes holds what
 	// each of the last rateTicks closed ticks sent; peaks holds the most
 	// bytes any second ending in each of the last rateBase seconds sent;
@@ -75,24 +81,22 @@ type destRate struct {
 	peaks     [rateBase]uint64
 	ticks     int
 	tickEnd   time.Time
+	// tickWritten and tickDropped count the writes the current tick was
+	// offered and those its rate dropped; written and dropped hold each of
+	// the last heldTicks closed ticks' counts.
+	tickWritten, tickDropped int
+	written, dropped         [heldTicks]int
 	// rate is the rate in bits per second, zero while unset; alpha is the
 	// average share of marked answers; climbing reports whether the last
-	// answer came back clean; cut is when the rate was last cut, and moved
-	// when it was last cut or climbed; free is when the writes so far fit
-	// the rate by.
+	// answer came back clean; cut is when the rate was last cut or
+	// restarted, and moved when it was last cut or climbed; free is when the
+	// writes so far fit the rate by.
 	rate     float64
 	alpha    float64
 	climbing bool
 	cut      time.Time
 	moved    time.Time
 	free     time.Time
-}
-
-// arrivals is what a destination sent within the arrivalBucket starting at
-// start: its datagrams, and those that came marked.
-type arrivals struct {
-	start           time.Time
-	arrived, marked int
 }
 
 // NewECN returns the state of a node that has sent nothing.
@@ -111,19 +115,22 @@ func (c *Conn) Answer(dst addr.IA, marked bool, sent time.Time) {
 
 // admit takes a write of size bytes to dst at now, once dst's ticks that
 // ended are closed, reporting false where a rate is set and the write's turn
-// lies more than rateHold ahead: the write is dropped, never queued. A write
-// it takes counts in dst's current tick.
+// lies more than rateHold ahead: the write is dropped, never queued. Every
+// write counts in dst's current tick, and so does every drop; a write it
+// takes counts its bytes there too.
 func (e *ECN) admit(dst addr.IA, size int, now time.Time) bool {
 	e.mtx.Lock()
 	defer e.mtx.Unlock()
 	d := e.dest(dst)
 	d.advance(dst, now)
+	d.tickWritten++
 	if d.rate != 0 {
 		turn := d.free
 		if turn.Before(now) {
 			turn = now
 		}
 		if turn.Sub(now) > rateHold {
+			d.tickDropped++
 			return false
 		}
 		d.free = turn.Add(time.Duration(float64(size*8) * float64(time.Second) / d.rate))
@@ -171,38 +178,43 @@ func (e *ECN) answer(dst addr.IA, marked bool, sent, now time.Time) {
 	d.cut, d.moved = now, now
 }
 
-// arrived counts a datagram src sent the node's sockets at now, marked or
-// not.
-func (e *ECN) arrived(src addr.IA, marked bool, now time.Time) {
-	e.mtx.Lock()
-	defer e.mtx.Unlock()
-	d := e.dest(src)
-	d.trimArrivals(now)
-	start := now.Truncate(arrivalBucket)
-	if n := len(d.arrivals); n == 0 || !d.arrivals[n-1].start.Equal(start) {
-		d.arrivals = append(d.arrivals, arrivals{start: start})
-	}
-	last := &d.arrivals[len(d.arrivals)-1]
-	last.arrived++
-	if marked {
-		last.marked++
-	}
-}
-
-// Arrivals returns how many datagrams dst sent the node's sockets other
-// than control ones within hotSpan of now, and how many of them came marked.
-func (e *ECN) Arrivals(dst addr.IA, now time.Time) (arrived, marked int) {
+// Holds reports whether dst's rate holds the node's traffic there back: it
+// dropped more than heldLine of the writes to dst within the current tick and
+// the heldTicks before it, with hotConfidence.
+func (e *ECN) Holds(dst addr.IA, now time.Time) bool {
 	e.mtx.Lock()
 	defer e.mtx.Unlock()
 	d := e.dests[dst]
 	if d == nil {
-		return 0, 0
+		return false
 	}
-	d.trimArrivals(now)
-	for _, a := range d.arrivals {
-		arrived, marked = arrived+a.arrived, marked+a.marked
+	d.advance(dst, now)
+	written, dropped := d.tickWritten, d.tickDropped
+	for i := range heldTicks {
+		written, dropped = written+d.written[i], dropped+d.dropped[i]
 	}
-	return arrived, marked
+	kept := evidence.Proportion{Answered: written - dropped, Sent: written, Confidence: hotConfidence}
+	return kept.Under(1-heldLine) == evidence.Better
+}
+
+// Restart unsets dst's rate, forgets its writes, and takes no answer to a
+// request sent before now as a cut, keeping the average share of marked
+// answers: the rate was learned on a path the traffic left, and a loaded new
+// path cuts at once.
+func (e *ECN) Restart(dst addr.IA, now time.Time) {
+	e.mtx.Lock()
+	defer e.mtx.Unlock()
+	d := e.dests[dst]
+	if d == nil {
+		return
+	}
+	if d.rate != 0 {
+		slog.Info("Stopped pacing the traffic to a node as its path changed", "destination", dst,
+			"rate", int64(d.rate))
+	}
+	d.rate, d.free, d.cut = 0, time.Time{}, now
+	d.tickWritten, d.tickDropped = 0, 0
+	d.written, d.dropped = [heldTicks]int{}, [heldTicks]int{}
 }
 
 // dest returns dst's state, adding a fresh one, whose average share of
@@ -239,23 +251,15 @@ func (d *destRate) advance(dst addr.IA, now time.Time) {
 	}
 }
 
-// trimArrivals drops the destination's arrivals that counted from hotSpan
-// or more before now.
-func (d *destRate) trimArrivals(now time.Time) {
-	i := 0
-	for i < len(d.arrivals) && now.Sub(d.arrivals[i].start) >= hotSpan {
-		i++
-	}
-	d.arrivals = slices.Delete(d.arrivals, 0, i)
-}
-
 // closeTick closes the tick that ended at end: its bytes join the last
-// second and the peaks, and, after a clean answer, a set rate climbs by
-// rateClimb, to at most twice the base, or rateFloor where twice the base
-// lies under it.
+// second and the peaks, its writes and drops the last heldTicks, and, after a
+// clean answer, a set rate climbs by rateClimb, to at most twice the base, or
+// rateFloor where twice the base lies under it.
 func (d *destRate) closeTick(end time.Time) {
 	d.bytes[d.ticks%rateTicks] = d.tickBytes
 	d.tickBytes = 0
+	d.written[d.ticks%heldTicks], d.dropped[d.ticks%heldTicks] = d.tickWritten, d.tickDropped
+	d.tickWritten, d.tickDropped = 0, 0
 	var second uint64
 	for _, b := range d.bytes {
 		second += b

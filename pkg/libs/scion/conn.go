@@ -274,13 +274,10 @@ func (c *Conn) ReadFrom(b []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, nil, err
 		}
-		payload, from, marked, err := parseDatagramPacket(buf[:n])
+		payload, from, err := parseDatagramPacket(buf[:n])
 		if err != nil {
 			c.recordInterfaceDown(buf[:n])
 			continue
-		}
-		if c.ecn != nil && !c.control {
-			c.ecn.arrived(from.IA, marked, time.Now())
 		}
 		if len(payload) > len(b) {
 			payload = payload[:len(b)]
@@ -456,24 +453,24 @@ func serializeUDP(scn *slayers.SCION, srcPort, dstPort uint16, payload []byte) (
 // received SCION packet. A one-hop arrival records the interface it arrived
 // on, so replies take a fresh one-hop path over that link; a full SCION path
 // is reversed for the reply, generalizing the one-hop case.
-func parseDatagramPacket(raw []byte) ([]byte, *Addr, bool, error) {
+func parseDatagramPacket(raw []byte) ([]byte, *Addr, error) {
 	pkt := gopacket.NewPacket(raw, slayers.LayerTypeSCION, gopacket.NoCopy)
 	scnL := pkt.Layer(slayers.LayerTypeSCION)
 	if scnL == nil {
-		return nil, nil, false, errors.New("no SCION layer")
+		return nil, nil, errors.New("no SCION layer")
 	}
 	scn := scnL.(*slayers.SCION)
 	udpL := pkt.Layer(slayers.LayerTypeSCIONUDP)
 	if udpL == nil {
-		return nil, nil, false, errors.New("no UDP layer")
+		return nil, nil, errors.New("no UDP layer")
 	}
 	udp := udpL.(*slayers.UDP)
 	from, err := peerAddr(scn)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	from.Addr = netip.AddrPortFrom(from.Addr.Addr(), udp.SrcPort)
-	return udp.LayerPayload(), from, scn.TrafficClass&ecnMask == ecnCE, nil
+	return udp.LayerPayload(), from, nil
 }
 
 // peerAddr derives the reply route from a received packet's SCION layer: the

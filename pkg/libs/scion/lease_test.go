@@ -968,15 +968,59 @@ func marked(at time.Time, n int, rtt time.Duration) bus.PathRecord {
 	return r
 }
 
-// TestLeaseLeavesAHotPath checks a lease on a hot path: it stays while every
-// path is hot; once a path that is not hot serves, it leaves for it within
-// LeaseHotHold, slower though that path is; it takes no hot path back,
-// however cheaper; and once the path cools, it returns to it by the band as
-// it takes any cheaper path.
-func TestLeaseLeavesAHotPath(t *testing.T) {
+// heldFixture is a measured fixture whose provider reads its source's held
+// traffic from a switch the test sets, and counts the restarts of its
+// destination's rate.
+type heldFixture struct {
+	measuredFixture
+	mu       sync.Mutex
+	held     bool
+	restarts int
+}
+
+// newHeldFixture returns a held fixture whose traffic is not held back.
+func newHeldFixture(t *testing.T) *heldFixture {
+	f := &heldFixture{measuredFixture: newMeasuredFixture(t, time.Minute)}
+	f.p.Holds = func(dst addr.IA, _ time.Time) bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.held && dst.Equal(iaDest)
+	}
+	f.p.Restart = func(dst addr.IA, _ time.Time) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if dst.Equal(iaDest) {
+			f.restarts++
+		}
+	}
+	return f
+}
+
+// hold sets whether the source's rate holds the traffic back.
+func (f *heldFixture) hold(held bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.held = held
+}
+
+// restarted returns how many times the destination's rate restarted.
+func (f *heldFixture) restarted() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.restarts
+}
+
+// TestLeaseLeavesAPathItsTrafficOverflows checks a lease whose source's rate
+// holds its traffic back, its path's probes answered clean: it stays while
+// every other path is hot; once a path that is not hot serves, it leaves for
+// it within LeaseHotHold, slower though that path is, and restarts the
+// destination's rate; it takes the path it left back for no price within
+// LeaseHotBar, cool though that path reads; and once the bar lapses, it
+// returns to it by the band as it takes any cheaper path.
+func TestLeaseLeavesAPathItsTrafficOverflows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ms := time.Millisecond
-		f := newMeasuredFixture(t, time.Minute)
+		f := newHeldFixture(t)
 		lease := f.p.Lease(iaDest)
 		f.measure(map[*Candidate]bus.PathRecord{
 			&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
@@ -986,21 +1030,22 @@ func TestLeaseLeavesAHotPath(t *testing.T) {
 			t.Fatalf("the first read leased %q, want the cheaper %q", got, f.viaMid.ID)
 		}
 
+		f.hold(true)
 		for range 2 * LeaseHotHold / LeaseEvaluation {
 			f.measure(map[*Candidate]bus.PathRecord{
-				&f.viaMid: marked(time.Now(), ReadingSamples, 5*ms),
+				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
 				&f.direct: marked(time.Now(), ReadingSamples, 50*ms),
 			})
 			time.Sleep(LeaseEvaluation)
 			if got := leased(t, lease).ID; got != f.viaMid.ID {
-				t.Fatalf("with every path hot the lease moved to %q", got)
+				t.Fatalf("with every other path hot the lease moved to %q", got)
 			}
 		}
 
 		left := false
 		for range LeaseHotHold/LeaseEvaluation + 1 {
 			f.measure(map[*Candidate]bus.PathRecord{
-				&f.viaMid: marked(time.Now(), ReadingSamples, 5*ms),
+				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
 				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
 			})
 			time.Sleep(LeaseEvaluation)
@@ -1010,22 +1055,26 @@ func TestLeaseLeavesAHotPath(t *testing.T) {
 			}
 		}
 		if !left {
-			t.Fatalf("the lease stayed on the hot path %v past its hold", LeaseHotHold)
+			t.Fatalf("the lease stayed on the path its traffic overflows %v past its hold", LeaseHotHold)
+		}
+		if got := f.restarted(); got != 1 {
+			t.Errorf("the move restarted the destination's rate %d times, want once", got)
 		}
 
-		for range 3 * LeaseSwitchHold / LeaseEvaluation {
+		f.hold(false)
+		for range (LeaseHotBar - LeaseEvaluation) / LeaseEvaluation {
 			f.measure(map[*Candidate]bus.PathRecord{
-				&f.viaMid: marked(time.Now(), ReadingSamples, 5*ms),
+				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
 				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
 			})
 			time.Sleep(LeaseEvaluation)
 			if got := leased(t, lease).ID; got != f.direct.ID {
-				t.Fatalf("the cheaper hot path took the lease back to %q", got)
+				t.Fatalf("the path the lease left took it back to %q within the bar", got)
 			}
 		}
 
 		returned := false
-		for range 2*LeaseSwitchHold/LeaseEvaluation + 1 {
+		for range 2*LeaseSwitchHold/LeaseEvaluation + 2 {
 			f.measure(map[*Candidate]bus.PathRecord{
 				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
 				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
@@ -1037,65 +1086,42 @@ func TestLeaseLeavesAHotPath(t *testing.T) {
 			}
 		}
 		if !returned {
-			t.Error("the cheaper path cooled, but the lease never returned to it")
+			t.Fatal("the bar lapsed, but the lease never returned to the cheaper path")
+		}
+		if got := f.restarted(); got != 2 {
+			t.Errorf("two moves restarted the destination's rate %d times, want twice", got)
 		}
 	})
 }
 
-// TestLeaseLeavesAPathItsArrivalsMark checks a lease whose destination's
-// datagrams come back marked: the path it holds reads hot, so it leaves for
-// the fastest healthy path that is not hot within LeaseHotHold, though its
-// probes' answers come back unmarked; marks on fewer than half of them move
-// nothing.
-func TestLeaseLeavesAPathItsArrivalsMark(t *testing.T) {
+// TestLeaseKeepsAPathItsTrafficFits checks a lease whose path's probes come
+// back marked while its source's rate holds nothing back: it keeps the path,
+// though a path that is not hot serves, for the marks hold a held queue's
+// share at their own level, and the held traffic alone moves the lease.
+func TestLeaseKeepsAPathItsTrafficFits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ms := time.Millisecond
-		f := newMeasuredFixture(t, time.Minute)
-		var mu sync.Mutex
-		arrived, marked := 0, 0
-		f.p.Arrivals = func(addr.IA, time.Time) (int, int) {
-			mu.Lock()
-			defer mu.Unlock()
-			return arrived, marked
-		}
-		set := func(a, m int) {
-			mu.Lock()
-			defer mu.Unlock()
-			arrived, marked = a, m
-		}
+		f := newHeldFixture(t)
 		lease := f.p.Lease(iaDest)
-		measure := func() {
-			f.measure(map[*Candidate]bus.PathRecord{
-				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
-				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
-			})
-		}
-		measure()
+		f.measure(map[*Candidate]bus.PathRecord{
+			&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
+			&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
+		})
 		if got := leased(t, lease).ID; got != f.viaMid.ID {
 			t.Fatalf("the first read leased %q, want the cheaper %q", got, f.viaMid.ID)
 		}
-
-		set(100, 40)
 		for range 2 * LeaseHotHold / LeaseEvaluation {
-			measure()
+			f.measure(map[*Candidate]bus.PathRecord{
+				&f.viaMid: marked(time.Now(), ReadingSamples, 5*ms),
+				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
+			})
 			time.Sleep(LeaseEvaluation)
 			if got := leased(t, lease).ID; got != f.viaMid.ID {
-				t.Fatalf("marks on fewer than half the arrivals moved the lease to %q", got)
+				t.Fatalf("marks on the leased path moved the lease to %q, its traffic held back none", got)
 			}
 		}
-
-		set(100, 80)
-		left := false
-		for range LeaseHotHold/LeaseEvaluation + 1 {
-			measure()
-			time.Sleep(LeaseEvaluation)
-			if leased(t, lease).ID == f.direct.ID {
-				left = true
-				break
-			}
-		}
-		if !left {
-			t.Errorf("the lease stayed on the path its arrivals mark %v past its hold", LeaseHotHold)
+		if got := f.restarted(); got != 0 {
+			t.Errorf("a lease that kept its path restarted the destination's rate %d times", got)
 		}
 	})
 }

@@ -62,12 +62,13 @@ type PathProvider struct {
 	// its last value while the node's link the path's record leaves by was
 	// throttled within ReadingSpan. A nil topic throttles nothing.
 	Throttles *bus.Topic[bus.LinkThrottles]
-	// Arrivals returns how many datagrams a destination sent the node's
-	// sockets within hotSpan of now, and how many came marked: a lease
-	// counts the path it holds hot where they came marked more than half the
-	// time, with hotConfidence, for what answers a flow returns by the
-	// reverse of its path. Nil counts nothing.
-	Arrivals func(dst addr.IA, now time.Time) (arrived, marked int)
+	// Holds reports whether a destination's rate holds the node's traffic
+	// there back: a lease reads the path it holds hot while it does. Nil
+	// holds nothing back.
+	Holds func(dst addr.IA, now time.Time) bool
+	// Restart has a destination's rate start over as a lease's path there
+	// changes at now. Nil restarts nothing.
+	Restart func(dst addr.IA, now time.Time)
 	// Requests is the node's path requests topic, on which each pick and
 	// each lease update the paths their destination needs measured. A nil
 	// topic requests nothing.
@@ -304,7 +305,9 @@ type Candidate struct {
 	// Hot reports whether its probes' answers within hotSpan came back
 	// marked more than half the time, with hotConfidence: a node on its way
 	// holds back traffic on a congested link. The picks rank it after the
-	// paths of its tier that are not hot.
+	// paths of its tier that are not hot. A lease reads the path it holds
+	// hot by its source's held traffic instead, and a path it left for
+	// running hot as hot until its bar lapses.
 	Hot bool
 	// Retry is when an ejected path is due its half-open probe; zero for
 	// the others.

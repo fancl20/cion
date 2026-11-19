@@ -178,3 +178,47 @@ first read.
     *   `TestBenchHubLoaded`: delivery, delay, moves, and links;
     *   `TestBenchHubRateFalls`: the same across its three phases.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:**
+    *   [ecn.go](/pkg/libs/scion/ecn.go): the held traffic and the restart.
+    *   [lease.go](/pkg/libs/scion/lease.go): the leased path's heat, the
+        bar, and the restart in `record`.
+    *   [provider.go](/pkg/libs/scion/provider.go): the hooks, wired in
+        [controlplane.go](/internal/services/controlplane.go).
+    *   [conn.go](/pkg/libs/scion/conn.go): the read path.
+    *   The tests, in [ecn_test.go](/pkg/libs/scion/ecn_test.go) and
+        [lease_test.go](/pkg/libs/scion/lease_test.go).
+    *   The architecture overview's load section follows.
+*   **Mutations:** 17 of 17 killed. `Holds` reading the current tick took a
+    test of its own: a burst the rate drops counts before its tick closes.
+*   **The hub benchmarks,** against `0e3d41d`, the two builds' runs
+    interleaved:
+    *   **Steady load,** 20 runs each.
+        *   Transit delivered 0.926 to 0.970, a mean of 0.945, against 0.524
+            to 0.911, a mean of 0.772, with seven of today's runs under 0.7.
+        *   The hub's own flow delivered 0.958, against 0.883.
+        *   Transit's median one-way delay was 21.5 ms against 46.5, and the
+            own flow's 13.6 against 57.3.
+        *   The uplink's mean wait was 30.0 ms against 57.9, and it dropped
+            0.63% of its packets against 0.65%.
+        *   Leases moved 11.9 times a run against 9.3, and the link policy
+            promoted 6.7 links against 9.6.
+    *   **After the load,** leases moved 0.35 times a run against 2.5. The
+        network kept 14.2 links against 17.4: 3.4 passive links the load
+        had proposed closed unconfirmed, against 0.2.
+    *   **The falling rate,** 8 runs each.
+        *   Once the uplink's rate fell, transit delivered 0.964 against
+            0.934, and the own flow 0.961 against 0.933.
+        *   The uplink waited 27.7 ms against 42.5, and dropped 0.94% of its
+            packets against 1.16%.
+        *   Leases moved 4.4 times a run against 5.9.
+        *   Before the fall and after the rate was restored, both builds
+            delivered everything.
+*   **The pipeline passed,** except for `TestStrandedRevivalConfirms` and
+    `TestJoinDialRetiresRedundantEntry`
+    ([provider_test.go](/pkg/modules/topology/impl/measured/provider_test.go)).
+    They fail on `0e3d41d` too: both dial from 127.0.0.1:40021, which
+    another process on the host held. With the two skipped, their package
+    passed twice under the race detector.

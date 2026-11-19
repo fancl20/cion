@@ -98,8 +98,9 @@ run no loops of their own and hold no policy.
     ([ADR-0035](/docs/adrs/0035-choose-paths-by-measured-health.md)). Its
     sockets send every packet ECN-capable and pace each destination's traffic
     on the marks the probes' replies bring back, and its leases leave the
-    paths that run hot
-    ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
+    paths whose load that pacing holds back
+    ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md);
+    [ADR-0047](/docs/adrs/0047-move-leases-on-the-traffic-their-sources-hold-back.md)).
 *   **Ping library** — the SCMP echo mechanics the node's echoes share:
     resolving a destination's responder, sending echo requests, and settling
     each by its reply, with its round trip, or as lost after its wait; and
@@ -295,14 +296,17 @@ topology source.
 Each node brakes each of its links at the limit its echoes to the next hop
 read, holding the excess in the link's queue, whose fill marks the packets that
 come back over the link. Each source slows its traffic to a destination on the
-marks its probes' replies bring back, and its leases leave the paths that run
-hot. The readings the topology source retires links by, and the delays its
-beacons declare from them, leave load out: a probe or echo whose answer came
-back marked, or that left by a throttled link, one whose rate held data back,
-counts for nothing, and a reading keeps its last value while its span holds
-one. Its promotions read every probe, so the delay a lasting load adds to the
-routes between two nodes proposes the link between them, and it keeps the links
-load reaches: a route that took a loaded probe within the reading's span is no
+marks its probes' replies bring back, and a lease leaves its path while that
+pacing holds back more than a quarter of its traffic, taking a path it left
+back only after a bar
+([ADR-0047](/docs/adrs/0047-move-leases-on-the-traffic-their-sources-hold-back.md)).
+The readings the topology source retires links by, and the delays its beacons
+declare from them, leave load out: a probe or echo whose answer came back
+marked, or that left by a throttled link, one whose rate held data back, counts
+for nothing, and a reading keeps its last value while its span holds one. Its
+promotions read every probe, so the delay a lasting load adds to the routes
+between two nodes proposes the link between them, and it keeps the links load
+reaches: a route that took a loaded probe within the reading's span is no
 alternative to a link, and a link whose echoes took one is neither retired nor
 evicted. A link whose control messages the load loses stays up in demand mode
 on the echoes

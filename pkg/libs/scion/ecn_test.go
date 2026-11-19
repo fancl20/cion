@@ -385,24 +385,104 @@ func TestConnKeepsToTheRate(t *testing.T) {
 	})
 }
 
-// TestECNCountsArrivals checks the arrivals the state counts from a
-// destination: those within hotSpan, marked and not, and none from before
-// it; a destination that sent nothing counts none.
-func TestECNCountsArrivals(t *testing.T) {
+// TestECNHoldsTheTrafficItsRateDrops checks the held traffic at a set rate
+// of 1 Mbit/s: a destination offered twice the rate for heldSpan has half its
+// writes dropped and its traffic held back; one offered a fifth over the
+// rate has a sixth dropped, under heldLine, and one offered the rate none,
+// and neither is held back.
+func TestECNHoldsTheTrafficItsRateDrops(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	for _, tc := range []struct {
+		name string
+		bps  float64
+		want bool
+	}{
+		{"twice the rate", 2 * mbit, true},
+		{"a fifth over the rate", 1.2 * mbit, false},
+		{"the rate", mbit, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewECN()
+			d := e.dest(ecnPeer)
+			d.rate, d.moved = mbit, start
+			offer(e, ecnPeer, start, heldSpan, tc.bps, 1250)
+			if got := e.Holds(ecnPeer, start.Add(heldSpan)); got != tc.want {
+				t.Errorf("Holds() = %v, offered %v bit/s for %v, want %v", got, tc.bps, heldSpan, tc.want)
+			}
+		})
+	}
+}
+
+// TestECNHoldsWithinTheSpan checks the held traffic's span: a burst the rate
+// drops counts at once, before its tick closes; the drops past heldSpan count
+// no more; a destination without a rate drops nothing; and one the node
+// never wrote to holds nothing back.
+func TestECNHoldsWithinTheSpan(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	burst := NewECN()
+	b := burst.dest(ecnPeer)
+	b.rate, b.moved = mbit, start
+	// 1250 bytes take 10ms at 1 Mbit/s: eleven of the hundred fit the hold.
+	for range 100 {
+		burst.admit(ecnPeer, 1250, start)
+	}
+	if !burst.Holds(ecnPeer, start) {
+		t.Error("a burst the rate dropped in the current tick did not hold the traffic back")
+	}
+
 	e := NewECN()
-	now := time.Unix(1_700_000_000, 0)
-	for i := range 4 {
-		e.arrived(ecnPeer, i%2 == 0, now)
+	d := e.dest(ecnPeer)
+	d.rate, d.moved = mbit, start
+	offer(e, ecnPeer, start, heldSpan, 2*mbit, 1250)
+	if !e.Holds(ecnPeer, start.Add(heldSpan)) {
+		t.Fatalf("offered twice its rate for %v, the destination's traffic was not held back", heldSpan)
 	}
-	later := now.Add(hotSpan - arrivalBucket)
-	e.arrived(ecnPeer, true, later)
-	if arrived, marked := e.Arrivals(ecnPeer, later); arrived != 5 || marked != 3 {
-		t.Errorf("Arrivals() = %d, %d within the span, want 5, 3", arrived, marked)
+	if e.Holds(ecnPeer, start.Add(2*heldSpan+rateTick)) {
+		t.Errorf("drops %v past held the traffic back", heldSpan+rateTick)
 	}
-	if arrived, marked := e.Arrivals(ecnPeer, now.Add(hotSpan+arrivalBucket)); arrived != 1 || marked != 1 {
-		t.Errorf("Arrivals() = %d, %d past the first arrivals' span, want 1, 1", arrived, marked)
+
+	unset := NewECN()
+	offer(unset, ecnPeer, start, heldSpan, 2*mbit, 1250)
+	if unset.Holds(ecnPeer, start.Add(heldSpan)) {
+		t.Error("a destination without a rate held its traffic back")
 	}
-	if arrived, marked := e.Arrivals(ecnLocal, now); arrived != 0 || marked != 0 {
-		t.Errorf("Arrivals() = %d, %d from a destination that sent nothing, want 0, 0", arrived, marked)
+	if unset.Holds(ecnLocal, start) {
+		t.Error("a destination the node never wrote to held its traffic back")
+	}
+}
+
+// TestECNRestartStartsTheRateOver checks a restart: the rate unsets, so the
+// writes run unpaced; the drops before it count no more; an answer to a
+// request sent before it cuts nothing; and the average share of marked
+// answers stays, so the first marked answer to a request sent after it sets
+// the rate at 1 - average/2 of the base.
+func TestECNRestartStartsTheRateOver(t *testing.T) {
+	e, now := withBase(time.Unix(1_700_000_000, 0))
+	e.answer(ecnPeer, true, now, now)
+	d := e.dests[ecnPeer]
+	offer(e, ecnPeer, now, heldSpan, 4*mbit, 1250)
+	now = now.Add(heldSpan)
+	if !e.Holds(ecnPeer, now) {
+		t.Fatalf("offered four times its rate for %v, the destination's traffic was not held back", heldSpan)
+	}
+	before, alpha := now.Add(-time.Millisecond), d.alpha
+	e.Restart(ecnPeer, now)
+	if d.rate != 0 || d.alpha != alpha {
+		t.Fatalf("rate %v, average %v after a restart, want unset, and %v kept", d.rate, d.alpha, alpha)
+	}
+	if e.Holds(ecnPeer, now) {
+		t.Error("the drops before a restart held the traffic back after it")
+	}
+	if got := offer(e, ecnPeer, now, time.Second, 4*mbit, 1250); got != 400 {
+		t.Errorf("took %d of 400 writes in the second after a restart, want every one", got)
+	}
+	now = now.Add(time.Second)
+	e.answer(ecnPeer, true, before, now)
+	if d.rate != 0 {
+		t.Errorf("an answer to a request sent before the restart set the rate at %v", d.rate)
+	}
+	e.answer(ecnPeer, true, now, now.Add(time.Millisecond))
+	if want := (1 - d.alpha/2) * d.base(); math.Abs(d.rate-want) > 1e-6*want {
+		t.Errorf("rate %v after a marked answer to a request sent after the restart, want %v", d.rate, want)
 	}
 }
