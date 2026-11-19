@@ -95,3 +95,31 @@ This proposal:
     records the shift.
 
 ## Implementation history
+
+*   **The code:** `depart` and the line's account of its bound, in
+    [lines.go](/internal/testnetwork/fabric/lines.go); the proofs, in
+    [lines_test.go](/internal/testnetwork/fabric/lines_test.go), the
+    uplink's now with a half-size packet that takes the room the full-size
+    ones leave; the flow lab's and the full-line lab's accounts of what the
+    line drops, in [flow_test.go](/internal/testnetwork/flow_test.go).
+*   **The thin uplink,** instrumented: 100 runs of each line, each watched
+    for 160 seconds beside a flow twice the line. Today's line dropped 91% of
+    the echoes right behind a data packet it took, and the link went down 147
+    times, in 78 runs. The line that takes what fits dropped 12% of them, and
+    the link went down in no run. From 5 seconds after the first brake, it
+    carried 222.2 data packets a second, against 196.8, and dropped 13.6% of
+    the data offered, against 6.9%.
+*   **The labs,** repeated: the flow lab passed 50 runs of 50, its
+    declared-delay lab 40 of 40, the full-line lab 30 of 30, and each brake
+    lab 30 of 30.
+*   **The hub benchmarks,** before and after the change, 14 runs of the
+    steady load and 6 of the falling rate each:
+    *   **Steady load.** The hub's uplink dropped 0.51% of its packets,
+        against 0.79%, and no run lost or retired a link, against 0.29 of
+        each a run. The hub's own flow delivered 0.911 of its datagrams,
+        against 0.919. The transit flows delivered a median 0.867, against
+        0.887. In two runs of the fourteen, against one before, they fell to
+        about 0.54, a mode both builds show.
+    *   **The falling rate.** The uplink dropped 0.99% of its packets,
+        against 1.44%. The hub's own flow delivered 0.962, against 0.958, and
+        the transit flows 0.969, against 0.956. Neither build lost a link.

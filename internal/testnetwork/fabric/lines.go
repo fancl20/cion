@@ -7,18 +7,19 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
-// line is a rate and a queue bounded by the wait it holds at that rate, as
-// a modem's buffer holds a time's worth of its line. Packets leave it one
-// after another, each holding the line for its size at the rate, in the
-// order they reach it.
+// line is a rate and a queue bounded in time at that rate, as a modem's
+// buffer holds a time's worth of its line: a packet fits where it leaves the
+// line within the bound, its wait and its own size at the rate, and the line
+// drops one that does not. Packets leave it one after another, each holding
+// the line for its size at the rate, in the order they reach it.
 type line struct {
 	f *Fabric
 	// hosts are the hosts the line carries; they never change.
 	hosts map[netip.Addr]bool
 
 	// The fabric's mtx guards the rest: the rate in bits per second, the
-	// longest wait a packet queues for, when the line falls free, and the
-	// window being counted.
+	// longest a packet is held, its wait and its serialization, when the
+	// line falls free, and the window being counted.
 	rate  int64
 	queue time.Duration
 	free  tcpip.MonotonicTime
@@ -136,20 +137,23 @@ func (l *line) Window() LineWindow {
 	return w
 }
 
-// depart takes a packet of size bytes onto the line at now: false when it
-// would wait past the queue's bound, and otherwise how long the line holds
-// it, its wait and its serialization. The caller holds the fabric's mtx.
+// depart takes a packet of size bytes onto the line at now: false when its
+// wait and its serialization would pass the queue's bound, the packet not
+// fitting, and otherwise how long the line holds it, its wait and its
+// serialization. A packet the line drops leaves its room to the packets
+// after it. The caller holds the fabric's mtx.
 func (l *line) depart(now tcpip.MonotonicTime, size int) (time.Duration, bool) {
 	start := now
 	if l.free.After(now) {
 		start = l.free
 	}
 	wait := start.Sub(now)
-	if wait > l.queue {
+	held := serialization(size, l.rate)
+	if wait+held > l.queue {
 		l.win.Dropped++
 		return 0, false
 	}
-	l.free = start.Add(serialization(size, l.rate))
+	l.free = start.Add(held)
 	l.win.Sent++
 	l.win.Bytes += int64(size)
 	l.win.Waited += wait

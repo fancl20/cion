@@ -107,9 +107,8 @@ func TestFlowCrossesAThinUplink(t *testing.T) {
 
 		// A flow twice the line brakes the joiner's link, and the joiner's
 		// echoes to the core come back within the time the brake's rate
-		// takes to settle. Until it settles, the line beyond the node drops
-		// part of what the rate lets through, echoes and the link's control
-		// messages among it, and can take the link down for a moment.
+		// takes to settle, while the line beyond the node drops part of what
+		// the rate lets through.
 		StartFlow(t, lab.joiner, lab.core, flowLabPort+1, 2*flowLabRate, flowLabSize)
 		if !pollUntil(flowLabSettle, func() bool { return braked(lab.joiner) }) {
 			t.Errorf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
@@ -173,9 +172,8 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 // the load, and two after it, no priced case turns a link between the joiner
 // and C active: a promotion may propose one, but each echo of its pairs
 // waits in the line beside an echo over the route, so the pairs confirm
-// none. The load can still take down the joiner's idle link, whose control
-// messages the full line drops, and the floor then turns C's link active for
-// reachability alone, which the lab leaves to the floor.
+// none. Should the load take down one of the joiner's links, the floor turns
+// C's link active for reachability alone, which the lab leaves to the floor.
 func TestFullLineBuysNoLink(t *testing.T) {
 	skipUnderRace(t)
 	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {

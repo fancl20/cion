@@ -27,7 +27,13 @@ const (
 // payloadOf returns a payload that makes a UDP datagram of wireSize bytes on
 // the wire, its IPv4 and UDP headers beside it, led by the label.
 func payloadOf(label string) string {
-	return label + strings.Repeat(".", wireSize-20-8-len(label))
+	return payloadSized(label, wireSize)
+}
+
+// payloadSized returns a payload that makes a UDP datagram of size bytes on
+// the wire, its IPv4 and UDP headers beside it, led by the label.
+func payloadSized(label string, size int) string {
+	return label + strings.Repeat(".", size-20-8-len(label))
 }
 
 // arrivals reads count datagrams within the wait and returns, by label, how
@@ -80,10 +86,11 @@ func TestUplinkPacesAtItsRate(t *testing.T) {
 	})
 }
 
-// TestUplinkDropsPastItsQueue checks the queue's bound: a packet whose wait
-// would pass it is dropped and counted, and the line it would have held
-// stays free for the packets after it.
-func TestUplinkDropsPastItsQueue(t *testing.T) {
+// TestUplinkDropsWhatDoesNotFit checks the queue's bound: a packet that would
+// leave the line past it is dropped and counted, a smaller packet after it
+// still takes the room left, and the line falls free for the packets after
+// them once its queue drains.
+func TestUplinkDropsWhatDoesNotFit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := New(t, UDPOnly())
 		a, b := f.Node(insideAddr), f.Node(upstreamAddr)
@@ -91,22 +98,21 @@ func TestUplinkDropsPastItsQueue(t *testing.T) {
 		cb, ab := listen(t, b)
 		u := f.Uplink(proofRate, 5*slot/2, insideAddr)
 
+		// Two full-size packets take two of the bound's two and a half
+		// slots, and the two after them would leave past it. A half-size
+		// packet takes the half slot left, leaving the line at the bound.
 		start := time.Now()
-		for k := range 6 {
+		for k := range 4 {
 			send(t, ca, ab, payloadOf(strconv.Itoa(k)))
 		}
-		got := arrivals(t, cb, 6, start, time.Second)
-		want := map[string]time.Duration{"0": slot, "1": 2 * slot, "2": 3 * slot}
-		if len(got) != len(want) {
-			t.Fatalf("the burst arrived as %v, want %v", got, want)
+		send(t, ca, ab, payloadSized("half", wireSize/2))
+		got := arrivals(t, cb, 5, start, time.Second)
+		want := map[string]time.Duration{"0": slot, "1": 2 * slot, "half": 5 * slot / 2}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("the burst's arrivals (-want +got):\n%s", diff)
 		}
-		for label, at := range want {
-			if got[label] != at {
-				t.Errorf("datagram %s arrived after %v, want exactly %v", label, got[label], at)
-			}
-		}
-		if w := u.Window(); w.Sent != 3 || w.Dropped != 3 || w.DropShare() != 0.5 {
-			t.Errorf("the window counted %+v, want 3 sent and 3 dropped", w)
+		if w := u.Window(); w.Sent != 3 || w.Dropped != 2 {
+			t.Errorf("the window counted %+v, want 3 sent and 2 dropped", w)
 		}
 
 		// The line fell free once the queue drained: a packet sent then
@@ -248,9 +254,9 @@ func TestDownlinkPacesAtItsRate(t *testing.T) {
 	})
 }
 
-// TestDownlinkDropsPastItsQueue checks the downlink queue's bound: a packet
-// whose wait would pass it is dropped and counted.
-func TestDownlinkDropsPastItsQueue(t *testing.T) {
+// TestDownlinkDropsWhatDoesNotFit checks the downlink queue's bound: a
+// packet that would leave the line past it is dropped and counted.
+func TestDownlinkDropsWhatDoesNotFit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := New(t, UDPOnly())
 		a, b := f.Node(insideAddr), f.Node(upstreamAddr)
@@ -263,12 +269,12 @@ func TestDownlinkDropsPastItsQueue(t *testing.T) {
 			send(t, ca, ab, payloadOf(strconv.Itoa(k)))
 		}
 		got := arrivals(t, cb, 6, start, time.Second)
-		want := map[string]time.Duration{"0": slot, "1": 2 * slot, "2": 3 * slot}
+		want := map[string]time.Duration{"0": slot, "1": 2 * slot}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("the burst's arrivals (-want +got):\n%s", diff)
 		}
-		if w := d.Window(); w.Sent != 3 || w.Dropped != 3 {
-			t.Errorf("the window counted %+v, want 3 sent and 3 dropped", w)
+		if w := d.Window(); w.Sent != 2 || w.Dropped != 4 {
+			t.Errorf("the window counted %+v, want 2 sent and 4 dropped", w)
 		}
 	})
 }
