@@ -275,9 +275,10 @@ func (a *App) publish(ctx context.Context) error {
 // at, the founding core's domain address — else the bind host when it names
 // one, read anew at each publication.
 func (a *App) selfEntry() (Entry, error) {
+	bind := a.hostBind()
 	host := a.cfg.Self.Latest().Host
 	if !host.IsValid() || host.IsUnspecified() {
-		host = a.cfg.ListenHost
+		host = bind.Addr()
 	}
 	if !host.IsValid() || host.IsUnspecified() {
 		return Entry{}, fmt.Errorf("%w: the entry's host did not resolve", errNotReady)
@@ -285,7 +286,7 @@ func (a *App) selfEntry() (Entry, error) {
 	return Entry{
 		IA:           a.cfg.IA,
 		PublicKey:    a.key.PublicKey(),
-		HostEndpoint: netip.AddrPortFrom(host, a.cfg.ListenPort),
+		HostEndpoint: netip.AddrPortFrom(host, bind.Port()),
 	}, nil
 }
 

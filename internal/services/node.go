@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -145,6 +146,10 @@ type node struct {
 	// node's supervision; the group releases them in reverse, the borrowers
 	// before the machinery they borrow.
 	apps []apps.Loaded
+	// hostConn is the shared host-facing UDP socket the node bound before
+	// any other, which the application serving hosts takes; nil when no
+	// selected application serves hosts.
+	hostConn *net.UDPConn
 
 	// group runs the node's loops under their policies and holds the
 	// resources the boot registered, released in reverse once every loop has
@@ -253,6 +258,23 @@ func setupNode(
 	if err != nil {
 		return nil, err
 	}
+	// The shared host port binds before any other socket: the default lies
+	// in the kernels' ephemeral ranges, where a socket the node binds on
+	// port zero could take it first. The application that serves hosts
+	// closes it as it closes; the release here covers a boot that fails
+	// before the application takes it.
+	hostConn, err := apps.BindHostPort(rc.apps, &rc.AppArguments, rc.controlAddr.Addr())
+	if err != nil {
+		return nil, err
+	}
+	if hostConn != nil {
+		group.Own("host port", func() error {
+			if err := hostConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			return nil
+		})
+	}
 	ident, created, err := loadIdentity(rc)
 	if err != nil {
 		return nil, err
@@ -265,6 +287,7 @@ func setupNode(
 		linkChanges: make(chan struct{}, 1),
 		bus:         bus.New(),
 		linkNudges:  make(chan struct{}, 1),
+		hostConn:    hostConn,
 		group:       group,
 	}
 	if err := n.selectProvider(); err != nil {

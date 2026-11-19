@@ -69,11 +69,12 @@ type Paths interface {
 type Config struct {
 	// IA is the node's ISD-AS.
 	IA addr.IA
-	// ListenHost is the underlay host the shared host-facing UDP port binds.
-	ListenHost netip.Addr
-	// ListenPort is the shared host-facing UDP port — hosts are plain
-	// internet clients with a single endpoint to reach.
-	ListenPort uint16
+	// HostConn is the shared host-facing UDP socket — hosts are plain
+	// internet clients with a single endpoint to reach — which the node
+	// binds: its port is the shared port, and its address the bind host the
+	// entry's host-facing endpoint falls back to. The application closes it
+	// as it closes.
+	HostConn *net.UDPConn
 	// Self is the topic of the node's own state, whose host the entry's
 	// host-facing endpoint prefers at each publication: the host the node's
 	// peers see it at, the founding core's domain address. A state that
@@ -201,11 +202,14 @@ type svcReg struct {
 // New assembles the application: it loads or creates the node's WireGuard key
 // pair, binds the mesh socket and the relay socket on ephemeral ports and
 // registers them under the wireguard and host relay services in its own AS,
-// binds the shared host-facing port, creates the one host device, builds the
-// router, and wires the directory surfaces: the core's store it serves over
-// its own registered service socket, the route every other node publishes
-// and fetches through. Run serves it.
+// takes the shared host-facing socket, creates the one host device, builds
+// the router, and wires the directory surfaces: the core's store it serves
+// over its own registered service socket, the route every other node
+// publishes and fetches through. Run serves it.
 func New(cfg Config) (*App, error) {
+	if cfg.HostConn == nil {
+		return nil, fmt.Errorf("no shared host socket")
+	}
 	if cfg.Self == nil {
 		return nil, fmt.Errorf("no topic of the node's own state")
 	}
@@ -226,13 +230,6 @@ func New(cfg Config) (*App, error) {
 		_ = meshConn.Close()
 		return nil, fmt.Errorf("binding the relay socket: %w", err)
 	}
-	hostConn, err := net.ListenUDP("udp",
-		&net.UDPAddr{IP: cfg.ListenHost.AsSlice(), Port: int(cfg.ListenPort)})
-	if err != nil {
-		_ = meshConn.Close()
-		_ = relayConn.Close()
-		return nil, fmt.Errorf("binding the host port: %w", err)
-	}
 	mesh := newMeshSocket(meshConn, cfg.Paths, cnt)
 	relay := newHostRelay(cfg.IA, key.PublicKey(), relayConn, mesh, cnt)
 	a := &App{
@@ -241,7 +238,7 @@ func New(cfg Config) (*App, error) {
 		cnt:       cnt,
 		mesh:      mesh,
 		relay:     relay,
-		host:      newHostSocket(hostConn, relay, cnt),
+		host:      newHostSocket(cfg.HostConn, relay, cnt),
 		router:    newRouter(OverlayMTU, cnt),
 		meshPeers: make(map[addr.IA]*meshPeer),
 		hostPeers: make(map[PublicKey]HostEntry),
@@ -539,7 +536,13 @@ func (a *App) PublicKey() PublicKey {
 // HostPort returns the shared host-facing UDP port — the one port every
 // host dials.
 func (a *App) HostPort() uint16 {
-	return a.cfg.ListenPort
+	return a.hostBind().Port()
+}
+
+// hostBind returns the address the shared host-facing socket binds.
+func (a *App) hostBind() netip.AddrPort {
+	bind := a.cfg.HostConn.LocalAddr().(*net.UDPAddr).AddrPort()
+	return netip.AddrPortFrom(bind.Addr().Unmap(), bind.Port())
 }
 
 // MeshPeers snapshots the ISD-ASes the directory has produced mesh devices
@@ -610,7 +613,7 @@ func (a *App) Run(ctx context.Context) error {
 	loops.Go(ctx, &a.wg, "wireguard directory publication", a.runPublish)
 	loops.Go(ctx, &a.wg, "wireguard directory sync", a.runSync)
 	slog.Info("Serving the WireGuard application",
-		"ia", a.cfg.IA, "listenPort", a.cfg.ListenPort,
+		"ia", a.cfg.IA, "listenPort", a.HostPort(),
 		"publicKey", a.PublicKey())
 	<-ctx.Done()
 	a.wg.Wait()

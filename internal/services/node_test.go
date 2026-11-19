@@ -2,9 +2,12 @@ package services
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -54,6 +57,49 @@ func roleLoopNames(n *node) []string {
 		names = append(names, l.name)
 	}
 	return names
+}
+
+// TestFailedBootReleasesTheHostPort checks the shared host port across a
+// boot that fails at the identity, the state directory's ISD-AS unreadable:
+// the node holds the port from before the identity loads, and the group's
+// stop frees it.
+func TestFailedBootReleasesTheHostPort(t *testing.T) {
+	ca := webpkitest.New(t)
+	host := netip.MustParseAddr("127.0.0.124")
+	reserved, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(host, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reserved.LocalAddr().(*net.UDPAddr).AddrPort()
+	if err := reserved.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := nodeConfig()
+	cfg.State = t.TempDir()
+	cfg.Internal = "127.0.0.124:30044"
+	cfg.Control = "127.0.0.124:30042"
+	cfg.CertFile, cfg.KeyFile = ca.CertFile, ca.KeyFile
+	cfg.AppArguments.Wireguard.HostPort = port.Port()
+	if err := os.WriteFile(filepath.Join(cfg.State, trust.IAFile), []byte("not an ISD-AS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	group, _ := supervise.New(t.Context())
+	if _, err := setupNode(t.Context(), group, cfg, DefaultDataplaneOptions(), underlay.Kernel); err == nil {
+		t.Fatal("a boot on an unreadable ISD-AS succeeded")
+	}
+	if c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(port)); err == nil {
+		_ = c.Close()
+		t.Errorf("the failed boot left %v free before its group stopped, want it held", port)
+	}
+	if err := group.Stop(); err != nil {
+		t.Fatalf("releasing the failed boot: %v", err)
+	}
+	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(port))
+	if err != nil {
+		t.Fatalf("the shared host port after the group stopped: %v", err)
+	}
+	_ = c.Close()
 }
 
 // TestServiceRegistrationsCarryDeliveryHost checks the host the service

@@ -11,7 +11,6 @@ import (
 	"github.com/fancl20/cion/pkg/apps/wireguard"
 	wireguardbbolt "github.com/fancl20/cion/pkg/apps/wireguard/impl/bbolt"
 	"github.com/fancl20/cion/pkg/libs/scion"
-	"github.com/fancl20/cion/pkg/libs/underlay"
 )
 
 // DefaultHostPort is the host-facing port's default, the WireGuard
@@ -42,7 +41,8 @@ var wireguardEntry = Entry{
 		}
 		return ""
 	},
-	New: newWireguard,
+	HostPort: func(args *Arguments) uint16 { return args.Wireguard.HostPort },
+	New:      newWireguard,
 }
 
 // newWireguard adapts the environment into the application's own
@@ -64,20 +64,15 @@ func newWireguard(env *Environment, _ []Loaded) (Application, error) {
 }
 
 // wireguardConfig builds the application's configuration from the node's
-// facts: the shared port the entry's arguments name, the node's own state
+// facts: the shared host socket the node bound first, the node's own state
 // and the tailnet topic the application publishes on, the relay presence
 // derived from the domain and resolving through the node's resolvers, the
 // application's own state directory, the founding core's directory store or
 // every other node's founder route, and the pacing riders.
 func wireguardConfig(env *Environment) (wireguard.Config, error) {
-	listenHost, err := underlay.ResolveAddrPort(env.ControlHost)
-	if err != nil {
-		return wireguard.Config{}, fmt.Errorf("parsing the control address: %w", err)
-	}
 	cfg := wireguard.Config{
 		IA:            env.IA,
-		ListenHost:    listenHost.Addr(),
-		ListenPort:    env.Arguments.Wireguard.HostPort,
+		HostConn:      env.HostConn,
 		Self:          env.Bus.Self(),
 		Tailnet:       env.Bus.Tailnet(),
 		DERP:          relayPresence(env.Domain, env.Relay, env.Resolvers),

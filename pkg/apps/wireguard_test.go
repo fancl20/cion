@@ -1,6 +1,7 @@
 package apps
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -15,30 +16,36 @@ import (
 )
 
 // wireguardEnvironment builds the environment the entry's configuration
-// derivation reads, on the core or a joiner.
+// derivation reads, on the core or a joiner, the shared host socket the node
+// bound first among it.
 func wireguardEnvironment(t *testing.T, core bool) *Environment {
 	t.Helper()
 	ia := addr.MustIAFrom(20, 0xff0000000301)
+	hostConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hostConn.Close() })
 	return &Environment{
-		Arguments:   Arguments{Wireguard: WireguardArguments{HostPort: DefaultHostPort}},
-		IA:          ia,
-		Core:        core,
-		StateRoot:   t.TempDir(),
-		ControlHost: "127.0.0.1:30042",
-		Domain:      "core.example.org",
-		Resolvers:   []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("8.8.4.4")},
-		Engine:      trust.NewEngine(ia, nil, nil, trusttest.Unchecked{}),
-		Paths:       &scion.PathProvider{},
-		Bus:         bus.New(),
+		Arguments: Arguments{Wireguard: WireguardArguments{HostPort: DefaultHostPort}},
+		IA:        ia,
+		Core:      core,
+		StateRoot: t.TempDir(),
+		HostConn:  hostConn,
+		Domain:    "core.example.org",
+		Resolvers: []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("8.8.4.4")},
+		Engine:    trust.NewEngine(ia, nil, nil, trusttest.Unchecked{}),
+		Paths:     &scion.PathProvider{},
+		Bus:       bus.New(),
 	}
 }
 
 // TestWireguardConfigFromEnvironment checks the configuration the entry
-// derives: the shared port its arguments name — no slice, the directory
-// assigning it — the node's own state beside the bind host, the tailnet
-// topic the application publishes on, the relay presence from the core's
-// domain resolving through the node's resolvers, and the core's own store
-// beside the joiner's founder route.
+// derives: the shared host socket the node bound — no slice, the directory
+// assigning it — the node's own state, the tailnet topic the application
+// publishes on, the relay presence from the core's domain resolving through
+// the node's resolvers, and the core's own store beside the joiner's founder
+// route.
 func TestWireguardConfigFromEnvironment(t *testing.T) {
 	env := wireguardEnvironment(t, true)
 	core, err := wireguardConfig(env)
@@ -49,11 +56,8 @@ func TestWireguardConfigFromEnvironment(t *testing.T) {
 	// The derivation opened the core's directory store; the episode closes
 	// what the constructor opened.
 	t.Cleanup(func() { _ = core.Store.Close() })
-	if cfg.ListenPort != DefaultHostPort {
-		t.Errorf("listen port = %d", cfg.ListenPort)
-	}
-	if cfg.ListenHost != netip.MustParseAddr("127.0.0.1") {
-		t.Errorf("listen host = %v, want the control host's", cfg.ListenHost)
+	if cfg.HostConn != env.HostConn {
+		t.Error("the entry did not hand the application the shared host socket the node bound")
 	}
 	if cfg.Self != env.Bus.Self() {
 		t.Error("the entry did not hand the application the node's own state")

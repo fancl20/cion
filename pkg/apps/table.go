@@ -2,6 +2,8 @@ package apps
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -10,8 +12,9 @@ import (
 // Entry is one resident application's place in the table: the name the
 // list selects by, the registration of the application's own run
 // arguments, its role bounds, the applications it requires beside it, the
-// admission method it pairs with, and the constructor that adapts the
-// environment into the application's own configuration.
+// admission method it pairs with, the shared host port it serves hosts on,
+// and the constructor that adapts the environment into the application's
+// own configuration.
 type Entry struct {
 	// Name is the application's name, what --applications lists.
 	Name string
@@ -36,6 +39,11 @@ type Entry struct {
 	// a list refuses either without the other. "" when the entry loads
 	// under any method.
 	Admission string
+	// HostPort returns the shared host-facing UDP port the application
+	// serves hosts on, read from its own arguments: the node binds it before
+	// any other socket and hands the socket over in the environment. Nil
+	// when the application serves no hosts.
+	HostPort func(*Arguments) uint16
 	// New constructs the application from the environment and the loaded —
 	// the applications earlier in table order, where a borrower finds the
 	// owner's exported surface.
@@ -86,6 +94,25 @@ func RegisterFlags(flags *pflag.FlagSet, args *Arguments) {
 			e.RegisterFlags(flags, args)
 		}
 	}
+}
+
+// BindHostPort binds the shared host-facing UDP port the first entry that
+// serves hosts names, on host, and returns the socket; nil when no entry
+// serves hosts. The node binds it before any other socket: the default port
+// lies in the kernels' ephemeral ranges, where a socket the node bound on
+// port zero could take it first.
+func BindHostPort(entries []Entry, args *Arguments, host netip.Addr) (*net.UDPConn, error) {
+	for _, e := range entries {
+		if e.HostPort == nil {
+			continue
+		}
+		conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(host, e.HostPort(args))))
+		if err != nil {
+			return nil, fmt.Errorf("binding the host port: %w", err)
+		}
+		return conn, nil
+	}
+	return nil, nil
 }
 
 // Select resolves the applications the list names against the table, core

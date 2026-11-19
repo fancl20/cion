@@ -31,7 +31,7 @@ var TailnetRange = wireguard.Tailnet
 // hosts are real tailnet clients in-process — the vendored client engine
 // (tsnet). Each suite holds its own loopback pair — the fixed endpoint,
 // rendezvous, and shared host ports bind on them — so the suites run
-// parallel, the hosts dialing the default port unasked.
+// parallel, the hosts dialing the shared port unasked.
 
 // coordinationPlacement is the harness's placement of the core's
 // coordination endpoint: a loopback address the tailnet clients dial by,

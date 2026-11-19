@@ -1,6 +1,8 @@
 package apps
 
 import (
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -194,5 +196,49 @@ func TestSelectRefuses(t *testing.T) {
 				t.Errorf("the refusal = %q, want it to carry %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// bindHost is a loopback host no other package's tests bind, for the port
+// TestBindHostPort reserves and releases before it binds it: go test runs
+// the packages in parallel, and on a shared host a released reservation
+// could be taken first.
+var bindHost = netip.MustParseAddr("127.0.0.135")
+
+// TestBindHostPort checks the shared host port's bind: the port the first
+// entry that serves hosts names, on the host given; nothing where no entry
+// serves hosts; and a failure naming the bind where another socket holds
+// the port.
+func TestBindHostPort(t *testing.T) {
+	reserved, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindHost, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(reserved.LocalAddr().(*net.UDPAddr).Port)
+	if err := reserved.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := &Arguments{Wireguard: WireguardArguments{HostPort: port}}
+	plain := Entry{Name: "plain"}
+	serving := Entry{Name: "serving", HostPort: func(a *Arguments) uint16 { return a.Wireguard.HostPort }}
+
+	if conn, err := BindHostPort([]Entry{plain}, args, bindHost); conn != nil || err != nil {
+		t.Errorf("entries serving no hosts bound %v (%v), want nothing", conn, err)
+	}
+
+	conn, err := BindHostPort([]Entry{plain, serving}, args, bindHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := conn.LocalAddr().(*net.UDPAddr).AddrPort(), netip.AddrPortFrom(bindHost, port); got != want {
+		t.Errorf("the shared host socket binds %v, want %v", got, want)
+	}
+
+	_, err = BindHostPort([]Entry{serving}, args, bindHost)
+	if err == nil || !strings.Contains(err.Error(), "binding the host port") {
+		t.Errorf("a bind of the held port = %v, want a failure naming the host port's bind", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Error(err)
 	}
 }

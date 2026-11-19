@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,12 +575,12 @@ func TestJoinerStopsWhereTheIdentityIsNotHeld(t *testing.T) {
 // TestHeldHostPortRefusesBoot checks the shared port's failure mode: a boot
 // against a shared port another socket already holds — the machine's
 // existing WireGuard interface — fails loudly at the bind, the argument's
-// override the remedy. The refusal releases what the boot acquired: once the
-// held socket closes, a second boot on the same host and state succeeds,
-// the endpoint, responder, and rendezvous ports free again. The HTTPS server
-// the WireGuard application mounts on binds a pinned port, as in the
-// coordination labs, not HTTPS's own, which a host can keep for privileged
-// processes.
+// override the remedy, and fails before it binds any other socket through
+// the node's socket source, the shared port binding first. Once the held
+// socket closes, a second boot on the same host and state succeeds: the held
+// port alone refused the first. The HTTPS server the WireGuard application
+// mounts on binds a pinned port, as in the coordination labs, not HTTPS's
+// own, which a host can keep for privileged processes.
 func TestHeldHostPortRefusesBoot(t *testing.T) {
 	t.Parallel()
 	wpki := webpkitest.New(t)
@@ -588,6 +589,17 @@ func TestHeldHostPortRefusesBoot(t *testing.T) {
 	held, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, hostPort)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	var binds atomic.Int64
+	counting := underlay.Sockets{
+		ListenUDP: func(listen *net.UDPAddr, hint netip.AddrPort) (underlay.UDPConn, error) {
+			binds.Add(1)
+			return underlay.Kernel.NewUDP(listen, hint)
+		},
+		ListenTCP: func(addr string) (net.Listener, error) {
+			binds.Add(1)
+			return underlay.Kernel.NewTCP(addr)
+		},
 	}
 
 	cfg := services.NodeConfig{
@@ -603,13 +615,16 @@ func TestHeldHostPortRefusesBoot(t *testing.T) {
 			Wireguard: apps.WireguardArguments{HostPort: hostPort},
 		},
 	}
-	_, err = services.BootApp(t.Context(), cfg, underlay.Kernel)
+	_, err = services.BootApp(t.Context(), cfg, counting)
 	_ = held.Close()
 	if err == nil {
 		t.Fatal("a boot against a held shared port succeeded")
 	}
 	if want := "binding the host port"; !strings.Contains(err.Error(), want) {
 		t.Errorf("the boot's refusal = %v, want it to name %q", err, want)
+	}
+	if n := binds.Load(); n != 0 {
+		t.Errorf("the refused boot bound %d sockets before the shared port, want none", n)
 	}
 
 	app, err := services.BootApp(t.Context(), cfg, underlay.Kernel)

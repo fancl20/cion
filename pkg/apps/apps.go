@@ -14,6 +14,7 @@ package apps
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/netip"
 	"time"
@@ -60,9 +61,12 @@ type Environment struct {
 	// StateRoot is the state directory's root; each application keeps its
 	// own state beneath.
 	StateRoot string
-	// ControlHost is the control address, "host:port"; its host is the
-	// underlay host the host-facing port binds.
-	ControlHost string
+	// HostConn is the shared host-facing UDP socket the node bound before
+	// any other, on the control address's host at the port the serving
+	// entry's HostPort names; nil when no selected application serves
+	// hosts. The application that serves hosts takes it and closes it as it
+	// closes.
+	HostConn *net.UDPConn
 	// Domain is the core's WebPKI identity — the founding core's own when
 	// Core is set, the network's core identity otherwise.
 	Domain string

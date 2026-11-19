@@ -104,3 +104,26 @@ This proposal:
     unchanged.
 
 ## Implementation history
+
+*   **The code:** the entry's `HostPort` and `BindHostPort`, in
+    [table.go](/pkg/apps/table.go); the environment's socket, in
+    [apps.go](/pkg/apps/apps.go), which the WireGuard entry hands the
+    application in [wireguard.go](/pkg/apps/wireguard.go); the
+    configuration's socket and the reads of its address, in
+    [app.go](/pkg/apps/wireguard/app.go) and
+    [directory.go](/pkg/apps/wireguard/directory.go); the bind and its
+    release, in `setupNode` ([node.go](/internal/services/node.go)), and the
+    socket's place in the environment, in
+    [applications.go](/internal/services/applications.go).
+*   **The order** in `TestHeldHostPortRefusesBoot`
+    ([join_test.go](/internal/testnetwork/join_test.go)), which counts the
+    binds through the node's socket source: with the bind moved back before
+    the applications, the refused boot bound eight sockets first. **The
+    release** in `TestFailedBootReleasesTheHostPort`
+    ([node_test.go](/internal/services/node_test.go)), the boot failing at an
+    unreadable ISD-AS. The application's tests bind the socket they hand it,
+    so no reserved port is released before its bind.
+*   **Mutations:** 6 of 6 killed: a bind that binds nothing, a bind moved
+    back before the applications, a group that does not release the socket,
+    an entry and an application that each read another port than the
+    socket's, and an entry that hands the application no socket.

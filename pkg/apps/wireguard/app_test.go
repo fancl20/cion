@@ -177,21 +177,21 @@ func (r *recordingRegs) registered(svc addr.SVC) (uint16, bool) {
 	return port, ok
 }
 
-// testHost is a loopback host no other package's tests bind, for the host
-// ports the episodes reserve: go test runs the packages in parallel, and on
-// a shared host a released reservation could be taken before New binds it.
+// testHost is a loopback host no other package's tests bind, for the shared
+// host sockets the episodes bind.
 var testHost = netip.MustParseAddr("127.0.0.128")
 
-// freeHostPort returns a port on testHost picked by the kernel and released
-// for New to bind as the shared host port.
-func freeHostPort(t *testing.T) uint16 {
+// hostConnOn binds the shared host-facing socket on an ephemeral port of the
+// host, as the node binds it before the application assembles; the
+// episode's end closes it where the application did not.
+func hostConnOn(t *testing.T, host netip.Addr) *net.UDPConn {
 	t.Helper()
-	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(testHost, 0)))
+	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(host, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = c.Close() }()
-	return uint16(c.LocalAddr().(*net.UDPAddr).Port)
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
 // newTestWireguard assembles an application around throwaway sockets: a SCION conn
@@ -217,15 +217,14 @@ func newTestWireguard(
 	self := new(bus.Topic[bus.SelfState])
 	self.Publish(bus.SelfState{Host: testHost})
 	cfg := Config{
-		IA:         ia,
-		ListenHost: testHost,
-		ListenPort: freeHostPort(t),
-		Self:       self,
-		Tailnet:    new(bus.Topic[bus.TailnetState]),
-		StateDir:   t.TempDir(),
-		Paths:      provider,
-		Engine:     trust.NewEngine(ia, nil, &trust.NetworkProvider{DB: db}, trusttest.Unchecked{}),
-		Store:      directory,
+		IA:       ia,
+		HostConn: hostConnOn(t, testHost),
+		Self:     self,
+		Tailnet:  new(bus.Topic[bus.TailnetState]),
+		StateDir: t.TempDir(),
+		Paths:    provider,
+		Engine:   trust.NewEngine(ia, nil, &trust.NetworkProvider{DB: db}, trusttest.Unchecked{}),
+		Store:    directory,
 		NewConn: func() (*scion.Conn, error) {
 			return scion.NewConn(scion.ConnConfig{
 				IA:           ia,
@@ -343,7 +342,7 @@ func TestWireguardEntryFollowsPublishedHost(t *testing.T) {
 	}
 	select {
 	case entry := <-directory.published:
-		if want := netip.AddrPortFrom(a.cfg.ListenHost, a.HostPort()); entry.HostEndpoint != want {
+		if want := netip.AddrPortFrom(testHost, a.HostPort()); entry.HostEndpoint != want {
 			t.Errorf("the unresolved entry's endpoint = %v, want the bind host %v",
 				entry.HostEndpoint, want)
 		}
@@ -370,7 +369,7 @@ func TestWireguardEntryFollowsPublishedHost(t *testing.T) {
 	// A wildcard bind naming neither holds the publication.
 	wild, wildDir := newTestWireguard(t, ia, db, func(c *Config) {
 		c.Self = self
-		c.ListenHost = netip.MustParseAddr("0.0.0.0")
+		c.HostConn = hostConnOn(t, netip.MustParseAddr("0.0.0.0"))
 	})
 	store(netip.Addr{})
 	if err := wild.publish(context.Background()); err == nil {
@@ -748,9 +747,9 @@ func TestWireguardPublishesTheTailnetView(t *testing.T) {
 // canceled, Run returns only after its loops have — a publication in flight
 // held to its end, a mesh peer's drain, the relay presence blocked in Recv
 // against a relay that sends nothing, the sockets' readers, the directory
-// service — and it releases nothing New bound but the directory socket its
-// service closed. Close then releases the rest: the store, the relay socket,
-// and the host port, which binds again at once.
+// service — and it releases nothing New bound or took but the directory
+// socket its service closed. Close then releases the rest: the store, the
+// relay socket, and the host port, which binds again at once.
 func TestWireguardRunJoinsItsLoops(t *testing.T) {
 	ia := addr.MustIAFrom(20, 0xff0000000251)
 	db := newFlippableTrustDB(t, ia)
@@ -824,7 +823,7 @@ func TestWireguardRunJoinsItsLoops(t *testing.T) {
 	hostAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(testHost, a.HostPort()))
 	if held, err := net.ListenUDP("udp", hostAddr); err == nil {
 		_ = held.Close()
-		t.Error("Run released the host port New bound")
+		t.Error("Run released the host port New took")
 	}
 	if store.closed.Load() {
 		t.Error("Run closed the store its borrower serves from")

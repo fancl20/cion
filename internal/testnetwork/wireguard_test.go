@@ -100,9 +100,9 @@ func nodeHostPort(n *Node) netip.AddrPort {
 
 // pinnedHostPort draws the shared host-facing port for a node on the host
 // from the pinned band: the default port lies in the kernel's ephemeral
-// range, where any bind(:0) — the node's own sockets, or another process's
-// on the wildcard — can take it before the application binds it, and a
-// WireGuard interface on the test host may hold it.
+// range, where another process's bind(:0) on the wildcard can take it
+// before the node binds it, and a WireGuard interface on the test host may
+// hold it.
 func pinnedHostPort(t *testing.T, host netip.Addr) uint16 {
 	t.Helper()
 	return netip.MustParseAddrPort(PinnedUDPAddrOn(t, host)).Port()
