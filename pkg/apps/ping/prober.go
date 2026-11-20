@@ -134,8 +134,10 @@ type probed struct {
 	// the samples after a lost burst: the burst's losses then describe the
 	// edge of the outage the answer ended.
 	recovering bool
-	// halfOpened is the due time of the half-open burst already sent.
-	halfOpened time.Time
+	// halfOpened is the due time of the half-open burst already sent, and
+	// halfOpenDue the earliest due time of the half-open entries naming the
+	// path, zero for none.
+	halfOpened, halfOpenDue time.Time
 }
 
 // routineAfter returns when the path's last routine probe went, or a caller
@@ -270,13 +272,15 @@ func (p *Prober) probe(ctx context.Context) {
 }
 
 // take adopts the latest requests: a path two entries name keeps the most
-// demanding role, in the roles' order, the latest pick, and the latest
-// confirmation. A caller's doubt newer than the last one seen calls a burst
-// for its path, unless the path answered since. A path its last pick lapsed
-// for is forgotten.
+// demanding role, in the roles' order, the latest pick, the latest
+// confirmation, and the earliest due time of its half-open entries, which
+// another entry's role does not hide. A caller's doubt newer than the last
+// one seen calls a burst for its path, unless the path answered since. A
+// path its last pick lapsed for is forgotten.
 func (p *Prober) take(rs bus.PathRequests, now time.Time) {
 	for _, ps := range p.paths {
 		ps.requested = false
+		ps.halfOpenDue = time.Time{}
 	}
 	for r := range rs.All() {
 		if now.Sub(r.Picked) >= bus.RequestLapse {
@@ -292,6 +296,9 @@ func (p *Prober) take(rs bus.PathRequests, now time.Time) {
 			ps.req = r
 		}
 		ps.requested = true
+		if r.Role == bus.PathHalfOpen && !r.Due.IsZero() && (ps.halfOpenDue.IsZero() || r.Due.Before(ps.halfOpenDue)) {
+			ps.halfOpenDue = r.Due
+		}
 		if r.Confirmed.After(ps.confirmed) {
 			ps.confirmed = r.Confirmed
 		}
@@ -465,11 +472,11 @@ func (p *Prober) dispatch(now time.Time) time.Duration {
 		if !ps.requested {
 			continue
 		}
-		if r := ps.req; r.Role == bus.PathHalfOpen && !r.Due.IsZero() && !r.Due.Equal(ps.halfOpened) {
-			if now.Before(r.Due) {
-				soonest(r.Due)
+		if due := ps.halfOpenDue; !due.IsZero() && !due.Equal(ps.halfOpened) {
+			if now.Before(due) {
+				soonest(due)
 			} else {
-				ps.halfOpened = r.Due
+				ps.halfOpened = due
 				p.startBurst(ps, now)
 			}
 		}

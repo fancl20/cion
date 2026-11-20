@@ -499,6 +499,35 @@ func TestProberHalfOpen(t *testing.T) {
 	})
 }
 
+// TestProberHalfOpenBesideAnotherRole checks a half-open entry beside
+// another requester's entry for the same path, in a more demanding role
+// whose destination's pick went cold and so draws no routine probe: the
+// half-open burst still goes at its due time.
+func TestProberHalfOpenBesideAnotherRole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, r := newFakeEcho(), &fakeResolver{}
+		path := &spath.Decoded{}
+		prober(t, e, r, func(b *bus.Bus) {
+			request(b, dstA, entryOf("ejected", dstA, path, bus.PathStandby, time.Now().Add(-2*time.Minute)))
+			entry := entryOf("ejected", dstA, path, bus.PathHalfOpen, time.Now())
+			entry.Due = time.Now().Add(10 * time.Second)
+			b.PathRequests().Update(func(rs bus.PathRequests) bus.PathRequests {
+				return rs.Requested("leases", dstA, []bus.PathRequest{entry}, time.Now().Add(-bus.RequestLapse))
+			})
+			time.Sleep(9 * time.Second)
+			synctest.Wait()
+			if got := e.sends(path); got != 0 {
+				t.Fatalf("probes before the due time = %d, want none", got)
+			}
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+			if got := e.sends(path); got != BurstProbes {
+				t.Errorf("probes = %d, want one burst", got)
+			}
+		})
+	})
+}
+
 // TestProberRecoveryLeavesTheEdgeOut checks a half-open burst that ends an
 // outage: its first answer restarts the samples, and the burst's probes lost
 // after it, the outage's edge, count for nothing.

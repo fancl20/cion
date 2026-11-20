@@ -121,3 +121,20 @@ ranks above the path in use.
     minutes under the race detector.
 *   **Mutations.**
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** `request` in [health.go](/pkg/libs/scion/health.go); `take`
+    and `dispatch` in [prober.go](/pkg/apps/ping/prober.go). The tests are in
+    [health_test.go](/pkg/libs/scion/health_test.go),
+    [lease_test.go](/pkg/libs/scion/lease_test.go), and
+    [prober_test.go](/pkg/apps/ping/prober_test.go).
+*   **Mutations:** 7 of 7 killed: either half of giving way left out, each of
+    the two request rules reverted, a half-open entry for an ejected path
+    whatever the path in use, and the prober's half-open due read from the
+    path's role.
+*   **The fabric:** with both changes, the lease left B for C for running hot
+    in 4 runs of 4, 9 to 47 seconds after C's link came back up. It stayed on
+    B for five minutes with the request change alone in 3 runs of 3, with the
+    prober change alone in 2 of 2, and with neither in 1 of 1.
+*   **The pipeline passed.**

@@ -1089,8 +1089,9 @@ func TestBand(t *testing.T) {
 // TestPickRequests checks the entries a pick updates for its destination:
 // the pick in use; the best other path sharing no link with it, standby; a
 // suspect path whose prior order beats the pick's, suspect; an ejected path
-// whose prior order beats the pick's, half-open at its backoff; all stamped
-// with the pick's time; and the lapse of another destination's.
+// whose prior order beats the pick's, half-open at its backoff; either one
+// whatever its order while the pick runs hot or is ejected; all stamped with
+// the pick's time; and the lapse of another destination's.
 func TestPickRequests(t *testing.T) {
 	// requests returns the provider's entries by path, failing on a path
 	// two entries name.
@@ -1163,6 +1164,48 @@ func TestPickRequests(t *testing.T) {
 		}
 	})
 
+	t.Run("an ejected path the pick outranks, the pick running hot", func(t *testing.T) {
+		f := newMeasuredFixture(t, time.Minute)
+		lastLoss := time.Now()
+		f.measure(map[*Candidate]bus.PathRecord{
+			&f.viaMid: marked(time.Now(), ReadingSamples, 20*time.Millisecond),
+			&f.direct: ejectedAt(lastLoss),
+		})
+		pick, err := f.p.Choose(context.Background(), iaDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := requests(t, f.p)
+		if len(got) != 2 || pick.ID != f.viaMid.ID || got[pick.ID].Role != bus.PathInUse {
+			t.Fatalf("requests = %v, want the hot pick in use and the ejected path alone", got)
+		}
+		if halfOpen := got[f.direct.ID]; halfOpen.Role != bus.PathHalfOpen || !halfOpen.Due.Equal(lastLoss.Add(backoff(2))) {
+			t.Errorf("the ejected entry = role %d due %v, want half-open at its backoff", halfOpen.Role, halfOpen.Due)
+		}
+	})
+
+	t.Run("every path ejected", func(t *testing.T) {
+		f := newMeasuredFixture(t, time.Minute)
+		lastLoss := time.Now()
+		// The first branch through the middle answered faster before both
+		// were ejected, so the pick takes it, and the direct route's prior
+		// order ranks under it.
+		viaMid, direct := ejectedAt(lastLoss), ejectedAt(lastLoss)
+		viaMid.Samples[0].RTT, direct.Samples[0].RTT = time.Millisecond, 100*time.Millisecond
+		f.measure(map[*Candidate]bus.PathRecord{&f.viaMid: viaMid, &f.direct: direct})
+		pick, err := f.p.Choose(context.Background(), iaDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := requests(t, f.p)
+		if len(got) != 2 || pick.ID != f.viaMid.ID || got[pick.ID].Role != bus.PathInUse {
+			t.Fatalf("requests = %v, want the ejected pick in use and the other ejected path alone", got)
+		}
+		if halfOpen := got[f.direct.ID]; halfOpen.Role != bus.PathHalfOpen || !halfOpen.Due.Equal(lastLoss.Add(backoff(2))) {
+			t.Errorf("the other ejected entry = role %d due %v, want half-open at its backoff", halfOpen.Role, halfOpen.Due)
+		}
+	})
+
 	t.Run("a suspect path whose prior order beats the pick's", func(t *testing.T) {
 		f := newMeasuredFixture(t, time.Minute)
 		// A second branch through the middle, over a link to the core of its
@@ -1216,6 +1259,38 @@ func TestPickRequests(t *testing.T) {
 		got := requests(t, f.p)
 		if len(got) != 2 || pick.ID != f.viaMid.ID || got[f.direct.ID].Role != bus.PathStandby {
 			t.Errorf("requests = %v, want the first middle branch in use and the direct route standby alone", got)
+		}
+	})
+
+	t.Run("a suspect path the pick outranks, every path that serves hot", func(t *testing.T) {
+		f := newMeasuredFixture(t, time.Minute)
+		// The second branch through the middle is suspect by a failed path
+		// through its own link to the core; the first branch, the pick, and
+		// the direct route answer, every answer marked.
+		f.p = f.provider(t, f.upDirect, f.upMid, signedLine(t, time.Now(),
+			linkHop{ia: iaCore, eg: 26, latency: 6 * time.Millisecond},
+			linkHop{ia: iaMid, in: 25, eg: 23, latency: 5 * time.Millisecond},
+			linkHop{ia: iaLeaf, in: 24}))
+		f.p.Measurements = new(bus.Topic[bus.PathMeasurements])
+		f.p.Requests = new(bus.Topic[bus.PathRequests])
+		now := time.Now()
+		f.measure(map[*Candidate]bus.PathRecord{
+			f.failedThrough(segment.LinkID{IA: iaCore, IfID: 26}): ejectedAt(now),
+			&f.viaMid: marked(now, ReadingSamples, 20*time.Millisecond),
+			&f.direct: marked(now, ReadingSamples, 50*time.Millisecond),
+		})
+		pick, err := f.p.Choose(context.Background(), iaDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := requests(t, f.p)
+		if len(got) != 3 || pick.ID != f.viaMid.ID || got[f.direct.ID].Role != bus.PathStandby {
+			t.Fatalf("requests = %v, want the first middle branch in use, the direct route standby, and a suspect", got)
+		}
+		for id, r := range got {
+			if id != pick.ID && id != f.direct.ID && r.Role != bus.PathSuspect {
+				t.Errorf("the second middle branch's entry %q = role %d, want suspect", id, r.Role)
+			}
 		}
 	})
 

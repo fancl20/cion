@@ -379,12 +379,14 @@ func backoff(lostBursts int) time.Duration {
 // or the best fresh other while the one in use is stale, weighed, so a lease
 // measures the path it would move to as often as its own; the best other
 // candidate crossing none of its links, else the best other, standby unless
-// weighed; the best suspect candidate besides those whose prior order beats
-// the one in use, suspect, for the verification that decides; and the best
-// ejected candidate whose prior order beats the one in use, half-open once
-// its backoff elapses. Each entry carries the destination's last pick or
-// use, and when callers last confirmed and doubted its path. A provider
-// without the requests topic, and a path in use without an identity, request
+// weighed; the best suspect candidate besides those, suspect, for the
+// verification that decides; and the best ejected candidate, half-open once
+// its backoff elapses. The suspect and the ejected candidates are those whose
+// prior order beats the one in use, or any while the one in use gives way —
+// it runs hot or is ejected — for then any path that serves takes its place,
+// however it ranks. Each entry carries the destination's last pick or use,
+// and when callers last confirmed and doubted its path. A provider without
+// the requests topic, and a path in use without an identity, request
 // nothing.
 func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, picked time.Time,
 	candidates []Candidate, v view) {
@@ -392,6 +394,7 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 	if p.Requests == nil || inUse.ID == "" {
 		return
 	}
+	givesWay := inUse.Hot || inUse.Health == HealthEjected
 	entries := []bus.PathRequest{v.entry(dst, inUse, bus.PathInUse, time.Time{}, picked)}
 	var best, fresh, disjoint, halfOpen *Candidate
 	for i := range candidates {
@@ -400,7 +403,7 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 			continue
 		}
 		if c.Health == HealthEjected {
-			if c.Outranks(inUse) && (halfOpen == nil || c.Outranks(halfOpen)) {
+			if (givesWay || c.Outranks(inUse)) && (halfOpen == nil || c.Outranks(halfOpen)) {
 				halfOpen = c
 			}
 			continue
@@ -436,7 +439,7 @@ func (p *PathProvider) request(requester string, dst addr.IA, inUse *Candidate, 
 	for i := range candidates {
 		c := &candidates[i]
 		if c.ID == "" || c.ID == inUse.ID || c == standby || c == weighed || c.Health != HealthSuspect ||
-			!c.Outranks(inUse) {
+			!givesWay && !c.Outranks(inUse) {
 			continue
 		}
 		if suspect == nil || ranksAbove(c, suspect) {

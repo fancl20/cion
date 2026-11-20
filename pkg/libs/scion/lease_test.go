@@ -1125,3 +1125,61 @@ func TestLeaseKeepsAPathItsTrafficFits(t *testing.T) {
 		}
 	})
 }
+
+// TestLeaseLeavesAPathItsTrafficOverflowsForAnEjectedOne checks a lease
+// whose source's rate holds its traffic back, beside a slower path that was
+// ejected: it asks for the slower path's half-open probe at its backoff,
+// though the path's prior order ranks under its own, and once the probe
+// answers, it leaves for that path within LeaseHotHold.
+func TestLeaseLeavesAPathItsTrafficOverflowsForAnEjectedOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := time.Millisecond
+		f := newHeldFixture(t)
+		lease := f.p.Lease(iaDest)
+		lastLoss := time.Now()
+		f.measure(map[*Candidate]bus.PathRecord{
+			&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
+			&f.direct: ejectedAt(lastLoss),
+		})
+		if got := leased(t, lease).ID; got != f.viaMid.ID {
+			t.Fatalf("the first read leased %q, want the cheaper %q", got, f.viaMid.ID)
+		}
+
+		f.hold(true)
+		time.Sleep(LeaseEvaluation)
+		f.measure(map[*Candidate]bus.PathRecord{
+			&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
+			&f.direct: ejectedAt(lastLoss),
+		})
+		if got := leased(t, lease).ID; got != f.viaMid.ID {
+			t.Fatalf("with the other path ejected the lease moved to %q", got)
+		}
+		var halfOpen bus.PathRequest
+		for r := range f.p.Requests.Latest().All() {
+			if r.ID == f.direct.ID {
+				halfOpen = r
+			}
+		}
+		if halfOpen.Role != bus.PathHalfOpen || !halfOpen.Due.Equal(lastLoss.Add(backoff(2))) {
+			t.Fatalf("the ejected path's entry = %+v, want half-open at its backoff", halfOpen)
+		}
+
+		time.Sleep(time.Until(halfOpen.Due))
+		left := false
+		for range LeaseHotHold/LeaseEvaluation + 1 {
+			f.measure(map[*Candidate]bus.PathRecord{
+				&f.viaMid: heartbeats(time.Now(), ReadingSamples, 5*ms),
+				&f.direct: heartbeats(time.Now(), ReadingSamples, 50*ms),
+			})
+			time.Sleep(LeaseEvaluation)
+			if leased(t, lease).ID == f.direct.ID {
+				left = true
+				break
+			}
+		}
+		if !left {
+			t.Fatalf("the ejected path answered, but the lease stayed on the path its traffic overflows %v past its hold",
+				LeaseHotHold)
+		}
+	})
+}
