@@ -269,8 +269,8 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 			f.sel.cfg.Window = 10 * ms
 			if err := f.store.Insert(context.Background(), &links.Link{
 				NeighborIA: selPeer,
-				Local:      netip.MustParseAddrPort("127.0.0.1:40003"),
-				Remote:     netip.MustParseAddrPort("127.0.0.1:40004"),
+				Local:      netip.MustParseAddrPort("127.0.0.1:29003"),
+				Remote:     netip.MustParseAddrPort("127.0.0.1:29004"),
 				State:      links.StateCandidate,
 			}); err != nil {
 				t.Fatal(err)

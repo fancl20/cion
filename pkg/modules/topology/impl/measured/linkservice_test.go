@@ -102,7 +102,7 @@ func (s *staleStore) ByNeighbor(ctx context.Context, ia addr.IA) (*links.Link, e
 func TestLinkServiceLosesRecordRace(t *testing.T) {
 	store := &staleStore{DB: memory.New()}
 	svc := newLinkService(t, func(s *LinkService) { s.Store = store })
-	minted := liveLink(linkIA, 40001)
+	minted := liveLink(linkIA, 29001)
 	minted.State = links.StateCandidate
 	if err := store.Insert(context.Background(), minted); err != nil {
 		t.Fatal(err)
@@ -259,8 +259,8 @@ func TestLinkServiceRefusals(t *testing.T) {
 	})
 	if err := svc.Store.Insert(context.Background(), &links.Link{
 		NeighborIA: linkIA2,
-		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
-		Remote:     netip.MustParseAddrPort("127.0.0.1:40002"),
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
+		Remote:     netip.MustParseAddrPort("127.0.0.1:29002"),
 		State:      links.StateEstablished,
 	}); err != nil {
 		t.Fatal(err)
@@ -392,7 +392,7 @@ func TestLinkServiceConfirmInstallsObservation(t *testing.T) {
 
 	t.Run("the entry's own link", func(t *testing.T) {
 		svc := observing()
-		candidate := liveLink(linkIA, 40001)
+		candidate := liveLink(linkIA, 29001)
 		candidate.State = links.StateCandidate
 		// The entry's interface is the one the arrival names: the link the
 		// request rode and the entry's are one.
@@ -418,7 +418,7 @@ func TestLinkServiceConfirmInstallsObservation(t *testing.T) {
 
 	t.Run("another link's arrival", func(t *testing.T) {
 		svc := observing()
-		held := liveLink(linkIA, 40001)
+		held := liveLink(linkIA, 29001)
 		if err := svc.Store.Insert(context.Background(), held); err != nil {
 			t.Fatal(err)
 		}
@@ -443,7 +443,7 @@ func TestLinkServiceConfirmInstallsObservation(t *testing.T) {
 
 	t.Run("a composed path", func(t *testing.T) {
 		svc := observing()
-		held := liveLink(linkIA, 40001)
+		held := liveLink(linkIA, 29001)
 		if err := svc.Store.Insert(context.Background(), held); err != nil {
 			t.Fatal(err)
 		}

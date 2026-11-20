@@ -434,8 +434,8 @@ func TestStrandedRedial(t *testing.T) {
 	z.Wire(topology.Environment{IA: zeroconfDraw, Store: store, Bus: bus.New()})
 	retired := &links.Link{
 		NeighborIA: rendezvousIA,
-		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
-		Remote:     netip.MustParseAddrPort("127.0.0.1:40002"),
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
+		Remote:     netip.MustParseAddrPort("127.0.0.1:29002"),
 		Rendezvous: f.addr,
 		State:      links.StateRetired,
 		Mode:       links.ModeActive,
@@ -494,7 +494,7 @@ func TestStrandedRevivalConfirms(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = rendezvousIA
 	})
-	retired := retiredLink(rendezvousIA, f.addr, 40021)
+	retired := retiredLink(rendezvousIA, f.addr, 29021)
 	z, store := strandedDialer(t, zeroconfDraw, retired)
 	revived := z.dialJoins(context.Background())
 	if len(revived) != 1 || revived[0].IfID != retired.IfID {
@@ -518,7 +518,7 @@ func TestStrandedRevivalConfirms(t *testing.T) {
 // later, well inside a selection window.
 func TestConfirmPassRetriesSoon(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		held := liveLink(rendezvousIA, 40041)
+		held := liveLink(rendezvousIA, 29041)
 		z, _ := wiredProvider(t, zeroconfDraw, held)
 		fake := &fakeLinkServiceClient{err: errors.New("the node holds no chain yet")}
 		z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{held: fake})
@@ -545,7 +545,7 @@ func TestConfirmPassWaitsForTheChain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		held := liveLink(rendezvousIA, 40051)
+		held := liveLink(rendezvousIA, 29051)
 		z, _ := wiredProvider(t, directoryIA, held)
 		z.env.Engine = trust.NewEngine(directoryIA, key, &trust.NetworkProvider{DB: founder.DB},
 			trusttest.Unchecked{})
@@ -584,7 +584,7 @@ func TestConfirmPassWaitsForTheChain(t *testing.T) {
 // until one answers and establishes the seed, which is then forgotten.
 func TestJoinDialsConfirmTheLanded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		seed := liveLink(rendezvousIA, 40031)
+		seed := liveLink(rendezvousIA, 29031)
 		seed.State = links.StateCandidate
 		z, store := wiredProvider(t, zeroconfDraw, seed)
 		fake := &fakeLinkServiceClient{err: errors.New("the peer holds no chain yet")}
@@ -617,7 +617,10 @@ func TestJoinDialsConfirmTheLanded(t *testing.T) {
 }
 
 // liveLink returns an established entry of the neighbor, retargeted
-// already so that no dial pass touches it.
+// already so that no dial pass touches it. The fixtures' link ports, 29000
+// up, lie below the kernel's ephemeral range, as the node's own link band
+// does: a revival binds its entry's local address, and a port in the range
+// is free only until any bind(:0) on the host takes it.
 func liveLink(ia addr.IA, port uint16) *links.Link {
 	return &links.Link{
 		NeighborIA: ia,
@@ -670,7 +673,7 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 
 	t.Run("a live neighbor", func(t *testing.T) {
 		z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000071),
-			retiredLink(rendezvousIA, f.addr, 40001), liveLink(rendezvousIA, 40011))
+			retiredLink(rendezvousIA, f.addr, 29001), liveLink(rendezvousIA, 29011))
 		z.dialJoins(context.Background())
 		want := []links.State{links.StateEstablished, links.StateRetired}
 		if got := statesOf(t, store, rendezvousIA); !slices.Equal(got, want) {
@@ -679,7 +682,7 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 	})
 
 	t.Run("the passive bound", func(t *testing.T) {
-		entries := []*links.Link{retiredLink(rendezvousIA, f.addr, 40003)}
+		entries := []*links.Link{retiredLink(rendezvousIA, f.addr, 29003)}
 		for i := range PassiveBound {
 			entries = append(entries,
 				liveLink(addr.MustIAFrom(20, 0xfd0000000080+addr.AS(i)), uint16(40100+2*i)))
@@ -693,7 +696,7 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 
 	t.Run("an answer naming a live neighbor", func(t *testing.T) {
 		z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000073),
-			retiredLink(other, f.addr, 40005), liveLink(rendezvousIA, 40011))
+			retiredLink(other, f.addr, 29005), liveLink(rendezvousIA, 29011))
 		z.dialJoins(context.Background())
 		if got := statesOf(t, store, other); !slices.Equal(got, retired) {
 			t.Errorf("the entry answered by a live neighbor = %v, want %v", got, retired)
@@ -705,7 +708,7 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 
 	t.Run("two retired entries of one neighbor", func(t *testing.T) {
 		z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000074),
-			retiredLink(rendezvousIA, f.addr, 40007), retiredLink(rendezvousIA, f.addr, 40009))
+			retiredLink(rendezvousIA, f.addr, 29007), retiredLink(rendezvousIA, f.addr, 29009))
 		z.dialJoins(context.Background())
 		want := []links.State{links.StateCandidate, links.StateRetired}
 		if got := statesOf(t, store, rendezvousIA); !slices.Equal(got, want) {
@@ -729,8 +732,8 @@ func TestStrandedRedialAcceptorMinted(t *testing.T) {
 	})
 	minted := &links.Link{
 		NeighborIA: rendezvousIA,
-		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
-		Remote:     netip.AddrPortFrom(host, 40002),
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
+		Remote:     netip.AddrPortFrom(host, 29002),
 		State:      links.StateRetired,
 	}
 	z, store := strandedDialer(t, zeroconfDraw, minted)
@@ -757,8 +760,8 @@ func TestJoinDialRetiresRedundantEntry(t *testing.T) {
 		cfg.IA = rendezvousIA
 	})
 	z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000075),
-		liveLink(rendezvousIA, 40011), &links.Link{
-			Local:      netip.MustParseAddrPort("127.0.0.1:40021"),
+		liveLink(rendezvousIA, 29011), &links.Link{
+			Local:      netip.MustParseAddrPort("127.0.0.1:29021"),
 			Rendezvous: f.addr,
 			State:      links.StateCandidate,
 		})
@@ -808,8 +811,8 @@ func TestStrandedRedialFreshAddress(t *testing.T) {
 	}
 
 	t.Run("held", func(t *testing.T) {
-		retired := retiredLink(rendezvousIA, f.addr, 40001)
-		holder := liveLink(addr.MustIAFrom(20, 0xfd0000000076), 40031)
+		retired := retiredLink(rendezvousIA, f.addr, 29001)
+		holder := liveLink(addr.MustIAFrom(20, 0xfd0000000076), 29031)
 		holder.Local = retired.Local
 		revived, accepted := revive(t, addr.MustIAFrom(20, 0xfd0000000077), retired, holder)
 		if revived.State != links.StateCandidate {
@@ -826,7 +829,7 @@ func TestStrandedRedialFreshAddress(t *testing.T) {
 	})
 
 	t.Run("free", func(t *testing.T) {
-		retired := retiredLink(rendezvousIA, f.addr, 40003)
+		retired := retiredLink(rendezvousIA, f.addr, 29003)
 		revived, accepted := revive(t, addr.MustIAFrom(20, 0xfd0000000078), retired)
 		if revived.State != links.StateCandidate || revived.Local != retired.Local {
 			t.Errorf("the revived entry = %v on %v, want a candidate on its own %v",
@@ -839,7 +842,7 @@ func TestStrandedRedialFreshAddress(t *testing.T) {
 }
 
 // fakeSeen is where the fake link service's acceptor sees its requesters.
-const fakeSeen = "203.0.113.200:40000"
+const fakeSeen = "203.0.113.200:29000"
 
 // fakeLinkServiceClient answers every link request with the side the reply
 // it holds names, seeing the requester at fakeSeen with its echo
@@ -920,7 +923,7 @@ func TestProviderAddresses(t *testing.T) {
 	}
 	z.directory = NewNodeDirectory(NodeDirectoryConfig{IA: directoryIA})
 	held, translated := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.1")
-	z.seen(1, netip.AddrPortFrom(translated, 40001), false)
+	z.seen(1, netip.AddrPortFrom(translated, 29001), false)
 	if got := z.directory.links[1]; got != translated {
 		t.Errorf("the reported link joins the attachment at %v, want %v", got, translated)
 	}
@@ -954,11 +957,11 @@ func TestProviderAddresses(t *testing.T) {
 		}
 	}
 	resigned()
-	z.seen(1, netip.AddrPortFrom(translated, 40001), true)
+	z.seen(1, netip.AddrPortFrom(translated, 29001), true)
 	if !resigned() {
 		t.Error("a changed answer woke no signing")
 	}
-	z.seen(1, netip.AddrPortFrom(translated, 40001), true)
+	z.seen(1, netip.AddrPortFrom(translated, 29001), true)
 	if resigned() {
 		t.Error("an unchanged report woke the signing")
 	}
@@ -1058,7 +1061,7 @@ func linkClientOf(fakes map[*links.Link]*fakeLinkServiceClient) *linkClient {
 // rendezvous port answered there, and the mode asked for; and the node
 // records what the reply reports of it, on the entry's interface.
 func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
-	l := liveLink(linkIA, 40091)
+	l := liveLink(linkIA, 29091)
 	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "127.0.0.1:4242", IfId: 9}}
 	c := linkClientOf(map[*links.Link]*fakeLinkServiceClient{l: fake})
 	var echoed []netip.AddrPort
@@ -1114,7 +1117,7 @@ func TestLinkClientExchangesWhatEachEndSees(t *testing.T) {
 // naming no known mode fails the request, and the node records nothing it
 // reports.
 func TestLinkClientRefusesAnUnknownMode(t *testing.T) {
-	l := liveLink(linkIA, 40091)
+	l := liveLink(linkIA, 29091)
 	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "127.0.0.1:4242", IfId: 9}, answers: 7}
 	c := linkClientOf(map[*links.Link]*fakeLinkServiceClient{l: fake})
 	recorded := false
@@ -1190,7 +1193,7 @@ func TestConfirmRecordsTheObservation(t *testing.T) {
 			z.Wire(topology.Environment{Store: store, Bus: b})
 			l := &links.Link{
 				NeighborIA: linkIA,
-				Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
+				Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
 				Remote:     netip.MustParseAddrPort("203.0.113.9:26000"),
 				State:      links.StateEstablished,
 			}
@@ -1260,7 +1263,7 @@ func TestConfirmAsksTheFloorsMode(t *testing.T) {
 			}
 			l := &links.Link{
 				NeighborIA: linkIA,
-				Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
+				Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
 				Remote:     netip.MustParseAddrPort("203.0.113.9:26000"),
 				State:      tc.state,
 				Mode:       tc.mode,
@@ -1291,7 +1294,7 @@ func TestConfirmLandsThePeersMode(t *testing.T) {
 	z.Wire(topology.Environment{Store: store, Bus: b})
 	l := &links.Link{
 		NeighborIA: linkIA,
-		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
 		Remote:     netip.MustParseAddrPort("203.0.113.9:26000"),
 		RemoteIfID: 7,
 		State:      links.StateEstablished,
@@ -1336,10 +1339,10 @@ func TestFollowKeepsTheLocatorOnTheFlow(t *testing.T) {
 			}
 			return l
 		}
-		moved := entry(linkIA, 40001, links.StateEstablished)
-		failing := entry(linkIA2, 40002, links.StateEstablished)
-		candidate := entry(addr.MustIAFrom(20, 0xfd0000000034), 40003, links.StateCandidate)
-		steady := entry(addr.MustIAFrom(20, 0xfd0000000035), 40004, links.StateEstablished)
+		moved := entry(linkIA, 29001, links.StateEstablished)
+		failing := entry(linkIA2, 29002, links.StateEstablished)
+		candidate := entry(addr.MustIAFrom(20, 0xfd0000000034), 29003, links.StateCandidate)
+		steady := entry(addr.MustIAFrom(20, 0xfd0000000035), 29004, links.StateEstablished)
 		flow := func(port uint16) netip.AddrPort {
 			return netip.AddrPortFrom(netip.MustParseAddr("198.51.100.7"), port)
 		}
@@ -1410,7 +1413,7 @@ func TestFollowKeepsTheLocatorOnTheFlow(t *testing.T) {
 // lower ISD-AS; a link whose verdict comes back is forgotten, its next down
 // period counted afresh.
 func TestRepunchDue(t *testing.T) {
-	punched := liveLink(linkIA, 40041)
+	punched := liveLink(linkIA, 29041)
 	punched.IfID = 4
 	entries := []*links.Link{punched}
 	down := map[uint16]bool{4: false}
@@ -1493,7 +1496,7 @@ func TestRepunchDue(t *testing.T) {
 // aimed at the peer's reflexive address, and its link request lands; a
 // failed punch leaves the entry as it was.
 func TestRepunchMovesTheLink(t *testing.T) {
-	standing := liveLink(linkIA, 40051)
+	standing := liveLink(linkIA, 29051)
 	z, store := wiredProvider(t, rendezvousIA, standing)
 	theirs := netip.MustParseAddrPort("127.0.0.1:26001")
 	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: theirs.String(), IfId: 8}}
@@ -1569,7 +1572,7 @@ func TestUpkeepRepunchesOnTheViews(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				standing := liveLink(linkIA, 40071)
+				standing := liveLink(linkIA, 29071)
 				z, _ := wiredProvider(t, rendezvousIA, standing)
 				id := bus.DirectoryID{5}
 				view := func(ownUnanswered, peerUnanswered bool) bus.Directory {
@@ -1607,7 +1610,7 @@ func TestUpkeepRepunchesOnTheViews(t *testing.T) {
 // answers there, or that joins no directory.
 func TestPunchedLinks(t *testing.T) {
 	entry := func(ia addr.IA, ifID uint16) *links.Link {
-		l := liveLink(ia, 40080+ifID)
+		l := liveLink(ia, 29080+ifID)
 		l.IfID = ifID
 		return l
 	}
@@ -1638,7 +1641,7 @@ func TestPunchedLinks(t *testing.T) {
 // the least round trip reported, one with none reported last.
 func TestPickReflector(t *testing.T) {
 	entry := func(ia addr.IA, ifID uint16, state links.State) *links.Link {
-		l := liveLink(ia, 40060+ifID)
+		l := liveLink(ia, 29060+ifID)
 		l.IfID, l.State = ifID, state
 		return l
 	}

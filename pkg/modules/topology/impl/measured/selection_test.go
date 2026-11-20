@@ -1922,7 +1922,7 @@ func TestSelectionEvictsOutsideLinksFirst(t *testing.T) {
 // answers.
 func TestLastReflectors(t *testing.T) {
 	entry := func(ia addr.IA, ifID uint16, state links.State) *links.Link {
-		l := liveLink(ia, 40090+ifID)
+		l := liveLink(ia, 29090+ifID)
 		l.IfID, l.State = ifID, state
 		return l
 	}
@@ -3260,8 +3260,8 @@ func TestSelectionSweepCandidateWindow(t *testing.T) {
 		f.sel.cfg.Window = 10 * time.Millisecond
 		unconfirmed := &links.Link{
 			NeighborIA: selPeer,
-			Local:      netip.MustParseAddrPort("127.0.0.1:40003"),
-			Remote:     netip.MustParseAddrPort("127.0.0.1:40004"),
+			Local:      netip.MustParseAddrPort("127.0.0.1:29003"),
+			Remote:     netip.MustParseAddrPort("127.0.0.1:29004"),
 			State:      links.StateCandidate,
 		}
 		if err := f.store.Insert(context.Background(), unconfirmed); err != nil {
@@ -3320,8 +3320,8 @@ func TestSelectionSweepGrace(t *testing.T) {
 		answering := insertCandidate(selA)
 		_ = insertCandidate(selB)
 		unnamed := &links.Link{
-			Local:  netip.MustParseAddrPort("127.0.0.1:40003"),
-			Remote: netip.MustParseAddrPort("127.0.0.1:40004"),
+			Local:  netip.MustParseAddrPort("127.0.0.1:29003"),
+			Remote: netip.MustParseAddrPort("127.0.0.1:29004"),
 			State:  links.StateCandidate,
 		}
 		if err := f.store.Insert(context.Background(), unnamed); err != nil {
@@ -3371,8 +3371,8 @@ func TestSelectionCancelledPassLandsNothing(t *testing.T) {
 		f.sel.cfg.Latencies = latencies
 		if err := f.store.Insert(context.Background(), &links.Link{
 			NeighborIA: selB,
-			Local:      netip.MustParseAddrPort("127.0.0.1:40003"),
-			Remote:     netip.MustParseAddrPort("127.0.0.1:40004"),
+			Local:      netip.MustParseAddrPort("127.0.0.1:29003"),
+			Remote:     netip.MustParseAddrPort("127.0.0.1:29004"),
 			State:      links.StateCandidate,
 		}); err != nil {
 			t.Fatal(err)
@@ -3955,7 +3955,7 @@ func TestSelectionRendezvousGuard(t *testing.T) {
 	}
 	// Each entry takes its own local address: the store refuses two live
 	// entries on one.
-	port := uint16(40000)
+	port := uint16(29000)
 	entry := func(t *testing.T, claimed addr.IA) *links.Link {
 		t.Helper()
 		port++
@@ -4123,7 +4123,7 @@ func TestSelectionLosesRecordRace(t *testing.T) {
 		Store:    store,
 		LinkHost: netip.MustParseAddr("127.0.0.1"),
 	}}
-	recorded := liveLink(selA, 40001)
+	recorded := liveLink(selA, 29001)
 	recorded.State = links.StateCandidate
 	if err := store.Insert(context.Background(), recorded); err != nil {
 		t.Fatal(err)
@@ -4175,8 +4175,8 @@ func TestSelectionRejoinTakesRetiredLocal(t *testing.T) {
 		cfg.IA = rendezvousIA
 	})
 	host := netip.MustParseAddr("127.0.0.1")
-	retiredSide := netip.AddrPortFrom(host, 40001)
-	peerSide := netip.AddrPortFrom(host, 40002)
+	retiredSide := netip.AddrPortFrom(host, 29001)
+	peerSide := netip.AddrPortFrom(host, 29002)
 	if err := peer.store.Insert(ctx, &links.Link{
 		NeighborIA: selIA,
 		Local:      peerSide,
@@ -4197,10 +4197,10 @@ func TestSelectionRejoinTakesRetiredLocal(t *testing.T) {
 			// An earlier retired link to the neighbor, and a later one to
 			// another neighbor: neither is the address the neighbor's side
 			// names.
-			{NeighborIA: rendezvousIA, Local: netip.AddrPortFrom(host, 40003),
+			{NeighborIA: rendezvousIA, Local: netip.AddrPortFrom(host, 29003),
 				Remote: peerSide, State: links.StateRetired, Retired: now.Add(-time.Hour)},
-			{NeighborIA: selB, Local: netip.AddrPortFrom(host, 40004),
-				Remote: netip.AddrPortFrom(host, 40005), State: links.StateRetired,
+			{NeighborIA: selB, Local: netip.AddrPortFrom(host, 29004),
+				Remote: netip.AddrPortFrom(host, 29005), State: links.StateRetired,
 				Retired: now.Add(time.Minute)},
 			{NeighborIA: rendezvousIA, Local: retiredSide, Remote: peerSide,
 				State: links.StateRetired, Retired: now},

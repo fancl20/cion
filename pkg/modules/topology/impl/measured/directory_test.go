@@ -1343,7 +1343,7 @@ func (f *fabric) publishLinks(n *fabricNode) {
 			Entry: links.Link{IfID: ifID, NeighborIA: neighbor, State: links.StateEstablished},
 			// The port is the far end's link socket; the attachments read the
 			// host alone.
-			Observed: netip.AddrPortFrom(f.seen[[2]addr.IA{n.ia, neighbor}], 40000+ifID),
+			Observed: netip.AddrPortFrom(f.seen[[2]addr.IA{n.ia, neighbor}], 29000+ifID),
 		})
 	}
 	f.mtx.Unlock()

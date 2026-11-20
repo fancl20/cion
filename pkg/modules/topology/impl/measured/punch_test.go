@@ -218,7 +218,7 @@ func awaitOpen(t *testing.T, conn underlay.UDPConn, nonce [16]byte, from netip.A
 // interface ID kept, aimed at the caller's reflexive address, and the
 // caller's socket has the opens from the fresh address.
 func TestPunchLinkMovesADownEntry(t *testing.T) {
-	standing := liveLink(linkIA, 40001)
+	standing := liveLink(linkIA, 29001)
 	standing.RemoteIfID = 6
 	svc := punchService(t, func(s *LinkService) {
 		if err := s.Store.Insert(context.Background(), standing); err != nil {
@@ -360,7 +360,7 @@ func TestPunchRefusals(t *testing.T) {
 	}, {
 		name: "a standing link that is up",
 		mutate: func(s *LinkService) {
-			if err := s.Store.Insert(context.Background(), liveLink(linkIA, 40001)); err != nil {
+			if err := s.Store.Insert(context.Background(), liveLink(linkIA, 29001)); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -370,7 +370,7 @@ func TestPunchRefusals(t *testing.T) {
 	}, {
 		name: "a down standing link paired with another interface",
 		mutate: func(s *LinkService) {
-			standing := liveLink(linkIA, 40001)
+			standing := liveLink(linkIA, 29001)
 			standing.RemoteIfID = 9
 			if err := s.Store.Insert(context.Background(), standing); err != nil {
 				t.Fatal(err)
@@ -390,7 +390,7 @@ func TestPunchRefusals(t *testing.T) {
 		name: "the passive bound",
 		mutate: func(s *LinkService) {
 			s.MaxPassive = 1
-			if err := s.Store.Insert(context.Background(), liveLink(linkIA2, 40002)); err != nil {
+			if err := s.Store.Insert(context.Background(), liveLink(linkIA2, 29002)); err != nil {
 				t.Fatal(err)
 			}
 		},

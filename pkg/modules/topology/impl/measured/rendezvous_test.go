@@ -212,7 +212,7 @@ func TestRendezvousLosesRecordRace(t *testing.T) {
 		store = &staleStore{DB: cfg.Store.(*memory.DB)}
 		cfg.Store = store
 	})
-	recorded := liveLink(rendezvousIA, 40001)
+	recorded := liveLink(rendezvousIA, 29001)
 	if err := store.Insert(context.Background(), recorded); err != nil {
 		t.Fatal(err)
 	}
@@ -269,8 +269,8 @@ func TestRendezvousLosesPortRace(t *testing.T) {
 // authenticates cannot hand the data plane a link set it refuses.
 func TestRendezvousRefusesTakenRemote(t *testing.T) {
 	f := newRendezvousFixture(t, nil)
-	taken := liveLink(rendezvousIA, 40001)
-	unproven := liveLink(strangerKeyIA, 40003)
+	taken := liveLink(rendezvousIA, 29001)
+	unproven := liveLink(strangerKeyIA, 29003)
 	unproven.State = links.StateCandidate
 	for _, l := range []*links.Link{taken, unproven} {
 		if err := f.store.Insert(context.Background(), l); err != nil {
@@ -405,8 +405,8 @@ func TestRendezvousLinkCap(t *testing.T) {
 	claim := netip.MustParseAddrPort("127.0.0.1:4242")
 	if err := f.store.Insert(context.Background(), &links.Link{
 		NeighborIA: strangerKeyIA,
-		Local:      netip.MustParseAddrPort("127.0.0.1:40001"),
-		Remote:     netip.MustParseAddrPort("127.0.0.1:40002"),
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
+		Remote:     netip.MustParseAddrPort("127.0.0.1:29002"),
 		State:      links.StateEstablished,
 	}); err != nil {
 		t.Fatal(err)
