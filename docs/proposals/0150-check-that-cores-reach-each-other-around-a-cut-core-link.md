@@ -75,3 +75,13 @@ both, each of the two:
     to** (ADR-0046, decision 1, undone), it fails waiting for B's core
     segment across C.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the lab, in
+    [corering_test.go](/internal/testnetwork/corering_test.go).
+*   **The lab, repeated.** It passed 20 runs of 20, and two under the race
+    detector.
+*   **Against a build whose cores propagate nothing to the cores they link
+    to,** it fails waiting for B's core segment across C.
+*   **The pipeline passed.**
