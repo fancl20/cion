@@ -173,3 +173,31 @@ minutes. It reports:
 *   **The traffic-moves lab** passes as before on the factored branches.
 *   **The benchmark,** five runs of each load.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the elastic flows, in
+    [elastic.go](/internal/testnetwork/elastic.go); the labs and the
+    benchmark, in [elastic_test.go](/internal/testnetwork/elastic_test.go);
+    `bootTwoBranches`, in [brake_test.go](/internal/testnetwork/brake_test.go).
+*   **The labs, repeated.** Each passed 20 runs of 20, and two under the race
+    detector, where the overflowing flows' lab took 31 seconds and the Reno
+    lab 55. The traffic-moves lab and its benchmark passed three runs each.
+*   **Mutations.** Against a build whose lease ignores its source's held
+    traffic, the overflowing flows' lab failed 8 runs of 8. Against
+    `0e3d41d`, it failed 6 of 8; in the other two, the load's first step past
+    B's uplink read hot by its marks.
+*   **The benchmark,** five runs of each load:
+    *   One Reno flow lost 0.7% of its datagrams, and A held none of its
+        traffic back. The lease left B once in every run, on price: the flow
+        keeps a standing queue in the uplink beyond the brake, which releases
+        within seconds of each cut, and the probes wait in that queue.
+        Watched for ten minutes, the lease moved three times, before ADR-0047
+        as after.
+    *   Sixteen Reno flows lost 21.7%, from 18.7 to 25.5: at windows of one or
+        two datagrams, they back off no further. A held their traffic back
+        for up to 12 seconds, and the lease left B for running hot in three
+        runs of five.
+    *   One BBR flow lost 2.8%, four lost 9.5%, and one over the long legs
+        5.8%. A held none of their traffic back, and the lease never moved.
+*   **The pipeline passed.**

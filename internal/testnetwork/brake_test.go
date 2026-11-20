@@ -130,6 +130,39 @@ func TestBenchBrakeTowardAQueue(t *testing.T) {
 	})
 }
 
+// twoBranches is the network of two branches between the core A and D: one
+// through B, one through C, each pinning its link to D.
+type twoBranches struct {
+	a, b, c, d *Node
+	viaB, viaC segment.LinkID
+}
+
+// bootTwoBranches boots the two branches, each leg's one-way delay through B
+// and through C as given, and waits for the core to reach D through B.
+func bootTwoBranches(t *testing.T, f *fabric.Fabric, wpki *webpkitest.CA, legB, legC time.Duration) twoBranches {
+	t.Helper()
+	nodes := bootFabricTopology(t, f, wpki, staticTopology{
+		core:  brakeA,
+		nodes: []addr.IA{brakeA, brakeB, brakeC, brakeD},
+		links: [][2]addr.IA{{brakeA, brakeB}, {brakeB, brakeD}, {brakeA, brakeC}, {brakeC, brakeD}},
+		pins:  map[[2]addr.IA]uint16{{brakeB, brakeD}: brakeIfID, {brakeC, brakeD}: otherIfID},
+	})
+	n := twoBranches{
+		a: nodes[brakeA], b: nodes[brakeB], c: nodes[brakeC], d: nodes[brakeD],
+		viaB: segment.LinkID{IA: brakeB, IfID: brakeIfID},
+		viaC: segment.LinkID{IA: brakeC, IfID: otherIfID},
+	}
+	f.Delay(n.a.Host(), n.b.Host(), legB)
+	f.Delay(n.b.Host(), n.d.Host(), legB)
+	f.Delay(n.a.Host(), n.c.Host(), legC)
+	f.Delay(n.c.Host(), n.d.Host(), legC)
+	PollVirtual(t, brakeBudget, "the core to reach D through B", func() bool {
+		pick, err := n.a.App().Provider().Choose(t.Context(), brakeD)
+		return err == nil && slices.Contains(pick.Links, n.viaB) && pingFrom(t.Context(), n.a, brakeD, n.d.Host())
+	})
+	return n
+}
+
 // trafficMoves is the lab of traffic moving between links: the core's flow
 // to D rides the quicker branch through B, whose thin uplink brakes B's link
 // to D, until the core's link to B is cut and the flow moves to the branch
@@ -149,27 +182,9 @@ type trafficMoves struct {
 // C's link.
 func startTrafficMoves(t *testing.T, f *fabric.Fabric, wpki *webpkitest.CA) trafficMoves {
 	t.Helper()
-	nodes := bootFabricTopology(t, f, wpki, staticTopology{
-		core:  brakeA,
-		nodes: []addr.IA{brakeA, brakeB, brakeC, brakeD},
-		links: [][2]addr.IA{{brakeA, brakeB}, {brakeB, brakeD}, {brakeA, brakeC}, {brakeC, brakeD}},
-		pins:  map[[2]addr.IA]uint16{{brakeB, brakeD}: brakeIfID, {brakeC, brakeD}: otherIfID},
-	})
-	a, b, c, d := nodes[brakeA], nodes[brakeB], nodes[brakeC], nodes[brakeD]
-	f.Delay(a.Host(), b.Host(), 5*time.Millisecond)
-	f.Delay(b.Host(), d.Host(), 5*time.Millisecond)
-	f.Delay(a.Host(), c.Host(), 20*time.Millisecond)
-	f.Delay(c.Host(), d.Host(), 20*time.Millisecond)
-	lab := trafficMoves{
-		b:    b,
-		c:    c,
-		viaB: segment.LinkID{IA: brakeB, IfID: brakeIfID},
-		viaC: segment.LinkID{IA: brakeC, IfID: otherIfID},
-	}
-	PollVirtual(t, brakeBudget, "the core to reach D through B", func() bool {
-		pick, err := a.App().Provider().Choose(t.Context(), brakeD)
-		return err == nil && slices.Contains(pick.Links, lab.viaB) && pingFrom(t.Context(), a, brakeD, d.Host())
-	})
+	n := bootTwoBranches(t, f, wpki, 5*time.Millisecond, 20*time.Millisecond)
+	a, b, d := n.a, n.b, n.d
+	lab := trafficMoves{b: b, c: n.c, viaB: n.viaB, viaC: n.viaC}
 	f.Uplink(flowLabRate, flowLabQueue, b.Host())
 
 	lab.toD = StartFlow(t, a, d, flowLabPort, 2*flowLabRate, flowLabSize)
