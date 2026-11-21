@@ -72,6 +72,13 @@ func boundsAt(name string, rtt time.Duration, answered int) weighedAt {
 	return w
 }
 
+// troughAt returns the weighed estimate a steady round trip's trough comes
+// from, read over the bounds' span: its value at both its bounds, over the
+// last scion.TroughSamples samples.
+func troughAt(name string, rtt time.Duration) weighedAt {
+	return weighedAt{Name: name, Span: scion.BoundSpan, Value: rtt, Lo: rtt, Hi: rtt, Answered: scion.TroughSamples}
+}
+
 // pairsAt returns the weighed estimate a link's steady pairs give, read
 // over the passive span, with the bounds boundsAt gives.
 func pairsAt(name string, rtt time.Duration, answered int) weighedAt {
@@ -305,9 +312,9 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 			direct, price := pairsAt("direct", 24*ms, pairs), pairsAt("price", 44*ms, pairs)
 			return []recorded{
 				{Change: RetirementAnnounced, Subject: selB.String(), Why: useless,
-					Weighed: []weighedAt{boundsAt("direct", 36*ms, scion.BoundSamples), tierPrice("survivors")}},
+					Weighed: []weighedAt{troughAt("direct", 36*ms), tierPrice("survivors")}},
 				{Change: RetirementAnnounced, Subject: selC.String(), Why: useless,
-					Weighed: []weighedAt{boundsAt("direct", 30*ms, scion.BoundSamples), tierPrice("survivors")}},
+					Weighed: []weighedAt{troughAt("direct", 30*ms), tierPrice("survivors")}},
 				{Change: PromotionAnnounced, Subject: selD.String(), Why: beaten, Line: 2 * scion.TransitPenalty,
 					Weighed: []weighedAt{pairsAt("direct", 24*ms, 2*PairsPerWindow), pairsAt("price", 44*ms, 2*PairsPerWindow)}},
 				{Change: LinkDrained, Subject: selB.String(), From: linkName(f.ifID(t, selB)),
@@ -349,7 +356,7 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 		want: func(t *testing.T, f *selFixture) []recorded {
 			// The survivors are the least of three read routes avoiding
 			// A's link.
-			direct := boundsAt("direct", 18*ms, scion.BoundSamples)
+			direct := troughAt("direct", 18*ms)
 			crossing := boundsAt("crossing", 30*ms+transitCost, steadyBounds)
 			survivors := boundsAt("survivors", 8*ms+transitCost, 3*steadyBounds)
 			return []recorded{
@@ -374,7 +381,7 @@ func TestSelectionRecordsRetirements(t *testing.T) {
 		want: func(t *testing.T, f *selFixture) []recorded {
 			return []recorded{
 				{Change: RetirementAnnounced, Subject: selA.String(), Why: useless,
-					Weighed: []weighedAt{boundsAt("direct", 18*ms, scion.BoundSamples),
+					Weighed: []weighedAt{troughAt("direct", 18*ms),
 						boundsAt("survivors", 10*ms+transitCost, 3*steadyBounds)}},
 				{Change: LinkDrained, Subject: selA.String(), From: linkName(f.ifID(t, selA)),
 					Why: "the clusters link its units elsewhere"},
@@ -419,7 +426,7 @@ func TestSelectionRecordsWithdrawals(t *testing.T) {
 	// least of three read routes.
 	announcedA := recorded{Change: RetirementAnnounced, Subject: selA.String(),
 		Why: "a window found its link useless", Weighed: []weighedAt{
-			boundsAt("direct", 18*ms, scion.BoundSamples), boundsAt("survivors", 8*ms+transitCost, 3*steadyBounds)}}
+			troughAt("direct", 18*ms), boundsAt("survivors", 8*ms+transitCost, 3*steadyBounds)}}
 	withdrawn := func(change string, ia addr.IA, why string) recorded {
 		return recorded{Change: change, Subject: ia.String(), Why: why}
 	}

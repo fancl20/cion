@@ -112,11 +112,11 @@ func evictedVerdict(e target, admitted verdict, victim *links.Link, ts []tier) v
 }
 
 // uselessWeighed returns what a link's useless test weighed: the direct
-// side, and at the tier's level the routes crossing the link and the
-// survivors, those that price; the direct side's alone for a peer the window
-// classed into no tier.
+// side's trough round trip, and at the tier's level the routes crossing the
+// link and the survivors, those that price; the direct side's alone for a
+// peer the window classed into no tier.
 func uselessWeighed(t *tier, ia addr.IA, sm sample) []evidence.Weighed {
-	weighed := []evidence.Weighed{{Name: "direct", Estimate: sm.bounds}}
+	weighed := []evidence.Weighed{{Name: "direct", Estimate: sm.trough}}
 	if t == nil {
 		return weighed
 	}

@@ -311,6 +311,10 @@ alternative to a link, and a link whose echoes took one is neither retired nor
 evicted. A link whose control messages the load loses stays up in demand mode
 on the echoes
 ([ADR-0043](/docs/adrs/0043-grow-capacity-between-nodes-under-load.md)).
+The useless test weighs a link at its trough, the second shortest of its last
+ten cool echoes, so a queue the link's own traffic fills and drains, which
+nothing marks, does not retire it
+([ADR-0048](/docs/adrs/0048-judge-a-link-useless-by-its-trough-round-trip.md)).
 
 ### Endhost service
 

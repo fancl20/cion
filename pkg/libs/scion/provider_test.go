@@ -1750,6 +1750,45 @@ func TestBoundsEstimate(t *testing.T) {
 	}
 }
 
+// TestTroughEstimate checks the trough round trip: the 20th percentile by
+// nearest rank of the last TroughSamples answered, divided by their
+// delivery, its bounds at its value; none for no answered sample. Two round
+// trips through a drained queue among lifted ones set it, and one does not.
+func TestTroughEstimate(t *testing.T) {
+	ms := time.Millisecond
+	now := time.Now()
+	if e := TroughEstimate(nil, now); e.Answered != 0 || e.HasLo || e.HasHi {
+		t.Errorf("no samples: %+v, want none", e)
+	}
+	// A queue that drains as it fills: all but two round trips lifted.
+	twice := append(slices.Repeat([]time.Duration{60 * ms}, TroughSamples-2), 20*ms, 20*ms)
+	e := TroughEstimate(heardAt(now, twice), now)
+	if e.Value != 20*ms || e.Lo != 20*ms || e.Hi != 20*ms || !e.HasLo || !e.HasHi || e.Answered != TroughSamples {
+		t.Errorf("two drained in %d: %+v, want 20ms at both bounds over %d", TroughSamples, e, TroughSamples)
+	}
+	// All but one lifted: the one drained round trip lies below the
+	// percentile's rank.
+	once := append(slices.Repeat([]time.Duration{60 * ms}, TroughSamples-1), 20*ms)
+	if e := TroughEstimate(heardAt(now, once), now); e.Value != 60*ms {
+		t.Errorf("one drained in %d: %v, want 60ms", TroughSamples, e.Value)
+	}
+	// Older, shorter round trips before the last TroughSamples: the trough
+	// reads the last.
+	samples := append(heardAt(now, []time.Duration{5 * ms, 5 * ms}), heardAt(now, once)...)
+	if e := TroughEstimate(samples, now); e.Value != 60*ms || e.Answered != TroughSamples {
+		t.Errorf("two older 5ms before the last %d: %v over %d, want 60ms over %d", TroughSamples, e.Value,
+			e.Answered, TroughSamples)
+	}
+	// Half the last TroughSamples lost: the trough read over its delivery.
+	halved := heardAt(now, slices.Repeat([]time.Duration{20 * ms}, TroughSamples))
+	for i := range TroughSamples / 2 {
+		halved[i] = bus.PathSample{At: now, Lost: true}
+	}
+	if e := TroughEstimate(halved, now); e.Value != 40*ms {
+		t.Errorf("half lost: %v, want 40ms", e.Value)
+	}
+}
+
 // TestPublishedEstimate checks the estimate a published round trip states:
 // the values published, of the bounds' own kind, so that it weighs against
 // a bounds estimate read from samples.

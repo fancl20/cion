@@ -325,19 +325,20 @@ func measureExcluded(
 	return ex
 }
 
-// judge reads an up link's useless test off its tier this window, the
-// direct side of the link's own neighbor given. Better when the link helps
-// no one: its exclusion keeps the tier's route count and cuts no member off,
-// and the survivors beat the read routes crossing the link, for the tier and
-// for every member those routes reach, and the neighbor's direct side, each
-// by no line. Not better once the link helps anyone, so a pair between
-// promotion's line and no help at all keeps its link. Undecided while no
-// read route prices the tier, the freshest survivor went unanswered, a
-// member's routes none read, or a comparison lacks its evidence — a member
-// the survivors reach but no read survivor prices among them: a price
-// unknown is not unchanged. A link no answered route avoids decides
-// nothing: the cut-critical link, which no useless retirement takes.
-func judge(t *tier, ia addr.IA, direct evidence.Estimate) evidence.Verdict {
+// judge reads an up link's useless test off its tier this window, the trough
+// round trip of the direct side of the link's own neighbor given. Better
+// when the link helps no one: its exclusion keeps the tier's route count and
+// cuts no member off, and the survivors beat the read routes crossing the
+// link, for the tier and for every member those routes reach, and the
+// neighbor's trough round trip, each by no line. Not better once the link
+// helps anyone, so a pair between promotion's line and no help at all keeps
+// its link. Undecided while no read route prices the tier, the freshest
+// survivor went unanswered, a member's routes none read, or a comparison
+// lacks its evidence — a member the survivors reach but no read survivor
+// prices among them: a price unknown is not unchanged. A link no answered
+// route avoids decides nothing: the cut-critical link, which no useless
+// retirement takes.
+func judge(t *tier, ia addr.IA, trough evidence.Estimate) evidence.Verdict {
 	ex, ok := excludedOf(t, ia)
 	if !ok {
 		return evidence.Undecided
@@ -345,7 +346,7 @@ func judge(t *tier, ia addr.IA, direct evidence.Estimate) evidence.Verdict {
 	if ex.routes != t.routes || len(ex.cutOff) > 0 {
 		return evidence.NotBetter
 	}
-	verdicts := []evidence.Verdict{compare(ex.survivorsOf[ia], direct, 0)}
+	verdicts := []evidence.Verdict{beatsTrough(ex.survivorsOf[ia], trough)}
 	if ex.crossing.Answered > 0 {
 		verdicts = append(verdicts, compare(ex.survivors, ex.crossing, 0))
 	}
@@ -543,6 +544,15 @@ func compare(a, b evidence.Estimate, line time.Duration) evidence.Verdict {
 		return evidence.Undecided
 	}
 	return evidence.Beats(a, b, line)
+}
+
+// beatsTrough weighs whether a beats the trough round trip as compare does,
+// the trough taken for an estimate of a's kind: better when a's upper bound
+// lies at or below the trough, where both the trough's bounds lie, not
+// better when a's lower bound lies above it.
+func beatsTrough(a, trough evidence.Estimate) evidence.Verdict {
+	trough.Kind = a.Kind
+	return compare(a, trough, 0)
 }
 
 // byBand weighs whether a beats b by the band of their values: what the

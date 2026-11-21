@@ -425,6 +425,11 @@ type sample struct {
 	// scion.BoundsEstimate read the instrument's cool probes, or its last
 	// value's; zero when none of the window's probes answered.
 	reading, bounds evidence.Estimate
+	// trough is the estimate of the direct side's trough round trip, as
+	// scion.TroughEstimate reads the instrument's cool probes, whatever load
+	// lies within scion.ReadingSpan; zero when none of them answered, and
+	// for a candidate the window reads from its history.
+	trough evidence.Estimate
 	// candidates are the routes to the peer, each one's cost its reading.
 	candidates []scion.Candidate
 	// baseline points into candidates at the peer's freshest clean route,
@@ -738,6 +743,7 @@ func (s *selection) measure(
 		sm, by, got := s.probe(ctx, e, l)
 		now := time.Now()
 		sm.readDirect(s.read(by, got, now))
+		sm.trough = troughOf(s.history[by], now)
 		sm.loaded = s.loadedBy(by, now)
 		return sm
 	}
@@ -749,11 +755,15 @@ func (s *selection) measure(
 	if sm.direct > 0 {
 		got = outcomes{rtts: []time.Duration{sm.direct}}
 	}
-	reading, bounds := s.read(by, got, time.Now())
+	now := time.Now()
+	reading, bounds := s.read(by, got, now)
 	if sm.bounds.Answered > 0 {
 		reading, bounds = sm.reading, sm.bounds
 	}
 	sm.readDirect(reading, bounds)
+	if sm.trough.Answered == 0 {
+		sm.trough = troughOf(s.history[by], now)
+	}
 	return sm
 }
 
@@ -887,16 +897,29 @@ func (s *selection) reading(by instrument, hs []heard, now time.Time) (reading, 
 // the bounds', over the last scion.BoundSamples within scion.BoundSpan;
 // zeros when no cool round trip lies within the reading's span.
 func readingOf(hs []heard, now time.Time) (reading, bounds evidence.Estimate) {
+	samples := cool(hs)
+	if reading = scion.ReadingEstimate(samples, now); reading.Answered == 0 {
+		return evidence.Estimate{}, evidence.Estimate{}
+	}
+	return reading, scion.BoundsEstimate(samples, now)
+}
+
+// troughOf returns the estimate the direct side's trough round trip comes
+// from over the cool outcomes heard before now, as scion.TroughEstimate
+// reads them.
+func troughOf(hs []heard, now time.Time) evidence.Estimate {
+	return scion.TroughEstimate(cool(hs), now)
+}
+
+// cool returns the outcomes taken while cool as samples.
+func cool(hs []heard) []bus.PathSample {
 	var samples []bus.PathSample
 	for _, h := range hs {
 		if !h.loaded {
 			samples = append(samples, bus.PathSample{At: h.at, RTT: h.rtt, Lost: h.lost})
 		}
 	}
-	if reading = scion.ReadingEstimate(samples, now); reading.Answered == 0 {
-		return evidence.Estimate{}, evidence.Estimate{}
-	}
-	return reading, scion.BoundsEstimate(samples, now)
+	return samples
 }
 
 // readDirect sets the direct side's estimates, and the reading and bounds
@@ -1555,12 +1578,13 @@ func (s *selection) preferred(v *coordView, ranked []target, takes func(target) 
 	return append(allowed, others...)
 }
 
-// judge reads an up link's useless test, the neighbor's direct side given:
-// the clustering's for a link it does not allow — better once it decides the
-// link useless, not better once it decides otherwise — else the priced test.
-func (s *selection) judge(v *coordView, t *tier, ia addr.IA, direct evidence.Estimate) evidence.Verdict {
+// judge reads an up link's useless test, the trough round trip of the
+// neighbor's direct side given: the clustering's for a link it does not
+// allow — better once it decides the link useless, not better once it
+// decides otherwise — else the priced test.
+func (s *selection) judge(v *coordView, t *tier, ia addr.IA, trough evidence.Estimate) evidence.Verdict {
 	if s.allowed(v, ia) {
-		return judge(t, ia, direct)
+		return judge(t, ia, trough)
 	}
 	switch decided, useless := judgeOutside(t, ia, v.units.joined(v, s.cfg.IA, ia)); {
 	case !decided:
@@ -1664,7 +1688,10 @@ func slower(a, b time.Duration) bool {
 // count weighs each established link's retirement by the window's
 // evidence. The down count grows in a window whose verdict is down and
 // resets in one whose verdict is up, a passive link's as an active one's.
-// The useless test's verdict better holds an active link's drain for
+// The useless test weighs the direct side at its trough round trip: a queue
+// that drains as it fills, which no throttle need mark, lifts the bounds and
+// not the trough, so such a queue on the link alone does not make it
+// useless. The test's verdict better holds an active link's drain for
 // DemoteWindows windows, on the direct side and the survivors; any other
 // window releases the hold, a down one included, which weighs nothing. A
 // link load reaches reads not better.
@@ -1690,17 +1717,17 @@ func (s *selection) count(
 			continue
 		}
 		st.down = 0
-		t, direct := tierOf(ts, ia), samples[ia].bounds
+		t, trough := tierOf(ts, ia), samples[ia].trough
 		u := uselessness{verdict: evidence.NotBetter}
 		if !samples[ia].loaded {
-			u.verdict = s.judge(v, t, ia, direct)
+			u.verdict = s.judge(v, t, ia, trough)
 		}
 		if u.verdict != evidence.Better {
 			delete(s.retirementHolds, ia)
 			s.useless[ia] = u
 			continue
 		}
-		u.held = hold(&s.retirementHolds, ia).Stands(ia.String(), direct, t.excluded[ia].seen(ia),
+		u.held = hold(&s.retirementHolds, ia).Stands(ia.String(), trough, t.excluded[ia].seen(ia),
 			windowsOf(DemoteWindows-1), s.clock())
 		s.useless[ia] = u
 	}

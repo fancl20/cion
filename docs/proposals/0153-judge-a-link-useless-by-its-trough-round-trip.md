@@ -127,3 +127,43 @@ the outcomes taken while cool into samples.
     line drawn on the path from one node to the other alone. The trough is
     logged beside the minimum and the bounds.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** `TroughSamples` and `TroughEstimate` in
+    [provider.go](/pkg/libs/scion/provider.go); the sample's trough and
+    `count` in [selection.go](/pkg/modules/topology/impl/measured/selection.go);
+    `judge` and `beatsTrough` in
+    [tiers.go](/pkg/modules/topology/impl/measured/tiers.go); the record in
+    [records.go](/pkg/modules/topology/impl/measured/records.go). The tests
+    are in [provider_test.go](/pkg/libs/scion/provider_test.go),
+    [selection_test.go](/pkg/modules/topology/impl/measured/selection_test.go),
+    and [records_test.go](/pkg/modules/topology/impl/measured/records_test.go).
+    The architecture overview's load section follows.
+*   **Mutations:** 9 of 9 killed: the useless test weighing the bounds; the
+    trough at the minimum, at the median, and over thirty samples; the trough
+    keeping its kind's bounds; either path of `measure` leaving the trough
+    unset; the record weighing the bounds; and the comparison reversed. The
+    probe's path fell to `TestDrainKeepsTheFlow`, which drains a link over
+    real echoes.
+*   **The cut lab,** on `88369af` and on the change applied to it:
+
+    | Build      | Queue  | Runs | Retirement announced | Drained |
+    | :--------- | :----- | :--- | :------------------- | :------ |
+    | `88369af`  | 50 ms  | 2    | 2                    | 1       |
+    | `88369af`  | 100 ms | 2    | 0                    | 0       |
+    | The change | 50 ms  | 8    | 3                    | 1       |
+    | The change | 100 ms | 5    | 0                    | 0       |
+
+    *   Over 192 loaded windows of four logged runs at 50 ms, the trough
+        stood at or past the 108 ms route in 7, at most 3 in a row. The
+        bounds' lower bound stood there in 117, up to 22 in a row, and the
+        minimum, logged in three of the runs, in 3 of 138.
+    *   Two announcements were withdrawn a window later. The drain followed
+        three minutes in which every echo found the queue 27 ms deep or more:
+        the trough read 113 to 117 ms for three windows, and the minimum
+        108.03 to 108.10 ms.
+*   **The labs with flows and drains** passed twice. In
+    `TestDrainKeepsTheFlow`, the raised link announced its retirement 2.6 and
+    6.9 minutes after its promotion, against 3 to 7 minutes on `88369af`.
+*   **The pipeline passed.**

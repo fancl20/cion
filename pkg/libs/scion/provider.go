@@ -248,6 +248,30 @@ func BoundsEstimate(samples []bus.PathSample, now time.Time) evidence.Estimate {
 	return boundKind.Of(samples, now)
 }
 
+// TroughSamples is the most samples the trough reads: a third of
+// BoundSamples, so that a lasting rise moves the trough about when it moves
+// the bounds' lower bound.
+const TroughSamples = BoundSamples / 3
+
+// TroughEstimate returns the estimate of the trough round trip at now: the
+// 20th percentile by nearest rank of the round trips answered among the last
+// TroughSamples samples within BoundSpan — the second shortest of six to
+// ten, the shortest of up to five — divided by their delivery rate, its
+// bounds at its value. A queue that drains as it fills lifts the percentile
+// the bounds read but not the trough, while two in ten round trips pass
+// through it drained; one short round trip among six or more does not lower
+// it.
+func TroughEstimate(samples []bus.PathSample, now time.Time) evidence.Estimate {
+	e := troughKind.Of(samples, now)
+	if e.Answered > 0 {
+		e.Lo, e.Hi, e.HasLo, e.HasHi = e.Value, e.Value, true, true
+	}
+	return e
+}
+
+// troughKind is the kind TroughEstimate reads.
+var troughKind = evidence.Kind{Quantile: 0.2, Confidence: BoundConfidence, Span: BoundSpan, Count: TroughSamples}
+
 // PublishedEstimate returns the estimate a round trip and its bounds
 // published as values state, BoundsEstimate's read back from them.
 func PublishedEstimate(rtt, low, high time.Duration) evidence.Estimate {

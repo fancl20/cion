@@ -89,13 +89,13 @@ type selFixture struct {
 
 // steadyDirect returns the direct side's estimates of a steady round trip: a
 // full window of probes answered at it now; none for a zero round trip.
-func steadyDirect(rtt time.Duration) (reading, bounds evidence.Estimate) {
+func steadyDirect(rtt time.Duration) (reading, bounds, trough evidence.Estimate) {
 	if rtt == 0 {
-		return evidence.Estimate{}, evidence.Estimate{}
+		return evidence.Estimate{}, evidence.Estimate{}, evidence.Estimate{}
 	}
 	now := time.Now()
 	samples := slices.Repeat([]bus.PathSample{{At: now, RTT: rtt}}, scion.BoundSamples)
-	return scion.ReadingEstimate(samples, now), scion.BoundsEstimate(samples, now)
+	return scion.ReadingEstimate(samples, now), scion.BoundsEstimate(samples, now), scion.TroughEstimate(samples, now)
 }
 
 // probedNow returns the routes as a probe answered them now: each estimate
@@ -216,7 +216,7 @@ func newSelFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 		sm.baseline = f.sel.freshest(sm.candidates)
 		probedNow(sm.candidates)
 		if !f.historic {
-			sm.reading, sm.bounds = steadyDirect(sm.direct)
+			sm.reading, sm.bounds, sm.trough = steadyDirect(sm.direct)
 		}
 		return sm
 	}
@@ -2194,11 +2194,11 @@ func TestSelectionHeldReadsTheHistory(t *testing.T) {
 }
 
 // TestSelectionRetirementWaitsForTheHistory checks that a useless
-// retirement waits for the bounds: A's link, read fast twenty times, slows
-// past the route around it. Its lower bound reaches the slow round trip only
-// once its last thirty samples hold too few fast ones for its rank, at the
-// eleventh slow one, which announces the retirement; the link retires once
-// that verdict has stood its windows.
+// retirement waits for the trough: A's link, read fast twenty times, slows
+// past the route around it. Its trough, the second shortest of its last
+// scion.TroughSamples samples, reaches the slow round trip at the ninth slow
+// one, which announces the retirement; the link retires once that verdict
+// has stood its windows.
 func TestSelectionRetirementWaitsForTheHistory(t *testing.T) {
 	f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
 	f.historic = true
@@ -2210,18 +2210,45 @@ func TestSelectionRetirementWaitsForTheHistory(t *testing.T) {
 	// A's route through Peer prices it at 14ms with its transit, beside its
 	// own round trip of 20ms now, which keeps A in its tier.
 	f.carried(selA, 20*time.Millisecond, 14*time.Millisecond-transitCost, f.via(t, selPeer, 0, selPeer, selA))
-	for window := 1; window <= 10+DemoteWindows-1; window++ {
+	for window := 1; window <= 8+DemoteWindows-1; window++ {
 		f.pass(t)
 		if !f.active(t, selA) {
 			t.Fatalf("the link drained in window %d, before its verdict stood its windows", window)
 		}
-		if r, _ := f.reported(selA); r.Retiring != (window >= 11) {
-			t.Fatalf("window %d announced A's retirement %v, want from the eleventh", window, r.Retiring)
+		if r, _ := f.reported(selA); r.Retiring != (window >= 9) {
+			t.Fatalf("window %d announced A's retirement %v, want from the ninth", window, r.Retiring)
 		}
 	}
 	f.pass(t)
 	if f.active(t, selA) {
 		t.Fatal("the link stayed active once its useless verdict stood its windows")
+	}
+}
+
+// TestSelectionKeepsALinkAQueueLifts checks that a queue on a link that
+// drains as it fills does not make the link useless: A's link, read at 10ms,
+// is lifted to 30ms on all but every fifth probe, past the 14ms of the route
+// around it. Its trough stays at 10ms, and the link is neither announced nor
+// drained, where its bounds alone would have drained it.
+func TestSelectionKeepsALinkAQueueLifts(t *testing.T) {
+	ms := time.Millisecond
+	f := newSelFixture(t, selPeer, selA, selB) // above the floor of two
+	f.historic = true
+	by := instrument{ia: selA, ifID: f.ifID(t, selA)}
+	f.sel.history = map[instrument][]heard{
+		by: slices.Repeat([]heard{{at: time.Now().Add(-time.Minute), rtt: 10 * ms}}, 20),
+	}
+	f.sel.last = map[addr.IA]instrument{selA: by}
+	for window := 1; window <= 3*scion.TroughSamples; window++ {
+		rtt := 30 * ms
+		if window%5 == 0 {
+			rtt = 10 * ms
+		}
+		f.carried(selA, rtt, 14*ms-transitCost, f.via(t, selPeer, 0, selPeer, selA))
+		f.pass(t)
+		if r, _ := f.reported(selA); r.Retiring || !f.active(t, selA) {
+			t.Fatalf("window %d announced or drained A's link, its trough at 10ms", window)
+		}
 	}
 }
 
