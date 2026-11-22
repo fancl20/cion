@@ -13,11 +13,13 @@
 // delays allow, the segment records no chosen path joins, and the links a
 // single cut would need, once settled and through the network's answer to
 // a link cut and restored, a delay raised or lowered, and a link's loss
-// swept up and back down; and the hub lab's flows, which load a thin and
+// swept up and back down; the hub lab's flows, which load a thin and
 // well-placed node's uplink past its rate, report what the flows, the
-// uplink, the leases, and the links met. They are skipped unless CION_BENCH
-// is set, and each prints benchmark result lines on standard output for
-// benchstat:
+// uplink, the leases, and the links met; and the memory benchmark reads the
+// heap and the goroutines each network's nodes hold, settled, under a flow
+// between every pair, and once the flows' leases have lapsed. They are
+// skipped unless CION_BENCH is set, and each prints benchmark result lines on
+// standard output for benchstat:
 //
 //	CION_BENCH=1 go test -run Bench -count=10 -v ./internal/testnetwork/behavior/
 package behavior

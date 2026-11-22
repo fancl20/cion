@@ -164,3 +164,59 @@ replacement of the heap and of each part.
     scratch profile.
 *   **Mutations.**
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the reading in
+    [memory.go](/internal/testnetwork/memory.go), its tests and the loads'
+    benchmark in [memory_test.go](/internal/testnetwork/memory_test.go), and
+    the networks' benchmark in
+    [memory_test.go](/internal/testnetwork/behavior/memory_test.go).
+    `Memory.PerNode` and `LiveWindow.PerNode` render a reading's values per
+    node.
+*   **What the plan left open:**
+    *   The goroutines are the process's, so a phase with flows counts the
+        flows' own beside the nodes'.
+    *   The elastic lab's nodes take fixed ISD-ASes, so the load that runs
+        second finds the first's metric series recorded, and its metrics
+        part reads low: 0.15 and 0.21 MiB per node for BBR, against 0.30
+        and 0.37 for Reno before it.
+    *   The RPC part also holds what the RPC handlers decode and the control
+        plane keeps, such as the segments registered with a node.
+*   **Mutations:** 10 of 10 killed: a function's package read with its type
+    arguments, prefixes matched without the path boundary, the SDK deciding
+    from anywhere on the stack, no SDK case, the lab's packages unnamed, the
+    outermost dependency taken, helpers naming dependencies, the modules
+    matched before congestion, a window never reset, and the peak read as a
+    window's first reading.
+*   **The benchmarks,** two runs each on `fb8efa4`: the networks in 29 and
+    30 minutes, the loads in 108 and 109 seconds. The heap, in MiB per node:
+
+    | Network  | Settled    | Mesh         | Lapsed     | Live mean / peak, lapsed | Candidates per destination |
+    | :------- | :--------- | :----------- | :--------- | :----------------------- | :------------------------- |
+    | stranded | 4.32, 4.23 | 4.60, 4.47   | 4.39, 4.28 | 8.1 / 11.0, 7.9 / 10.8   | 14.5, 8.2                  |
+    | metros   | 4.78, 4.97 | 5.60, 6.07   | 4.91, 5.14 | 9.2 / 12.0, 9.5 / 13.3   | 24.1, 35.6                 |
+    | regions  | 6.32, 6.20 | 8.11, 8.10   | 6.43, 6.34 | 12.5 / 17.4, 12.0 / 17.4 | 108.1, 113.6               |
+    | ring     | 7.59, 7.39 | 11.81, 12.37 | 8.22, 8.02 | 17.3 / 28.6, 17.1 / 27.4 | 183.7, 188.4               |
+
+    *   Every flow delivered every datagram.
+    *   The paths part carried the leases. Under the flows it rose from
+        about 0.1 MiB per node to 0.14 and 0.17 in stranded and to 3.4 and
+        3.7 in ring, and fell back by the lapsed reading.
+    *   Ring's lapsed reading held 0.6 MiB per node more than its settled
+        one in both runs, most of it in the RPC part.
+
+    | Load    | Phases               | Heap, run 1      | Heap, run 2      | Carried, Mbit/s |
+    | :------ | :------------------- | :--------------- | :--------------- | :-------------- |
+    | thin    | fits, overload, fast | 2.87, 2.92, 3.23 | 3.04, 2.95, 3.22 | 1.5, 50         |
+    | reno-16 | idle, loaded         | 2.99, 3.48       | 2.98, 3.45       | 1.4 to 1.5      |
+    | bbr-4   | idle, loaded         | 2.78, 2.90       | 2.75, 2.91       | 1.5             |
+
+    *   Under each load, the node's parts moved by 0.16 MiB per node at
+        most. The rest of the heap's rise is the lab's: the flows' windows
+        and the fabric's queues.
+    *   Churn: twelve replacements grew the heap from 3.46 to 4.07 and from
+        3.45 to 4.12 MiB per node, 206 and 229 KiB per replacement: the
+        metrics part 125 and 165 KiB, the RPC part 46, and the control-plane
+        state 23 and 19.
+*   **The pipeline passed.**
