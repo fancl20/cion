@@ -3,9 +3,11 @@
 // authenticated by their AS certificate chains against the TRC, and the
 // drafts' service resolution answered beside it (control plane draft,
 // Section 5). The control endpoint serves the drafts' services on it, and
-// applications and modules serve and dial their own. A shared library: no
-// loops of its own, no policy, and the node's credentials read through an
-// interface the trust engine satisfies.
+// applications and modules serve and dial their own, every server and client
+// taking the channel's compression: snappy's stream format preferred to gzip,
+// for messages of a kilobyte or more. A shared library: no loops of its own,
+// no policy, and the node's credentials read through an interface the trust
+// engine satisfies.
 package scionrpc
 
 import (

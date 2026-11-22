@@ -45,15 +45,17 @@ type Server struct {
 	Handler http.Handler
 }
 
-// NewServer creates a new control plane server.
+// NewServer creates a new control plane server, its handlers sharing the
+// channel's compression.
 func NewServer(svc ControlPlane) *Server {
 	mux := http.NewServeMux()
 
-	mux.Handle(control_planeconnect.NewSegmentCreationServiceHandler(svc))
-	mux.Handle(control_planeconnect.NewTrustMaterialServiceHandler(svc))
-	mux.Handle(control_planeconnect.NewSegmentRegistrationServiceHandler(svc))
-	mux.Handle(control_planeconnect.NewSegmentLookupServiceHandler(svc))
-	mux.Handle(control_planeconnect.NewChainRenewalServiceHandler(svc))
+	compression := scionrpc.HandlerCompressionV1()
+	mux.Handle(control_planeconnect.NewSegmentCreationServiceHandler(svc, compression))
+	mux.Handle(control_planeconnect.NewTrustMaterialServiceHandler(svc, compression))
+	mux.Handle(control_planeconnect.NewSegmentRegistrationServiceHandler(svc, compression))
+	mux.Handle(control_planeconnect.NewSegmentLookupServiceHandler(svc, compression))
+	mux.Handle(control_planeconnect.NewChainRenewalServiceHandler(svc, compression))
 
 	if s, ok := svc.(*Services); ok {
 		for _, m := range s.Mounts {

@@ -142,3 +142,80 @@ It requires no module of its own.
     pool, or pooling one still pointed at its message; the connect v1
     reader's `Reset` not resetting.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the codec and its options in
+    [compression.go](/pkg/libs/scionrpc/compression.go), tested in
+    [compression_test.go](/pkg/libs/scionrpc/compression_test.go); the
+    drafts' services in [server.go](/pkg/core/controlplane/server.go) and
+    [client.go](/pkg/core/controlplane/client.go), tested in
+    [server_test.go](/pkg/core/controlplane/server_test.go); the connect v2
+    mounts and transports in
+    [provider.go](/pkg/modules/topology/impl/measured/provider.go),
+    [directory.go](/pkg/modules/topology/impl/measured/directory.go),
+    [punch.go](/pkg/modules/topology/impl/measured/punch.go),
+    [voting.go](/pkg/apps/voting/voting.go),
+    [submitter.go](/pkg/apps/voting/submitter.go),
+    [app.go](/pkg/apps/wireguard/app.go), and
+    [directoryclient.go](/pkg/apps/wireguard/directoryclient.go).
+*   **What the plan left open:**
+    *   The module graph held `golang/snappy` v0.0.4 through
+        `tailscale.com`'s requirements, with no package of it built; v1.0.0
+        replaces it.
+    *   The drafts' services' test reads an empty answer of each of the five
+        services, so that it checks each handler's options.
+    *   The pooling test skips under the race detector, which drops a share
+        of what a pool takes back.
+*   **Mutations:** 25 of 25 killed: the minimum removed, one byte off
+    either way, or left off the v1 handlers or v2; gzip preferred by v1
+    clients or v2; snappy left off v1 handlers, v1 clients, or v2; the v1
+    reader's `Reset` not resetting; the v2 codec not pointing a recycled
+    writer or reader at its message, closing a writer without flushing it,
+    not returning a writer or reader to its pool, or pooling one still
+    pointed at its message; and the controlplane server, any one of its
+    five handlers, or its client without the options.
+*   **The traffic,** scratch captures of a settled ring over the ten
+    minutes after it settled, each side twice:
+
+    | Capture  | Responses | Raw      | Sent    | Allocated | GC cycles | CPU  |
+    | :------- | --------: | -------: | ------: | --------: | --------: | ---: |
+    | before 1 | 12,593    | 12.4 MiB | 6.5 MiB | 20.3 GB   | 110       | 85 s |
+    | before 2 | 12,127    | 13.6 MiB | 6.9 MiB | 20.6 GB   | 111       | 85 s |
+    | after 1  | 11,210    | 15.0 MiB | 8.3 MiB | 13.1 GB   | 116       | 78 s |
+    | after 2  | 12,428    | 11.2 MiB | 6.4 MiB | 10.9 GB   | 102       | 76 s |
+
+    *   After, the segment lookups, 1,000 and 1,008, went in snappy, and
+        every other response uncompressed: the beacon, push, and
+        registration answers empty, and the directory syncs at 18 bytes.
+    *   Compressed both ways, the after captures' responses take 7.7 and
+        6.0 MiB in gzip on every message, as before, against 8.3 and
+        6.4 MiB in snappy from 1 KiB: 8% and 6% more, 55 to 90 bytes per
+        second per node. Segment lookups take 11% and 10% more.
+    *   The process allocated 11 and 13 GB against 20 and 21 GB, and spent
+        about 9% less CPU. The heap goal fell with the live heap, so the
+        collections stayed at 102 to 116.
+    *   The joiners' TRCs and first chains, fetched at boot by the bootstrap
+        channel's client, came back in gzip.
+*   **The benchmark,** `TestBenchMemory` on `5b25374` and twice with the
+    change, in MiB per node:
+
+    | Network  | Phase   | Heap, before | Heap, after | Live mean / peak, before | Live mean / peak, after |
+    | :------- | :------ | :----------- | :---------- | :----------------------- | :---------------------- |
+    | stranded | settled | 4.34         | 4.17, 4.17  | 8.5 / 12.0               | 4.5 / 4.8, 4.5 / 4.8    |
+    | stranded | lapsed  | 4.42         | 4.20, 4.21  | 8.0 / 10.1               | 4.6 / 4.9, 4.6 / 5.0    |
+    | metros   | settled | 5.01         | 5.21, 4.87  | 9.3 / 13.2               | 5.1 / 5.9, 4.8 / 5.4    |
+    | metros   | lapsed  | 5.18         | 5.41, 5.02  | 9.6 / 13.6               | 5.9 / 7.2, 5.5 / 6.5    |
+    | regions  | settled | 6.22         | 6.18, 6.25  | 11.7 / 16.3              | 5.9 / 6.9, 5.9 / 7.1    |
+    | regions  | lapsed  | 6.41         | 6.32, 6.56  | 11.8 / 16.5              | 7.0 / 8.5, 7.2 / 9.3    |
+    | ring     | settled | 7.54         | 7.65, 7.58  | 16.5 / 24.5              | 6.8 / 8.7, 7.5 / 9.2    |
+    | ring     | lapsed  | 8.25         | 8.09, 7.72  | 18.3 / 29.1              | 9.4 / 13.1, 8.7 / 11.8  |
+
+    *   The run on `5b25374` read as proposal 0156's two runs on `fb8efa4`
+        did.
+    *   At rest, the live heap between collections now runs at about the
+        heap two collections leave, which moved within the runs' spread.
+    *   Under the mesh flows, collections already ran often: the live mean
+        moved from 4.8 to 4.5 in stranded and from 12.1 to 11.9 and 10.9 in
+        ring. The flows delivered 99.99% of their datagrams in every run.
+*   **The pipeline passed.**

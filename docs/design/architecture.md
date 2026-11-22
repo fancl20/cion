@@ -110,8 +110,11 @@ run no loops of their own and hold no policy.
     their bounds or answer undecided, holds, and a record of every change
     ([ADR-0040](/docs/adrs/0040-decide-from-measured-evidence-in-one-library-and-record-every-change.md)).
 *   **SCION RPC** — the SCION-native channel: HTTP/3 over QUIC riding SCION
-    paths, peers authenticated by their chains against the TRC, and the
-    drafts' service resolution.
+    paths, peers authenticated by their chains against the TRC, the drafts'
+    service resolution, and the compression every server and client of the
+    channel takes: snappy preferred to gzip, for messages of a kilobyte or
+    more
+    ([ADR-0050](/docs/adrs/0050-compress-rpc-responses-of-a-kilobyte-or-more-with-snappy.md)).
 *   **Segment types** — the vocabulary of beacons and signed entries.
 *   **Underlay** — the facts of the UDP/IP network beneath SCION that the
     data plane shares with the sockets.

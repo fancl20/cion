@@ -1,6 +1,6 @@
 # Compress RPC Responses of a Kilobyte or More with Snappy
 
-*   Status: proposed
+*   Status: accepted
 *   Date: 2026-11-22
 
 [TOC]

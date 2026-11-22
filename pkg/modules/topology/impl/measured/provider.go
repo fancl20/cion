@@ -614,7 +614,7 @@ func (z *Provider) Mounts() ([]scionrpc.Mount, error) {
 	nodev1connect.RegisterLinkServiceHandler(server, z.links)
 	nodev1connect.RegisterDirectoryServiceHandler(server, z.directory)
 	mux := http.NewServeMux()
-	connecthttp.Mount(mux, server)
+	connecthttp.Mount(mux, server, scionrpc.CompressionV2()...)
 	return []scionrpc.Mount{{
 		Pattern: "/" + nodev1connect.LinkServiceName + "/",
 		Handler: mux,
@@ -1325,7 +1325,8 @@ func (c *linkClient) Link(
 	clt, ok := c.clts[authority]
 	if !ok {
 		clt = nodev1connect.NewLinkServiceClient(connect.NewClient(
-			connecthttp.NewTransport(c.peer.OneHopClient(), "https://"+authority)))
+			connecthttp.NewTransport(c.peer.OneHopClient(), "https://"+authority,
+				scionrpc.CompressionV2()...)))
 		c.clts[authority] = clt
 	}
 	c.mtx.Unlock()

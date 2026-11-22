@@ -646,7 +646,7 @@ func (a *App) DirectoryHandler() http.Handler {
 	wireguardv1connect.RegisterDirectoryServiceHandler(server,
 		&DirectoryService{Store: a.cfg.Store, Cnt: a.cnt})
 	mux := http.NewServeMux()
-	connecthttp.Mount(mux, server)
+	connecthttp.Mount(mux, server, scionrpc.CompressionV2()...)
 	return Authenticate(mux)
 }
 

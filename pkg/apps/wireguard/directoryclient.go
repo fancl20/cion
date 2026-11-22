@@ -91,7 +91,8 @@ func (c *rpcDirectoryClient) client() (wireguardv1connect.DirectoryServiceClient
 		c.hclt.CloseIdleConnections()
 	}
 	c.clt = wireguardv1connect.NewDirectoryServiceClient(connect.NewClient(
-		connecthttp.NewTransport(c.hclt, "https://"+authority)))
+		connecthttp.NewTransport(c.hclt, "https://"+authority,
+			scionrpc.CompressionV2()...)))
 	c.authority = authority
 	return c.clt, nil
 }

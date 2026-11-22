@@ -72,7 +72,7 @@ func New(cfg Config) *App {
 	server := connect.NewServer()
 	votingv1connect.RegisterVotingServiceHandler(server, &service{decide: cfg.Decide})
 	mux := http.NewServeMux()
-	connecthttp.Mount(mux, server)
+	connecthttp.Mount(mux, server, scionrpc.CompressionV2()...)
 	cfg.MountControlEndpoint("/"+votingv1connect.VotingServiceName+"/", mux)
 	slog.Info("Serving the TRC voting application", "isd_as", cfg.IA)
 	return &App{cfg: cfg}

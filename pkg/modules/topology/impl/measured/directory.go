@@ -1263,7 +1263,8 @@ func (d *NodeDirectory) client(ifID uint16, ia addr.IA) nodev1connect.DirectoryS
 	clt, ok := d.clients[authority]
 	if !ok {
 		clt = nodev1connect.NewDirectoryServiceClient(connect.NewClient(
-			connecthttp.NewTransport(d.cfg.Peer.OneHopClient(), "https://"+authority)))
+			connecthttp.NewTransport(d.cfg.Peer.OneHopClient(), "https://"+authority,
+				scionrpc.CompressionV2()...)))
 		d.clients[authority] = clt
 	}
 	return clt

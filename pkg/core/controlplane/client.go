@@ -5,6 +5,8 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/scionproto/scion/pkg/proto/control_plane/v1/control_planeconnect"
+
+	"github.com/fancl20/cion/pkg/libs/scionrpc"
 )
 
 // Client implements the Interface by making RPC calls to a remote server: the
@@ -18,9 +20,11 @@ type Client struct {
 	control_planeconnect.ChainRenewalServiceClient
 }
 
-// NewClient creates a new control plane client.
+// NewClient creates a new control plane client, its service clients sharing
+// the channel's compression ahead of opts.
 func NewClient(clt connect.HTTPClient, baseURL string, opts ...connect.ClientOption) *Client {
 	baseURL = strings.TrimRight(baseURL, "/")
+	opts = append([]connect.ClientOption{scionrpc.ClientCompressionV1()}, opts...)
 	return &Client{
 		SegmentCreationServiceClient:     control_planeconnect.NewSegmentCreationServiceClient(clt, baseURL, opts...),
 		TrustMaterialServiceClient:       control_planeconnect.NewTrustMaterialServiceClient(clt, baseURL, opts...),

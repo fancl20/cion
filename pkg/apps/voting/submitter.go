@@ -60,7 +60,8 @@ func (s *Submitter) SubmitTRC(
 	s.mtx.Lock()
 	if s.clt == nil || s.authority != authority {
 		s.clt = votingv1connect.NewVotingServiceClient(connect.NewClient(
-			connecthttp.NewTransport(s.hclt, "https://"+authority)))
+			connecthttp.NewTransport(s.hclt, "https://"+authority,
+				scionrpc.CompressionV2()...)))
 		s.authority = authority
 	}
 	clt := s.clt

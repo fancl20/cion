@@ -464,7 +464,8 @@ func (p *puncher) client(ctx context.Context, peer addr.IA) (nodev1connect.LinkS
 	}, qclt, true)
 	authority := scionrpc.PeerAuthority(&scion.Addr{IA: peer, Service: addr.SvcCS})
 	clt := nodev1connect.NewLinkServiceClient(connect.NewClient(
-		connecthttp.NewTransport(hclt, "https://"+authority)))
+		connecthttp.NewTransport(hclt, "https://"+authority,
+			scionrpc.CompressionV2()...)))
 	return clt, hclt.CloseIdleConnections, nil
 }
 
