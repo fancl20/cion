@@ -342,3 +342,104 @@ func TestDownlinkTakesPacketsAfterTheUplinkAndTaps(t *testing.T) {
 		}
 	})
 }
+
+// TestPathLinePacesOnlyItsDirection checks a path line: a burst from its
+// source to its destination leaves it one packet after another at its rate,
+// while a packet back to the source, and one to another host, pass at once,
+// and the window counts the burst alone.
+func TestPathLinePacesOnlyItsDirection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := New(t, UDPOnly())
+		a, site, b := f.Node(insideAddr), f.Node(siteAddr), f.Node(upstreamAddr)
+		ca, aa := listen(t, a)
+		siteConn, sa := listen(t, site)
+		cb, ab := listen(t, b)
+		p := f.PathLine(proofRate, time.Second, insideAddr, upstreamAddr)
+
+		start := time.Now()
+		for k := range 3 {
+			send(t, ca, ab, payloadOf(strconv.Itoa(k)))
+		}
+		got := arrivals(t, cb, 3, start, time.Second)
+		want := map[string]time.Duration{"0": slot, "1": 2 * slot, "2": 3 * slot}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("the burst's arrivals (-want +got):\n%s", diff)
+		}
+		for _, c := range []struct {
+			name     string
+			from, at underlay.UDPConn
+			to       netip.AddrPort
+		}{
+			{"back to the source", cb, ca, aa},
+			{"to another host", ca, siteConn, sa},
+		} {
+			start := time.Now()
+			send(t, c.from, c.to, payloadOf("x"))
+			if got := arrivals(t, c.at, 1, start, time.Second); len(got) != 1 || got["x"] != 0 {
+				t.Errorf("a datagram %s arrived as %v, want at once", c.name, got)
+			}
+		}
+		if w := p.Window(); w.Sent != 3 || w.Waited != 3*slot {
+			t.Errorf("the path line counted %+v, want the burst's 3 sent, waiting %v in all", w, 3*slot)
+		}
+	})
+}
+
+// TestPathLineTakesPacketsAfterTheUplink checks a path line behind its
+// source's uplink, slower than it: a packet reaches the path line as it
+// leaves the uplink, waits there for the one before it, and takes the pair's
+// delay from its departure from both.
+func TestPathLineTakesPacketsAfterTheUplink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := New(t, UDPOnly())
+		a, b := f.Node(insideAddr), f.Node(upstreamAddr)
+		ca, _ := listen(t, a)
+		cb, ab := listen(t, b)
+		const oneWay = 30 * time.Millisecond
+		f.Delay(insideAddr, upstreamAddr, oneWay)
+		f.Uplink(proofRate, time.Second, insideAddr)
+		p := f.PathLine(proofRate/2, time.Second, insideAddr, upstreamAddr)
+
+		// The uplink lets the packets go a slot apart, from the first slot,
+		// and the path line holds each for two: the first leaves it at the
+		// third slot, and each after it two slots later.
+		start := time.Now()
+		for k := range 3 {
+			send(t, ca, ab, payloadOf(strconv.Itoa(k)))
+		}
+		got := arrivals(t, cb, 3, start, time.Second)
+		want := map[string]time.Duration{"0": 3*slot + oneWay, "1": 5*slot + oneWay, "2": 7*slot + oneWay}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("the burst's arrivals (-want +got):\n%s", diff)
+		}
+		if w := p.Window(); w.Sent != 3 || w.Waited != 3*slot {
+			t.Errorf("the path line counted %+v, want 3 sent, waiting %v in all", w, 3*slot)
+		}
+	})
+}
+
+// TestPathLineDropsWhatDoesNotFit checks a path line's queue bound: of a
+// burst, the packets that would leave the line past it are dropped and
+// counted.
+func TestPathLineDropsWhatDoesNotFit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := New(t, UDPOnly())
+		a, b := f.Node(insideAddr), f.Node(upstreamAddr)
+		ca, _ := listen(t, a)
+		cb, ab := listen(t, b)
+		p := f.PathLine(proofRate, 5*slot/2, insideAddr, upstreamAddr)
+
+		start := time.Now()
+		for k := range 4 {
+			send(t, ca, ab, payloadOf(strconv.Itoa(k)))
+		}
+		got := arrivals(t, cb, 4, start, time.Second)
+		want := map[string]time.Duration{"0": slot, "1": 2 * slot}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("the burst's arrivals (-want +got):\n%s", diff)
+		}
+		if w := p.Window(); w.Sent != 2 || w.Dropped != 2 {
+			t.Errorf("the path line counted %+v, want 2 sent and 2 dropped", w)
+		}
+	})
+}

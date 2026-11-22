@@ -129,11 +129,13 @@ func (f *Fabric) draw(t *tap) func() {
 }
 
 // shape takes a packet of size bytes onto its source's uplink, when one
-// carries the source and not the destination, and reads the taps covering
-// its pair, reporting whether the packet falls and how long the uplink and
-// the pair's taps hold it in sum: the taps hold it from its departure. A
-// jittered direction keeps its packets in order: each is held at least
-// until just after the one before it.
+// carries the source and not the destination, then onto its direction's path
+// line, when one is drawn, and reads the taps covering its pair, reporting
+// whether the packet falls and how long the lines and the pair's taps hold
+// it in sum: the path line takes it as it leaves the uplink, and the taps
+// hold it from its departure from both. A jittered direction keeps its
+// packets in order: each is held at least until just after the one before
+// it.
 func (f *Fabric) shape(src, dst netip.Addr, size int) (drop bool, delay time.Duration) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
@@ -144,6 +146,13 @@ func (f *Fabric) shape(src, dst netip.Addr, size int) (drop bool, delay time.Dur
 			return true, 0
 		}
 		delay = held
+	}
+	if p := f.pathLines[[2]netip.Addr{src, dst}]; p != nil {
+		held, ok := p.depart(now.Add(delay), size)
+		if !ok {
+			return true, 0
+		}
+		delay += held
 	}
 	jittered := false
 	for _, t := range f.taps {

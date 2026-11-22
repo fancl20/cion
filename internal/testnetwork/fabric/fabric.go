@@ -68,15 +68,17 @@ type Fabric struct {
 	wg     sync.WaitGroup
 
 	// mtx guards the drawn network: the stacks by host, the uplinks and the
-	// downlinks by the hosts they carry, the taps, the filters, the NATs, the
-	// names, the watches, and the tallies, beside when the last packet of each
-	// jittered direction is due. A packet's walk from one stack to another reads it
-	// apart for the uplink and the taps, for the downlink, and for the
-	// destination, so no tap draw or node boot waits on a packet in flight.
+	// downlinks by the hosts they carry, the path lines by the direction they
+	// carry, the taps, the filters, the NATs, the names, the watches, and the
+	// tallies, beside when the last packet of each jittered direction is due.
+	// A packet's walk from one stack to another reads it apart for the uplink,
+	// the path line, and the taps, for the downlink, and for the destination,
+	// so no tap draw or node boot waits on a packet in flight.
 	mtx       sync.Mutex
 	hosts     map[netip.Addr]*Node
 	uplinks   map[netip.Addr]*Uplink
 	downlinks map[netip.Addr]*Downlink
+	pathLines map[[2]netip.Addr]*PathLine
 	taps      []*tap
 	filters   []*filter
 	due       map[[2]netip.Addr]tcpip.MonotonicTime
@@ -117,6 +119,7 @@ func New(t *testing.T, opts ...Option) *Fabric {
 		hosts:     make(map[netip.Addr]*Node),
 		uplinks:   make(map[netip.Addr]*Uplink),
 		downlinks: make(map[netip.Addr]*Downlink),
+		pathLines: make(map[[2]netip.Addr]*PathLine),
 		due:       make(map[[2]netip.Addr]tcpip.MonotonicTime),
 		names:     make(map[string]netip.Addr),
 	}

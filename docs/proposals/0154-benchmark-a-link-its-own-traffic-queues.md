@@ -122,3 +122,30 @@ lies past the fabric's clock.
     ADR-0048's lab.
 *   **Mutations.**
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the path line in
+    [lines.go](/internal/testnetwork/fabric/lines.go) and `shape` in
+    [taps.go](/internal/testnetwork/fabric/taps.go), with its tests in
+    [lines_test.go](/internal/testnetwork/fabric/lines_test.go); the
+    benchmark in [queuedlink_test.go](/internal/testnetwork/queuedlink_test.go).
+*   **Mutations:** 5 of 5 killed: the path line timed from the packet's send
+    rather than its departure from the uplink, taken in either direction,
+    replacing the uplink's hold rather than adding to it, never taken, and
+    dropping nothing.
+*   **The benchmark,** four runs per queue on `aef0236`:
+    *   **50 ms:** no drain, and no move of the lease. Two runs announced the
+        link's retirement, at a trough of 108.5 and 109.7 ms against the
+        108 ms of the route through B, and withdrew it a window later. The
+        brake throttled the link for 4 seconds in one run and not at all in
+        the others. The bounds of the joiner's route across the link peaked
+        at 119 to 124 ms, and the delay the joiner declared at 60 to 63 ms,
+        against 40 ms unloaded. The flow carried 1.68 Mbit/s and lost 0.6% of
+        its datagrams; the line ran 97% full, its mean wait 22 ms.
+    *   **100 ms:** no announcement or drain. The brake throttled the link
+        for 48 to 81 seconds, and the declared delay held at its unloaded
+        40 ms. The lease moved four times a run, off the link on price for
+        the route through B, which no line limits, and back. So the flow
+        carried 5.5 to 6.7 Mbit/s, while the line ran 37% to 52% full.
+*   **The pipeline passed.**

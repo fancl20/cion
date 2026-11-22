@@ -36,6 +36,12 @@ type Downlink struct {
 	line
 }
 
+// PathLine is the line one host's packets to another cross, and no other
+// packets.
+type PathLine struct {
+	line
+}
+
 // LineWindow is what a line carried over a window: the packets and bytes it
 // sent, the packets it dropped, and the total and the longest wait of the
 // packets it sent.
@@ -101,6 +107,25 @@ func (f *Fabric) Downlink(rate int64, queue time.Duration, hosts ...netip.Addr) 
 	return d
 }
 
+// PathLine draws a line on the path from src to dst at rate bits per second,
+// its queue holding a packet for at most queue: every packet src sends dst
+// crosses it once it leaves src's uplink, before the taps between them, and
+// no other packet does. A queue there delays one direction between two hosts
+// and no route around it, as a queue at either host's access cannot. A
+// direction holds one path line at most.
+func (f *Fabric) PathLine(rate int64, queue time.Duration, src, dst netip.Addr) *PathLine {
+	f.t.Helper()
+	p := &PathLine{f.newLine(rate, queue, nil)}
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	dir := [2]netip.Addr{src, dst}
+	if _, ok := f.pathLines[dir]; ok {
+		f.t.Fatalf("the path from %v to %v holds a line already", src, dst)
+	}
+	f.pathLines[dir] = p
+	return p
+}
+
 // newLine returns a line carrying the hosts at rate bits per second, its
 // queue holding a packet for at most queue.
 func (f *Fabric) newLine(rate int64, queue time.Duration, hosts []netip.Addr) line {
@@ -137,17 +162,18 @@ func (l *line) Window() LineWindow {
 	return w
 }
 
-// depart takes a packet of size bytes onto the line at now: false when its
-// wait and its serialization would pass the queue's bound, the packet not
-// fitting, and otherwise how long the line holds it, its wait and its
-// serialization. A packet the line drops leaves its room to the packets
-// after it. The caller holds the fabric's mtx.
-func (l *line) depart(now tcpip.MonotonicTime, size int) (time.Duration, bool) {
-	start := now
-	if l.free.After(now) {
+// depart takes a packet of size bytes onto the line at the instant it
+// reaches the line, at: false when its wait and its serialization would pass
+// the queue's bound, the packet not fitting, and otherwise how long the line
+// holds it from that instant, its wait and its serialization. A packet the
+// line drops leaves its room to the packets after it. The caller holds the
+// fabric's mtx.
+func (l *line) depart(at tcpip.MonotonicTime, size int) (time.Duration, bool) {
+	start := at
+	if l.free.After(at) {
 		start = l.free
 	}
-	wait := start.Sub(now)
+	wait := start.Sub(at)
 	held := serialization(size, l.rate)
 	if wait+held > l.queue {
 		l.win.Dropped++
@@ -158,7 +184,7 @@ func (l *line) depart(now tcpip.MonotonicTime, size int) (time.Duration, bool) {
 	l.win.Bytes += int64(size)
 	l.win.Waited += wait
 	l.win.MaxWait = max(l.win.MaxWait, wait)
-	return l.free.Sub(now), true
+	return l.free.Sub(at), true
 }
 
 // serialization returns how long a packet of size bytes holds a line of
