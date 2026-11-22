@@ -1199,12 +1199,11 @@ func (s *selection) tagGroups(v *coordView) {
 }
 
 // declare publishes the window's per-link one-way estimates, which the
-// beaconer's entries declare: each established link's direct reading
-// halved, active or passive — half a round trip is the node's estimate of
-// the one-way delay the extension defines — so a link load reached within
-// the reading's span declares its last value, and a passive link turns
-// active with its delay declared. A link the window did not measure
-// declares nothing.
+// beaconer's entries declare: each established link's, active or passive,
+// as sample.declared reads it — half a round trip is the node's estimate of
+// the one-way delay the extension defines — so a passive link turns active
+// with its delay declared. A link the window did not measure declares
+// nothing.
 func (s *selection) declare(neighbors, passive map[addr.IA]*links.Link, samples map[addr.IA]sample) {
 	if s.cfg.Latencies == nil {
 		return
@@ -1212,10 +1211,25 @@ func (s *selection) declare(neighbors, passive map[addr.IA]*links.Link, samples 
 	estimates := make(map[uint16]time.Duration, len(neighbors)+len(passive))
 	for _, established := range []map[addr.IA]*links.Link{neighbors, passive} {
 		for ia, l := range established {
-			estimates[l.IfID] = samples[ia].direct / 2
+			estimates[l.IfID] = samples[ia].declared()
 		}
 	}
 	s.cfg.Latencies.Publish(bus.NewLinkLatencies(estimates))
+}
+
+// declared returns the one-way delay the sample's link declares: half the
+// lower of its direct side's reading and its trough round trip, nothing when
+// the window read no direct side. A queue the link's own traffic fills and
+// drains lifts the reading but not the trough, which some echoes through the
+// drained queue hold; echoes that wait in a line between the brake's
+// throttles lift the trough but not the reading, which keeps its last value
+// while load lies within its span.
+func (sm sample) declared() time.Duration {
+	rtt := sm.direct
+	if sm.trough.Answered > 0 {
+		rtt = min(rtt, sm.trough.Value)
+	}
+	return rtt / 2
 }
 
 // echoes takes ProbeRuns SCMP echoes to the destination over the one-hop

@@ -86,8 +86,8 @@ func (s *selection) activate(
 // link the eviction would pick against what the candidate gains on its
 // price — a link the cap could never turn active is not opened — and turns
 // the link active in the same window once its pairs confirm the promotion.
-// The link's delay is declared at once, from the candidate's direct side,
-// for its beacons carry it once it turns active. The window sends the
+// The link's delay is declared at once, from the candidate's direct side as
+// sample.declared reads it, for its beacons carry it once it turns active. The window sends the
 // link's first pairs, twice PairsPerWindow, the least an 80th percentile's
 // upper bound rests on at scion.BoundConfidence, and weighs the link on
 // them: a verdict better in either priced case turns it active, for the
@@ -128,7 +128,7 @@ func (s *selection) propose(
 		return true
 	}
 	if s.cfg.Latencies != nil {
-		delay := samples[e.IA].direct / 2
+		delay := samples[e.IA].declared()
 		s.cfg.Latencies.Update(func(d bus.LinkLatencies) bus.LinkLatencies { return d.With(l.IfID, delay) })
 	}
 	s.spans[e.IA] = span{ifID: l.IfID, since: s.clock(), proposed: s.coord.promote == e.IA}

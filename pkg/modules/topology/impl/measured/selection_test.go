@@ -496,12 +496,45 @@ func (f *selFixture) ifID(t *testing.T, ia addr.IA) uint16 {
 	return 0
 }
 
+// TestSampleDeclared checks the one-way delay a window sample declares:
+// half the lower of its reading and its trough, half its reading where no
+// trough answered, and nothing where the window read no direct side.
+func TestSampleDeclared(t *testing.T) {
+	ms := time.Millisecond
+	_, _, trough20 := steadyDirect(20 * ms)
+	_, _, trough30 := steadyDirect(30 * ms)
+	for _, tc := range []struct {
+		name string
+		sm   sample
+		want time.Duration
+	}{
+		{"a lifted reading declares the trough", sample{direct: 30 * ms, trough: trough20}, 10 * ms},
+		{"a lifted trough declares the reading", sample{direct: 20 * ms, trough: trough30}, 10 * ms},
+		{"no trough declares the reading", sample{direct: 30 * ms}, 15 * ms},
+		{"no direct side declares nothing", sample{trough: trough20}, 0},
+	} {
+		if got := tc.sm.declared(); got != tc.want {
+			t.Errorf("%s: declared %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// troughed returns a window sample whose direct side reads reading and
+// whose trough reads trough, each on a full window of probes.
+func troughed(reading, trough time.Duration) sample {
+	r, b, _ := steadyDirect(reading)
+	_, _, tr := steadyDirect(trough)
+	return sample{direct: reading, reading: r, bounds: b, trough: tr}
+}
+
 // TestSelectionDeclaresLatency checks the window's declarations: each
 // established link's echo round trip halved, active or passive, lands in
 // the latency topic the beaconer's entries read, and a link the next window
-// does not measure declares nothing again. A proposal declares its link's
-// delay at once, from the candidate's direct side, for the link's beacons
-// carry it once it turns active.
+// does not measure declares nothing again. A link declares the lower of its
+// reading and its trough: its trough under a queue that lifts the reading
+// alone, its reading where the reading holds below a lifted trough. A
+// proposal declares its link's delay at once, from the candidate's direct
+// side, for the link's beacons carry it once it turns active.
 func TestSelectionDeclaresLatency(t *testing.T) {
 	f := newSelFixture(t, selPeer)
 	latencies := new(bus.Topic[bus.LinkLatencies])
@@ -517,6 +550,17 @@ func TestSelectionDeclaresLatency(t *testing.T) {
 	}
 	if got := latencies.Latest().Of(f.ifID(t, selA)); got != 6*time.Millisecond {
 		t.Errorf("declared one-way delay of the passive link = %v, want the halved round trip 6ms", got)
+	}
+
+	f.samples[selPeer] = troughed(30*time.Millisecond, 20*time.Millisecond)
+	f.pass(t)
+	if got := latencies.Latest().Of(ifID); got != 10*time.Millisecond {
+		t.Errorf("declared one-way delay under a lifted reading = %v, want the halved trough 10ms", got)
+	}
+	f.samples[selPeer] = troughed(20*time.Millisecond, 30*time.Millisecond)
+	f.pass(t)
+	if got := latencies.Latest().Of(ifID); got != 10*time.Millisecond {
+		t.Errorf("declared one-way delay under a lifted trough = %v, want the halved reading 10ms", got)
 	}
 
 	// A window the link goes unanswered declares nothing: the next entries

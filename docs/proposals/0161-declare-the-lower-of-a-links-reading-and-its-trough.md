@@ -92,3 +92,46 @@ highest.
 *   **Mutations:** the reading alone; the trough alone; the higher of the
     two; a trough with no answers taken.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** `sample.declared` in
+    [selection.go](/pkg/modules/topology/impl/measured/selection.go), taken
+    by `declare` there and by `propose` in
+    [modes.go](/pkg/modules/topology/impl/measured/modes.go);
+    `TestSampleDeclared` and the new windows of
+    `TestSelectionDeclaresLatency` in
+    [selection_test.go](/pkg/modules/topology/impl/measured/selection_test.go);
+    the benchmark's mean in
+    [queuedlink_test.go](/internal/testnetwork/queuedlink_test.go).
+*   **What the plan left open:** a window that read no direct side declares
+    nothing without a check of its own: its reading is zero, which the lower
+    of the two keeps.
+*   **Mutations:** 5 of 5 killed: the reading alone, the trough alone, the
+    higher of the two, a trough with no answers taken, and the window's
+    declaration left on the reading.
+*   **The benchmark,** `TestBenchRenoQueuesItsLink`, four runs each with
+    today's declaration and with the change, alternated on one build, in ms:
+
+    | Queue  | Declared mean, before | Declared mean, after | Declared max, before | Declared max, after |
+    | :----- | :-------------------- | :------------------- | :------------------- | :------------------ |
+    | 50 ms  | 52.7 to 57.3          | 43.6 to 45.0         | 58.7 to 60.9         | 49.4 to 56.0        |
+    | 100 ms | 40.2                  | 40.2                 | 40.2                 | 40.2                |
+
+    *   Under the 50 ms queue, the line ran 97% full and the brake
+        throttled the link for 0 to 3 seconds a run, before and after alike.
+        One run with the change announced the link's retirement, as two of
+        proposal 0154's four did; the useless test reads the trough, which
+        this change leaves as it was.
+    *   Under the 100 ms queue, one run with the change carried 1.96 Mbit/s
+        against 5.0 to 6.6 in the others, its lease moving twice rather
+        than four times, while its declarations held at 40.2 ms as in every
+        run.
+    *   With the trough alone, two runs: the 50 ms queue's declarations
+        averaged 43.5 and 43.9 ms, and the 100 ms queue's peaked at 56.4 and
+        58.2 ms.
+*   **The brake's line:** `TestLoadedLinkDeclaresItsUnloadedDelay` passed
+    10 runs of 10 with the change, and 4 of 10 with the trough alone, which
+    declared up to 12.4 to 58.0 ms for the braked link against 10.2 ms
+    unloaded.
+*   **The pipeline passed.**

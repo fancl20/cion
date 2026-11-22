@@ -111,9 +111,9 @@ func boundsAcross(t *testing.T, n *Node, peer addr.IA, ifID uint16) time.Duratio
 // link's retirements announced, drains, and promotions, and the moves of the
 // joiner's lease to X, from the load's start to queuedLinkAfter past its end;
 // under the load, the seconds the joiner's link to X was throttled, the
-// highest bounds of the joiner's route to X across the link and the highest
-// delay the joiner declared for the link, read every half minute, and the
-// line's window; and what the flow carried and lost.
+// highest bounds of the joiner's route to X across the link and the mean and
+// highest delay the joiner declared for the link, read every half minute,
+// and the line's window; and what the flow carried and lost.
 func TestBenchRenoQueuesItsLink(t *testing.T) {
 	requireBench(t)
 	skipUnderRace(t)
@@ -126,7 +126,8 @@ func TestBenchRenoQueuesItsLink(t *testing.T) {
 				fl := StartElasticFlow(t, joiner, x, flowLabPort, Reno, flowLabSize)
 				line.Window()
 				var throttled int
-				var bounds, declared time.Duration
+				var bounds, declared, declaredSum time.Duration
+				var readings int
 				for s := 1; s <= int(queuedLinkLoad/time.Second); s++ {
 					time.Sleep(time.Second)
 					ifID := linkTo(joiner, xIA)
@@ -138,7 +139,11 @@ func TestBenchRenoQueuesItsLink(t *testing.T) {
 					}
 					if s%30 == 0 {
 						bounds = max(bounds, boundsAcross(t, joiner, xIA, ifID))
-						declared = max(declared, joiner.App().Bus().Latencies().Latest().Of(ifID))
+						d := joiner.App().Bus().Latencies().Latest().Of(ifID)
+						declared = max(declared, d)
+						if d > 0 {
+							declaredSum, readings = declaredSum+d, readings+1
+						}
 					}
 				}
 				lw, w := line.Window(), fl.Window()
@@ -164,6 +169,7 @@ func TestBenchRenoQueuesItsLink(t *testing.T) {
 					{float64(moves), "lease-moves"},
 					{float64(throttled), "throttled-s"},
 					{ms(bounds), "bounds-ms-max"},
+					{ms(declaredSum / time.Duration(max(readings, 1))), "declared-ms-mean"},
 					{ms(declared), "declared-ms-max"},
 					{w.Rate(), "carried-bps"},
 					{w.LossShare(), "lost-share"},

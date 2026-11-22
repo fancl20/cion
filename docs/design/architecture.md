@@ -319,6 +319,10 @@ second shortest of its last ten cool echoes, so a queue the link's own traffic
 fills and drains, which nothing marks, neither retires nor displaces it
 ([ADR-0048](/docs/adrs/0048-judge-a-link-useless-by-its-trough-round-trip.md),
 [ADR-0049](/docs/adrs/0049-judge-a-links-place-at-the-cap-by-its-trough-round-trip.md)).
+Its beacons declare half the lower of its reading and its trough, so such a
+queue lifts the delay they declare less, while the reading's hold keeps
+echoes queued between the brake's throttles out
+([ADR-0051](/docs/adrs/0051-declare-the-lower-of-a-links-reading-and-its-trough.md)).
 
 ### Endhost service
 
