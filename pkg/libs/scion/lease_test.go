@@ -2,6 +2,7 @@ package scion
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -1182,4 +1183,48 @@ func TestLeaseLeavesAPathItsTrafficOverflowsForAnEjectedOne(t *testing.T) {
 				LeaseHotHold)
 		}
 	})
+}
+
+// TestLeaseLetsItsEnumerationGo checks that a lease keeps its own candidate
+// alone: over many candidates, a lease that evaluated holds less than a
+// quarter of what the enumeration itself holds, read from the heap two
+// collections leave.
+func TestLeaseLetsItsEnumerationGo(t *testing.T) {
+	f := newRankFixture(t, time.Minute)
+	now := time.Now()
+	var ups []*segment.PCB
+	for i := range uint16(64) {
+		ups = append(ups, signedLine(t, now,
+			linkHop{ia: iaCore, eg: 100 + 2*i, latency: time.Duration(i+1) * time.Millisecond},
+			linkHop{ia: iaLeaf, in: 101 + 2*i}))
+	}
+	p := f.provider(t, ups...)
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return int64(ms.HeapAlloc)
+	}
+
+	base := heap()
+	candidates, err := p.Enumerate(t.Context(), iaDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != len(ups) {
+		t.Fatalf("%d candidates, want %d", len(candidates), len(ups))
+	}
+	enumeration := heap() - base
+	runtime.KeepAlive(candidates)
+
+	base = heap()
+	lease := p.Lease(iaDest)
+	leased(t, lease)
+	kept := heap() - base
+	runtime.KeepAlive(lease)
+	if kept*4 >= enumeration {
+		t.Errorf("an evaluated lease holds %d bytes, want less than a quarter of the enumeration's %d",
+			kept, enumeration)
+	}
 }

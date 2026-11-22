@@ -79,3 +79,35 @@ kept as built.
     settled value, in ring by 2 to 3 MiB per node.
 *   **Mutations:** the lease keeping the enumeration's candidate.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the copy in [lease.go](/pkg/libs/scion/lease.go)'s
+    `evaluate`, and `TestLeaseLetsItsEnumerationGo` in
+    [lease_test.go](/pkg/libs/scion/lease_test.go). Over 64 candidates, an
+    evaluated lease held 1.5 to 7.0 KiB, and the enumeration itself 74 to
+    85 KiB.
+*   **Mutations:** 1 of 1 killed: the lease keeping the enumeration's
+    candidate, which then held 73 KiB.
+*   **The benchmark,** `TestBenchMemory` on proposal 0159's tree, `2a9a1a0`,
+    and twice with the change, in MiB per node under the mesh flows:
+
+    | Network  | Heap, before | Heap, after | Paths, before | Paths, after | Control, before | Control, after |
+    | :------- | :----------- | :---------- | :------------ | :----------- | :-------------- | :------------- |
+    | stranded | 4.37, 4.39   | 4.28, 4.42  | 0.13, 0.17    | 0.09, 0.09   | 0.42, 0.35      | 0.31, 0.25     |
+    | metros   | 6.58, 5.96   | 5.05, 5.17  | 0.97, 0.75    | 0.17, 0.14   | 0.82, 0.82      | 0.48, 0.47     |
+    | regions  | 7.70, 8.46   | 6.39, 6.51  | 1.07, 1.71    | 0.14, 0.11   | 0.93, 1.08      | 0.61, 0.62     |
+    | ring     | 11.94, 10.78 | 7.58, 7.58  | 3.47, 2.44    | 0.19, 0.15   | 1.97, 1.55      | 0.98, 0.83     |
+
+    *   Under the flows, a node's heap now reads at most 0.41 MiB above its
+        settled value in every network.
+    *   The control part fell with the paths part: the candidates held the
+        segments their lookups decoded, which the heap counts as the control
+        plane's.
+    *   The live heap between collections fell with them: under the flows in
+        ring from 11.9 and 10.9 MiB on average to 7.8 and 7.7, and over the
+        lapse, which the leases outlive by ten minutes or more, from 9.4 and
+        8.7 to 7.9 and 8.2.
+    *   Settled, every part moved within the runs' spread, and a ring
+        destination composed 131 to 192 candidates, against 140 and 186.
+*   **The pipeline passed.**

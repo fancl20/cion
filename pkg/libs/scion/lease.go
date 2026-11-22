@@ -103,7 +103,8 @@ type Lease struct {
 	read atomic.Int64
 
 	mtx sync.Mutex
-	// cur is the leased path's candidate, nil while nothing composes.
+	// cur is the leased path's candidate, held apart from the enumeration
+	// it came from; nil while nothing composes.
 	cur *Candidate
 	// evaluated is when the lease last evaluated.
 	evaluated time.Time
@@ -331,6 +332,10 @@ func (l *Lease) evaluate(now time.Time, idle bool) error {
 		l.cur = cur
 		l.hold.Release()
 	}
+	// A pointer into the enumeration would keep every candidate alive until
+	// the next evaluation.
+	leased := *l.cur
+	l.cur = &leased
 	if !l.used.IsZero() && now.Sub(l.used) < bus.RequestLapse {
 		l.p.request(leasesRequester, l.dst, l.cur, l.used, candidates, v)
 	}
