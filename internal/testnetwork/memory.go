@@ -28,7 +28,11 @@ const (
 	// PartPaths is the path library's and the node bus's: sockets, leases,
 	// and the candidates they compose.
 	PartPaths = "paths"
-	// PartLab is the lab's own: its packages and the fabric's gVisor.
+	// PartWireGuard is the WireGuard application's: its devices, their
+	// buffers and peers, its router, and its directory.
+	PartWireGuard = "wireguard"
+	// PartLab is the lab's own: its packages, the fabric's gVisor, and the
+	// tsnet hosts' Tailscale libraries.
 	PartLab = "lab"
 	// PartOther is the rest of the nodes'.
 	PartOther = "other"
@@ -36,7 +40,7 @@ const (
 
 // MemoryParts lists the parts in the order reports list them.
 var MemoryParts = []string{
-	PartDataPlane, PartMetrics, PartRPC, PartControl, PartPaths, PartOther, PartLab,
+	PartDataPlane, PartMetrics, PartRPC, PartControl, PartPaths, PartWireGuard, PartOther, PartLab,
 }
 
 // nodeModule is the import path prefix of the node's packages.
@@ -57,6 +61,8 @@ var moduleParts = []prefixPart{
 	{"pkg/libs/scion", PartPaths},
 	{"pkg/libs/bus", PartPaths},
 	{"pkg/libs/evidence", PartPaths},
+	{"pkg/apps/wireguard", PartWireGuard},
+	{"proto/wireguard", PartWireGuard},
 	{"pkg/libs/scionrpc", PartRPC},
 	{"pkg/libs/peeria", PartRPC},
 	{"pkg/core/webpki", PartRPC},
@@ -68,10 +74,12 @@ var moduleParts = []prefixPart{
 }
 
 // dependencyParts names the parts of the dependencies an allocation with no
-// frame of the module falls to: gVisor is the lab's fabric, and the control
-// channels' libraries are the RPC's.
+// frame of the module falls to: gVisor is the lab's fabric, wireguard-go the
+// WireGuard application's devices, and the control channels' libraries the
+// RPC's.
 var dependencyParts = []prefixPart{
 	{"gvisor.dev/gvisor", PartLab},
+	{"golang.zx2c4.com/wireguard", PartWireGuard},
 	{"github.com/quic-go", PartRPC},
 	{"connectrpc.com", PartRPC},
 	{"google.golang.org/protobuf", PartRPC},
@@ -85,6 +93,10 @@ var dependencyParts = []prefixPart{
 
 // otelModule is the import path of the OpenTelemetry SDK and API.
 const otelModule = "go.opentelemetry.io/otel"
+
+// derpServerPackage is the DERP server the coordination endpoint runs, the
+// one Tailscale library a node holds.
+const derpServerPackage = "tailscale.com/derp/derpserver"
 
 // Memory is a reading of the process's memory: the live heap and the
 // goroutines, and the heap in use by part. Heap and Parts are in bytes.
@@ -187,10 +199,13 @@ func partOf(stack []uintptr) string {
 // partOfFuncs names the part of an allocation whose stack runs the
 // functions, innermost first. The innermost function of the OpenTelemetry
 // SDK or of the module decides: the SDK makes the allocation the metrics',
-// and a package of the module names its part. A stack with neither falls to
-// the innermost dependency that is no helper.
+// and a package of the module names its part. A stack with neither that
+// runs through the DERP server is other's, and one through Tailscale's other
+// libraries the lab's, the tsnet hosts'; any other falls to its innermost
+// dependency that is no helper.
 func partOfFuncs(funcs []string) string {
 	dependency := ""
+	derpServer, tailscale := false, false
 	for _, fn := range funcs {
 		pkg := funcPackage(fn)
 		switch {
@@ -198,9 +213,18 @@ func partOfFuncs(funcs []string) string {
 			return PartMetrics
 		case strings.HasPrefix(pkg, nodeModule):
 			return partWithin(moduleParts, strings.TrimPrefix(pkg, nodeModule))
-		case dependency == "" && !helperPackage(pkg):
+		}
+		derpServer = derpServer || within(pkg, derpServerPackage)
+		tailscale = tailscale || within(pkg, "tailscale.com") || within(pkg, "github.com/tailscale")
+		if dependency == "" && !helperPackage(pkg) {
 			dependency = pkg
 		}
+	}
+	switch {
+	case derpServer:
+		return PartOther
+	case tailscale:
+		return PartLab
 	}
 	return partWithin(dependencyParts, dependency)
 }

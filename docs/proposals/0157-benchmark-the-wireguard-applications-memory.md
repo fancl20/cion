@@ -119,3 +119,43 @@ stream adds the lab's MiB per tsnet host and what the stream carried.
     scratch spike.
 *   **Mutations.**
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the `wireguard` part in
+    [memory.go](/internal/testnetwork/memory.go), its cases in
+    [memory_test.go](/internal/testnetwork/memory_test.go), and the
+    benchmark in
+    [memory_wireguard_test.go](/internal/testnetwork/memory_wireguard_test.go).
+*   **What the plan left open:**
+    *   A real-time scenario's nodes wind down after their cleanups return:
+        their goroutines exit, and what timers still held of them goes
+        within a quarter second. Each scenario's baseline waits for both.
+        Without the wait, a first run read −4 MiB of data plane per node in
+        the hosts scenario: the eight-node mesh's memory still counted
+        against its baseline.
+    *   The goroutines are the process's, so the stream's count the tsnet
+        hosts' own.
+*   **Mutations:** 7 of 7 killed: the WireGuard application unnamed, its
+    generated services left to `proto`'s RPC, wireguard-go unnamed, no
+    Tailscale rule, no DERP server rule, the DERP server read from the
+    innermost Tailscale frame alone, and the Tailscale rule ahead of the DERP
+    server's. Proposal 0156's ten still die.
+*   **The benchmark,** two runs on `0884615`, each in about 94 seconds, per
+    node:
+
+    | Scenario      | Heap, MiB    | WireGuard, MiB | Goroutines |
+    | :------------ | :----------- | :------------- | :--------- |
+    | mesh, 2 nodes | 7.07, 7.12   | 4.33, 4.50     | 185, 190   |
+    | mesh, 4 nodes | 11.91, 11.87 | 9.01, 9.06     | 315, 318   |
+    | mesh, 8 nodes | 20.50, 20.51 | 17.56, 17.49   | 548, 548   |
+    | hosts, 200    | 11.39, 11.52 | 8.59, 9.12     | 589, 589   |
+
+    *   A device costs a node 2.19 MiB and 60 goroutines on the test host's
+        16 CPUs, and each node of the eight-node mesh holds eight.
+    *   A host costs every node 23.3 and 24.0 KiB and 2 goroutines.
+    *   The stream carried 287 and 317 Mbit/s. The `wireguard` part read
+        4.85 MiB per node idle, 11.39 and 10.13 during the stream, and 6.61
+        and 6.40 ten seconds after it. A tsnet host held 32.7 and 32.8 MiB
+        idle and 36.3 and 36.6 during the stream.
+*   **The pipeline passed.**

@@ -10,11 +10,12 @@
 // its line, and only then, and lets go once the load leaves, the brake's
 // benchmarks grade how well a braked link serves: what its line drops and
 // carries, what its flows deliver, and how long a link holds a rate under
-// jitter or after a step in its round trip. The memory benchmark reads the
+// jitter or after a step in its round trip. The memory benchmarks read the
 // heap and the goroutines the nodes hold under traffic on the thin uplink
-// and the elastic lab, and as a link is replaced again and again; the
-// memory reading it takes, which the behavior labs' benchmark shares, lives
-// here. They are skipped unless CION_BENCH is set, and each prints a
+// and the elastic lab, as a link is replaced again and again, and with the
+// WireGuard application across meshes, hosts, and a stream between tsnet
+// hosts; the memory reading they take, which the behavior labs' benchmark
+// shares, lives here. They are skipped unless CION_BENCH is set, and each prints a
 // benchmark result line on standard output for benchstat:
 //
 //	CION_BENCH=1 go test -run Bench -count=5 -timeout 60m -v ./internal/testnetwork/

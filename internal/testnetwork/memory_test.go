@@ -92,6 +92,31 @@ func TestMemoryPartOf(t *testing.T) {
 			"gvisor.dev/gvisor/pkg/buffer.NewView",
 			"github.com/quic-go/quic-go.(*Transport).listen",
 		}, PartLab},
+		{"the WireGuard application", []string{
+			"github.com/fancl20/cion/pkg/apps/wireguard.(*App).applyHostEntries",
+		}, PartWireGuard},
+		{"its generated services, ahead of the RPC's", []string{
+			"github.com/fancl20/cion/proto/wireguard/v1.file_wireguard_v1_wireguard_proto_init",
+		}, PartWireGuard},
+		{"another generated service", []string{
+			"github.com/fancl20/cion/proto/node/v1.file_node_v1_directory_proto_init",
+		}, PartRPC},
+		{"a wireguard-go device's goroutine", []string{
+			"runtime.mallocgc",
+			"golang.zx2c4.com/wireguard/device.(*Device).GetMessageBuffer",
+			"golang.zx2c4.com/wireguard/device.(*Device).RoutineReceiveIncoming",
+		}, PartWireGuard},
+		{"Tailscale's WireGuard fork", []string{
+			"github.com/tailscale/wireguard-go/device.(*Device).RoutineReceiveIncoming",
+		}, PartLab},
+		{"a TLS write under Tailscale's control client", []string{
+			"crypto/tls.(*Conn).Write",
+			"tailscale.com/control/controlhttp.(*Dialer).dial",
+		}, PartLab},
+		{"the DERP server's goroutine, past Tailscale's helpers", []string{
+			"tailscale.com/syncs.(*Map[go.shape.string,go.shape.int]).Store",
+			"tailscale.com/derp/derpserver.(*sclient).run",
+		}, PartOther},
 		{"the standard library's cryptography alone", []string{
 			"crypto/internal/fips140/aes/gcm.New",
 		}, PartRPC},
@@ -133,15 +158,20 @@ func TestWatchHeapWindows(t *testing.T) {
 	})
 }
 
-// reportMemory reports a load's phase: the reading per node of the lab's
-// nodes, beside the extra values.
-func reportMemory(t *testing.T, load, phase string, nodes int, m Memory, extra ...benchValue) {
+// reportMemory reports a reading per node of a lab's nodes under the
+// benchmark's name, beside the extra values.
+func reportMemory(t *testing.T, name string, nodes int, m Memory, extra ...benchValue) {
 	t.Helper()
 	var values []benchValue
 	for _, v := range m.PerNode(nodes) {
 		values = append(values, benchValue{v.Value, v.Unit})
 	}
-	reportValues(t, fmt.Sprintf("MemoryLoads/load=%s/phase=%s", load, phase), append(values, extra...)...)
+	reportValues(t, name, append(values, extra...)...)
+}
+
+// loadName names a phase of the loads' benchmark.
+func loadName(load, phase string) string {
+	return fmt.Sprintf("MemoryLoads/load=%s/phase=%s", load, phase)
 }
 
 // carried renders what a flow's window carried over span, in datagrams of
@@ -206,17 +236,17 @@ func TestBenchMemoryLoads(t *testing.T) {
 		InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
 			lab := startThinUplink(t, fab, wpki)
 			time.Sleep(memoryLoad)
-			reportMemory(t, "thin", "fits", 2, ReadMemory().Less(base))
+			reportMemory(t, loadName("thin", "fits"), 2, ReadMemory().Less(base))
 			over := StartFlow(t, lab.joiner, lab.core, flowLabPort+1, 2*flowLabRate, flowLabSize)
 			time.Sleep(memoryLoad)
 			w := over.Window()
-			reportMemory(t, "thin", "overload", 2, ReadMemory().Less(base), carried(w, flowLabSize, memoryLoad))
+			reportMemory(t, loadName("thin", "overload"), 2, ReadMemory().Less(base), carried(w, flowLabSize, memoryLoad))
 			over.Stop()
 			time.Sleep(memoryRest)
 			fast := StartFlow(t, lab.core, lab.joiner, flowLabPort+2, memoryFastRate, memoryFastSize)
 			time.Sleep(memoryLoad)
 			w = fast.Window()
-			reportMemory(t, "thin", "fast", 2, ReadMemory().Less(base), carried(w, memoryFastSize, memoryLoad))
+			reportMemory(t, loadName("thin", "fast"), 2, ReadMemory().Less(base), carried(w, memoryFastSize, memoryLoad))
 		})
 	})
 	for _, load := range []struct {
@@ -232,7 +262,7 @@ func TestBenchMemoryLoads(t *testing.T) {
 			InBubble(t, func(t *testing.T, f *fabric.Fabric, wpki *webpkitest.CA) {
 				lab := startElasticLab(t, f, wpki, 5*time.Millisecond, 20*time.Millisecond)
 				time.Sleep(memoryLoad)
-				reportMemory(t, load.name, "idle", 4, ReadMemory().Less(base))
+				reportMemory(t, loadName(load.name, "idle"), 4, ReadMemory().Less(base))
 				flows := make([]*ElasticFlow, load.flows)
 				for i := range flows {
 					flows[i] = StartElasticFlow(t, lab.a, lab.d, flowLabPort+uint16(i), load.cc, flowLabSize)
@@ -242,7 +272,7 @@ func TestBenchMemoryLoads(t *testing.T) {
 				for _, fl := range flows {
 					rate += fl.Window().Rate()
 				}
-				reportMemory(t, load.name, "loaded", 4, ReadMemory().Less(base), benchValue{rate / 1e6, "carried-Mbps"})
+				reportMemory(t, loadName(load.name, "loaded"), 4, ReadMemory().Less(base), benchValue{rate / 1e6, "carried-Mbps"})
 			})
 		})
 	}
@@ -277,7 +307,7 @@ func TestBenchMemoryLoads(t *testing.T) {
 			for _, part := range MemoryParts {
 				values = append(values, benchValue{per(after.Parts[part] - before.Parts[part]), part + "-KiB-per-replacement"})
 			}
-			reportMemory(t, "churn", "replaced", 4, after, values...)
+			reportMemory(t, loadName("churn", "replaced"), 4, after, values...)
 		})
 	})
 }
