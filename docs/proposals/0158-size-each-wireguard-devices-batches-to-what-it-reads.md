@@ -1,0 +1,104 @@
+# Size each WireGuard device's batches to what it reads
+
+This proposal grounds on
+[ADR-0005](/docs/adrs/0005-serve-endhosts-with-a-wireguard-gateway.md),
+whose gateway runs a wireguard-go device per mesh peer and one for its hosts,
+each on a bind over a shared socket and an in-process pipe. It narrows the
+batches the binds and the pipe declare to wireguard-go, which size the
+message buffers every device holds for its life:
+[proposal 0157](/docs/proposals/0157-benchmark-the-wireguard-applications-memory.md)'s
+benchmark found 2.2 MiB a device. No wire format, stored state, or run
+argument changes.
+
+[TOC]
+
+## Summary
+
+Today:
+
+*   **A device holds a batch of 64 KiB buffers twice.** wireguard-go's
+    receive routine holds the bind's batch of message buffers, and its TUN
+    reader holds the larger of the bind's and the pipe's batches. Both
+    batches are 16, so each device holds 32 buffers: 2 MiB of its 2.2.
+*   **The receive batch is never filled.** `meshBind.receive` and
+    `hostBind.receive` hand wireguard-go one datagram per call, so 15 of the
+    receive routine's 16 buffers stay empty.
+*   **The batch also sets the binds' queues.** The shared sockets fan each
+    datagram out to its subscriber's channel, dropping it when the channel is
+    full, and the channels are `bindBatchSize` deep.
+*   **A node holds a device per other WireGuard node,** beside its host
+    device: 17.5 MiB per node in proposal 0157's eight-node mesh.
+
+This proposal:
+
+*   **Sets the bind batch to one** and the pipe batch to four, so a device
+    holds five buffers, 320 KiB.
+*   **Keeps the binds' queues sixteen deep** under a constant of their own.
+
+## Motivation
+
+### Goals
+
+*   **A device's buffers cut from thirty-two to five,** with the throughput
+    and the CPU per byte the labs' stream carries unchanged.
+
+### Non-goals
+
+*   **Fewer devices.** A device per mesh peer is ADR-0005's design, and one
+    device for all of them is a decision of its own.
+*   **What traffic holds in flight.** wireguard-go's encryption and
+    decryption queues, 1024 elements each, still hold what a stream fills,
+    and release it once the stream ends.
+*   **The host peers.** Every node still programs every host onto its host
+    device.
+
+## Proposal
+
+[bind.go](/pkg/apps/wireguard/bind.go) sets `bindBatchSize` to one: the
+binds deliver one datagram per call, so wireguard-go's receive routine holds
+one buffer. A new `bindQueueDepth` of sixteen sizes the channels the binds
+subscribe with, in `meshBind.Open` and `hostBind.Open`, so the fan-out
+buffers as much as today.
+
+[pipe.go](/pkg/apps/wireguard/pipe.go) sets the pipe's batch to four through
+a `pipeBatchSize` constant. The TUN reader takes up to four packets per read
+from the router's half instead of sixteen, and holds four buffers.
+
+A scratch run measured each pair of batches with proposal 0157's stream
+scenario, its process's CPU time read around the stream, two runs each:
+
+| Bind / pipe batch | Device | Stream, 16 CPUs | CPU per GiB, 16 CPUs | Stream, 2 CPUs | CPU per GiB, 2 CPUs |
+| :---------------- | -----: | --------------: | -------------------: | -------------: | ------------------: |
+| 16 / 16, today    | 2.2 MiB | 281–324 Mbit/s | 310–318 s           | 49–53 Mbit/s   | 163–170 s           |
+| 1 / 16            | 1.3 MiB | 303–323 Mbit/s | 309–313 s           |                |                     |
+| 1 / 4             | 0.53 MiB | 307–314 Mbit/s | 310–315 s          | 46–48 Mbit/s   | 170–175 s           |
+| 1 / 1             | 0.35–0.6 MiB | 304–308 Mbit/s | 326–327 s      | 51 Mbit/s      | 168–170 s           |
+
+A pipe batch of one costs about 5% more CPU per byte on sixteen CPUs; four
+costs nothing the runs could tell from noise. The stream is one TCP flow
+through tsnet hosts, which tops out first, so these runs show no cost below
+those rates; a node forwarding many flows faster does up to four times the
+pipe reads and lease reads per packet it sends.
+
+So that the benchmark itself shows the trade-off, the stream scenario of
+`TestBenchMemoryWireguard` also reports the process's CPU seconds per GiB
+the stream carried.
+
+### Packages touched
+
+| Package                | Change                                      |
+| :--------------------- | :------------------------------------------ |
+| `pkg/apps/wireguard`   | The batches and the queue depth             |
+| `internal/testnetwork` | The stream's CPU per GiB in the benchmark   |
+
+## Test plan
+
+*   **The WireGuard and coordination labs** pass: the mesh exchange, the
+    tailnet joins, the relay, and the exits.
+*   **The benchmark,** `TestBenchMemoryWireguard` before and after on two
+    runs each: the `wireguard` part falls from 2.2 to about 0.5 MiB a
+    device, and the stream carries the same at the same CPU per GiB, within
+    run-to-run noise.
+*   **Mutations:** none apply. The change sets constants, and the benchmark
+    measures what they cost.
+*   **The pipeline.**
