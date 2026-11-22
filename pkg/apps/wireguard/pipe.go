@@ -14,6 +14,11 @@ import (
 // lose, never to stall the process.
 const pipeDepth = 256
 
+// pipeBatchSize is the packet batch a pipe declares to wireguard-go, whose
+// TUN reader takes up to that many packets per read and holds a 64 KiB
+// message buffer for each for the device's life.
+const pipeBatchSize = 4
+
 // pipe is an in-process packet pipe: wireguard-go's device interface with a
 // kernel TUN's two halves as channels. The router reads packets the device
 // decrypted from outbound and queues packets to encrypt on inbound; nothing in
@@ -93,7 +98,7 @@ func (p *pipe) Name() (string, error) { return p.name, nil }
 
 func (p *pipe) Events() <-chan tun.Event { return p.events }
 
-func (p *pipe) BatchSize() int { return 16 }
+func (p *pipe) BatchSize() int { return pipeBatchSize }
 
 // Close stops both halves. Reads and writes thereafter report the pipe
 // closed, which retires the device's routines.

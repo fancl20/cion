@@ -102,3 +102,31 @@ the stream carried.
 *   **Mutations:** none apply. The change sets constants, and the benchmark
     measures what they cost.
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** the batches and the queue depth in
+    [bind.go](/pkg/apps/wireguard/bind.go),
+    [hostbind.go](/pkg/apps/wireguard/hostbind.go), and
+    [pipe.go](/pkg/apps/wireguard/pipe.go); the stream's CPU per GiB in
+    [memory_wireguard_test.go](/internal/testnetwork/memory_wireguard_test.go).
+*   **The benchmark,** `TestBenchMemoryWireguard` on `8e18fca` and with the
+    change, two runs each, in MiB per node:
+
+    | Scenario      | Heap, before | Heap, after | WireGuard, before | WireGuard, after |
+    | :------------ | :----------- | :---------- | :---------------- | :--------------- |
+    | mesh, 2 nodes | 7.11, 7.45   | 3.74, 4.35  | 4.41, 4.80        | 1.07, 1.62       |
+    | mesh, 4 nodes | 12.43, 11.93 | 5.09, 4.85  | 8.83, 9.05        | 2.28, 1.99       |
+    | mesh, 8 nodes | 20.65, 20.83 | 7.42, 7.57  | 17.64, 17.85      | 4.15, 4.21       |
+    | hosts, 200    | 11.42, 11.47 | 7.95, 7.90  | 8.84, 9.01        | 5.70, 5.62       |
+
+    *   A device's cost fell from 2.19 to 0.47 MiB; a host's stayed at
+        23 KiB.
+    *   During the stream, the `wireguard` part read 9.2 and 10.0 MiB per
+        node before and 5.7 and 5.2 after; ten seconds after it, 7.3 and 7.5
+        before and 2.5 and 1.8 after.
+*   **The stream's cost,** six runs each way, four of them interleaved:
+    295 to 331 Mbit/s before, median 321, at 304 to 314 CPU seconds per
+    GiB, median 310; 266 to 331 Mbit/s after, median 319, at 304 to 328,
+    median 311.
+*   **The pipeline passed.**

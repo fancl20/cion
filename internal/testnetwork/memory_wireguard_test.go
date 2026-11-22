@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -116,6 +117,16 @@ func quietMemory(t *testing.T, goroutines int) Memory {
 	return m
 }
 
+// processCPU returns the CPU time the process has used, user and system.
+func processCPU(t *testing.T) time.Duration {
+	t.Helper()
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+}
+
 // quietTailnetHost is tailnetHost without the client engine's log.
 func quietTailnetHost(t *testing.T, name, controlURL, authKey string) *tsnet.Server {
 	t.Helper()
@@ -139,8 +150,8 @@ func quietTailnetHost(t *testing.T, name, controlURL, authKey string) *tsnet.Ser
 // host entries reach the core's registry and both nodes program them, and
 // reports the growth per host on each node. TestCoordinationJoin's two nodes,
 // with a tsnet host on each, are read idle, during a stream between the
-// hosts, and after it, and report the lab's MiB per tsnet host and what the
-// stream carried.
+// hosts, and after it, and report the lab's MiB per tsnet host, what the
+// stream carried, and the process's CPU seconds per GiB it carried.
 func TestBenchMemoryWireguard(t *testing.T) {
 	requireBench(t)
 	skipUnderRace(t)
@@ -227,6 +238,7 @@ func TestBenchMemoryWireguard(t *testing.T) {
 			conn, err = hostA.Dial(ctx, "tcp", ln.Addr().String())
 			return err
 		})
+		cpu := processCPU(t)
 		start := time.Now()
 		sent := make(chan struct{})
 		go func() {
@@ -243,10 +255,13 @@ func TestBenchMemoryWireguard(t *testing.T) {
 		streaming := ReadMemory().Less(base)
 		reportMemory(t, "MemoryWireguard/load=stream/phase=streaming", 2, streaming, perHost(streaming))
 		<-sent
-		carried := float64(<-received*8) / time.Since(start).Seconds() / 1e6
+		cpu = processCPU(t) - cpu
+		elapsed := time.Since(start)
+		bytes := float64(<-received)
 		time.Sleep(wireguardMemoryAfter)
 		after := ReadMemory().Less(base)
 		reportMemory(t, "MemoryWireguard/load=stream/phase=after", 2, after, perHost(after),
-			benchValue{carried, "carried-Mbps"})
+			benchValue{bytes * 8 / elapsed.Seconds() / 1e6, "carried-Mbps"},
+			benchValue{cpu.Seconds() / (bytes / (1 << 30)), "cpu-s-per-GiB"})
 	})
 }

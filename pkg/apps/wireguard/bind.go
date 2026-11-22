@@ -28,9 +28,14 @@ import (
 	"github.com/fancl20/cion/pkg/libs/scion"
 )
 
-// bindBatchSize bounds the datagram batches the binds exchange with
-// wireguard-go; one datagram per call, a batch worth of buffering.
-const bindBatchSize = 16
+// bindBatchSize is the datagram batch the binds declare to wireguard-go,
+// whose receive routine holds a 64 KiB message buffer per datagram of the
+// batch for the device's life: a bind delivers one datagram per receive call.
+const bindBatchSize = 1
+
+// bindQueueDepth is how many received datagrams a bind's channel holds for
+// its device; the shared socket drops a datagram whose channel is full.
+const bindQueueDepth = 16
 
 // datagram is one received datagram handed to a subscriber: the bytes owned
 // by the subscriber, the sender as the endpoint wireguard-go caches.
@@ -225,7 +230,7 @@ func newMeshBind(socket *meshSocket) *meshBind {
 func (b *meshBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.once = sync.Once{}
 	b.closed = make(chan struct{})
-	b.recv = make(chan datagram, bindBatchSize)
+	b.recv = make(chan datagram, bindQueueDepth)
 	if err := b.socket.subscribe(b, b.recv); err != nil {
 		return nil, 0, err
 	}

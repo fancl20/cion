@@ -181,7 +181,7 @@ func newHostBind(socket *hostSocket, bridge *derpBridge) *hostBind {
 func (b *hostBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.once = sync.Once{}
 	b.closed = make(chan struct{})
-	b.recv = make(chan datagram, bindBatchSize)
+	b.recv = make(chan datagram, bindQueueDepth)
 	if err := b.socket.subscribe(b, b.recv); err != nil {
 		return nil, 0, err
 	}
