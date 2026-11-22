@@ -1,6 +1,6 @@
 # Judge a Link's Place at the Cap by Its Trough Round Trip
 
-*   Status: proposed
+*   Status: accepted
 *   Date: 2026-11-22
 
 [TOC]

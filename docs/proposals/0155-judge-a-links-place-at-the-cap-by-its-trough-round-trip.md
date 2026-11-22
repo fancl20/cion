@@ -88,3 +88,19 @@ against `troughAs(trough, survivors)`, as before.
 *   **Mutations.**
 *   **The labs with flows and drains.**
 *   **The pipeline.**
+
+## Implementation history
+
+*   **The code:** `evict` and `selection.yields` in
+    [selection.go](/pkg/modules/topology/impl/measured/selection.go);
+    `yields`, `outgained`, and `troughAs` in
+    [tiers.go](/pkg/modules/topology/impl/measured/tiers.go). The test and the
+    fixture's kept estimates are in
+    [selection_test.go](/pkg/modules/topology/impl/measured/selection_test.go).
+    The architecture overview's load section follows.
+*   **Mutations:** 5 of 5 killed: the eviction weighing the bounds; `yields`
+    and `outgained` each left without the trough; and each taking the trough
+    in its own kind, which the comparison rejects as a mismatch of kinds.
+*   **The labs with flows and drains** passed twice, and the behavior labs
+    once.
+*   **The pipeline passed.**

@@ -382,21 +382,21 @@ func judgeOutside(t *tier, ia addr.IA, joined bool) (decided, useless bool) {
 	return true, true
 }
 
-// yields reads whether an up link would not earn its place today, the
-// direct side of the link's own neighbor given: its exclusion keeps the
+// yields reads whether an up link would not earn its place today, the trough
+// round trip of the link's own neighbor given: its exclusion keeps the
 // tier's route count and cuts no member off, and the read routes crossing
 // it beat the survivors by the band for no price they reach — the tier's,
-// every member's those routes reach, and the neighbor's by its direct side
-// — each comparison not better. A link that would not earn its place today
-// yields its slot to a candidate that does; one better or undecided
-// anywhere, its worth near the line, keeps it, as does one beside a member
-// whose routes none read.
-func yields(t *tier, ia addr.IA, direct evidence.Estimate) bool {
+// every member's those routes reach, and the neighbor's by its trough — each
+// comparison not better. A link that would not earn its place today yields
+// its slot to a candidate that does; one better or undecided anywhere, its
+// worth near the line, keeps it, as does one beside a member whose routes
+// none read.
+func yields(t *tier, ia addr.IA, trough evidence.Estimate) bool {
 	ex, ok := excludedOf(t, ia)
 	if !ok || ex.routes != t.routes || len(ex.cutOff) > 0 || t.unread(ia) {
 		return false
 	}
-	if byBand(direct, ex.survivorsOf[ia]) != evidence.NotBetter {
+	if byBand(troughAs(trough, ex.survivorsOf[ia]), ex.survivorsOf[ia]) != evidence.NotBetter {
 		return false
 	}
 	if ex.crossing.Answered > 0 && byBand(ex.crossing, ex.survivors) != evidence.NotBetter {
@@ -411,20 +411,20 @@ func yields(t *tier, ia addr.IA, direct evidence.Estimate) bool {
 }
 
 // outgained reads whether an up link yields its slot to a candidate gaining
-// gain on its price, the direct side of the link's own neighbor given: its
-// exclusion keeps the tier's route count and cuts no member off, and the
-// gain beats what the link saves every price it reaches by the band of the
-// two — the survivors' price less the crossing routes', for the tier and
-// every member those routes reach, and the neighbor's survivors less its
-// direct side. A saving the gain does not beat, or one undecided, keeps the
+// gain on its price, the trough round trip of the link's own neighbor
+// given: its exclusion keeps the tier's route count and cuts no member off,
+// and the gain beats what the link saves every price it reaches by the band
+// of the two — the survivors' price less the crossing routes', for the tier
+// and every member those routes reach, and the neighbor's survivors less
+// its trough. A saving the gain does not beat, or one undecided, keeps the
 // link's slot, as does a member whose routes none read.
-func outgained(t *tier, ia addr.IA, direct, gain evidence.Estimate) bool {
+func outgained(t *tier, ia addr.IA, trough, gain evidence.Estimate) bool {
 	ex, ok := excludedOf(t, ia)
 	if !ok || ex.routes != t.routes || len(ex.cutOff) > 0 || t.unread(ia) {
 		return false
 	}
 	beaten := func(saving evidence.Estimate) bool { return byBand(saving, gain) == evidence.Better }
-	if !beaten(ex.survivorsOf[ia].Sub(direct)) {
+	if !beaten(ex.survivorsOf[ia].Sub(troughAs(trough, ex.survivorsOf[ia]))) {
 		return false
 	}
 	if ex.crossing.Answered > 0 && !beaten(ex.survivors.Sub(ex.crossing)) {
@@ -551,8 +551,14 @@ func compare(a, b evidence.Estimate, line time.Duration) evidence.Verdict {
 // lies at or below the trough, where both the trough's bounds lie, not
 // better when a's lower bound lies above it.
 func beatsTrough(a, trough evidence.Estimate) evidence.Verdict {
-	trough.Kind = a.Kind
-	return compare(a, trough, 0)
+	return compare(a, troughAs(trough, a), 0)
+}
+
+// troughAs returns the trough round trip taken for an estimate of e's kind,
+// its bounds at its value, so that it weighs against the routes e prices.
+func troughAs(trough, e evidence.Estimate) evidence.Estimate {
+	trough.Kind = e.Kind
+	return trough
 }
 
 // byBand weighs whether a beats b by the band of their values: what the

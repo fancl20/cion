@@ -40,10 +40,11 @@ import (
 // first, injected samples, their routes' health and cost as the
 // measurements leave them, and injected candidate-grace probes. Each pass
 // reads a peer's direct side as a steady round trip at its sample's, a full
-// window of probes, and its routes' estimates as freshly probed, unless the
-// fixture is historic: then the direct side reads the probes the passes
-// took, one a pass. The establishment is recorded rather than performed; the
-// promotion and retirement rules are what the tests assert.
+// window of probes, where the sample carries no estimates of its own, and
+// its routes' estimates as freshly probed, unless the fixture is historic:
+// then the direct side reads the probes the passes took, one a pass. The
+// establishment is recorded rather than performed; the promotion and
+// retirement rules are what the tests assert.
 type selFixture struct {
 	t              *testing.T
 	store          *memory.DB
@@ -215,7 +216,7 @@ func newSelFixture(t *testing.T, neighbors ...addr.IA) *selFixture {
 		sm := f.samples[e.IA]
 		sm.baseline = f.sel.freshest(sm.candidates)
 		probedNow(sm.candidates)
-		if !f.historic {
+		if !f.historic && sm.bounds.Answered == 0 {
 			sm.reading, sm.bounds, sm.trough = steadyDirect(sm.direct)
 		}
 		return sm
@@ -3016,6 +3017,63 @@ func TestSelectionCapPassesOverALoadedLink(t *testing.T) {
 	if !slices.Equal(f.activated, []addr.IA{selD}) || len(f.drained) != 1 {
 		t.Errorf("activated %v with %v drained; want the candidate admitted over one other link",
 			f.activated, f.drained)
+	}
+}
+
+// TestSelectionCapWeighsTheTrough checks that the cap's eviction weighs a
+// link at its trough. A, B, and C each reach over Peer's link at 22ms, the
+// transit charged, and A's and C's links read 15ms. B's link is lifted to
+// 28ms on all but every fifth probe, which keeps B in their tier and past
+// its route by its bounds. At a trough of 15ms, B earns its place, so D,
+// whose gain outgains no link's saving, finds no victim and waits. At a
+// trough of 19ms, B saves its neighbor less than the band, so it would not
+// earn its place today, and D displaces it though it outgains nothing.
+func TestSelectionCapWeighsTheTrough(t *testing.T) {
+	ms := time.Millisecond
+	for _, tc := range []struct {
+		name string
+		// trough is B's round trip on every fifth probe; d and price are D's
+		// round trip and price.
+		trough, d, price time.Duration
+		displaces        bool
+	}{
+		{"a link its queue lifts keeps its place", 15 * ms, 15 * ms, 22 * ms, false},
+		{"a link short of its place at its trough yields", 19 * ms, 17 * ms, 43 * ms / 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			neighbors := []addr.IA{selPeer, selA, selB, selC}
+			f := newSelFixture(t, neighbors...)
+			f.sel.cfg.MaxLinks = len(neighbors)
+			f.samples[selPeer] = sm(60 * ms)
+			for _, ia := range []addr.IA{selA, selB, selC} {
+				f.carried(ia, 15*ms, 22*ms-transitCost, f.via(t, selPeer, 0, selPeer, ia))
+			}
+			now := time.Now()
+			lifted := make([]bus.PathSample, scion.BoundSamples)
+			for k := range lifted {
+				lifted[k] = bus.PathSample{At: now, RTT: 28 * ms}
+				if k%5 == 0 {
+					lifted[k].RTT = tc.trough
+				}
+			}
+			b := f.samples[selB]
+			b.reading, b.bounds = scion.ReadingEstimate(lifted, now), scion.BoundsEstimate(lifted, now)
+			b.trough = scion.TroughEstimate(lifted, now)
+			f.samples[selB] = b
+			f.candidate(selD, tc.d, 0, measured(route(-time.Hour, 0, link(selX), link(selD)), tc.price))
+			for range PromoteWindows {
+				f.pass(t)
+			}
+			if tc.displaces {
+				if !slices.Equal(f.activated, []addr.IA{selD}) || !slices.Equal(f.drained, []addr.IA{selB}) {
+					t.Errorf("activated %v and drained %v; want D admitted over B", f.activated, f.drained)
+				}
+				return
+			}
+			if len(f.activated) != 0 || len(f.drained) != 0 || !f.active(t, selB) {
+				t.Errorf("activated %v and drained %v; want D waiting and B kept", f.activated, f.drained)
+			}
+		})
 	}
 }
 

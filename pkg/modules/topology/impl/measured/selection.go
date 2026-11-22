@@ -1597,15 +1597,16 @@ func (s *selection) judge(v *coordView, t *tier, ia addr.IA, trough evidence.Est
 }
 
 // yields reads whether an up link yields its slot to a candidate gaining
-// gain on its price, the neighbor's direct side given: for a link the
-// clustering does not allow, its useless test; for any other, a link that
-// would not earn its place today, or one the gain outgains.
-func (s *selection) yields(v *coordView, t *tier, ia addr.IA, direct, gain evidence.Estimate) bool {
+// gain on its price, the trough round trip of the neighbor's direct side
+// given: for a link the clustering does not allow, its useless test; for any
+// other, a link that would not earn its place today, or one the gain
+// outgains.
+func (s *selection) yields(v *coordView, t *tier, ia addr.IA, trough, gain evidence.Estimate) bool {
 	if !s.allowed(v, ia) {
 		decided, useless := judgeOutside(t, ia, v.units.joined(v, s.cfg.IA, ia))
 		return decided && useless
 	}
-	return yields(t, ia, direct) || outgained(t, ia, direct, gain)
+	return yields(t, ia, trough) || outgained(t, ia, trough, gain)
 }
 
 // promoteWindows returns the windows the node's second-route promotion of
@@ -1625,8 +1626,10 @@ func promoteWindows(self, peer addr.IA) int {
 // candidate gaining gain on its price — one that would not earn its place
 // today, one whose every saving the gain beats by the band, and one the
 // clustering does not allow that the clustering's test judges useless —
-// unless load reaches it. The victim drains, so a last reflector stays a
-// passive one.
+// unless load reaches it. An up link is weighed at its trough round trip,
+// as the useless test weighs it, so a queue its own traffic fills and
+// drains does not displace it. The victim drains, so a last reflector stays
+// a passive one.
 // The victim is the one whose exclusion moves its tier's price least, ties
 // to the slower direct sample. Nil when none qualifies — no promotion
 // happens and the cap stands, so displacement cannot evict a link the
@@ -1658,7 +1661,7 @@ func (s *selection) evict(
 				continue
 			}
 			t := tierOf(ts, ia)
-			if !s.yields(v, t, ia, samples[ia].bounds, gain) {
+			if !s.yields(v, t, ia, samples[ia].trough, gain) {
 				continue
 			}
 			cost = harm(t, ia)
