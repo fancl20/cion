@@ -20,9 +20,11 @@ package dataplane
 
 import (
 	"context"
+	"maps"
 	"math/bits"
-	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	"github.com/scionproto/scion/pkg/addr"
 	"go.opentelemetry.io/otel"
@@ -106,7 +108,7 @@ func (sc sizeClass) String() string {
 
 // UpdateOutputMetrics accounts for the given packets in the output metrics,
 // aggregated by traffic type and size class.
-func UpdateOutputMetrics(ctx context.Context, metrics *InterfaceMetrics, packets []*Packet) {
+func UpdateOutputMetrics(metrics *InterfaceMetrics, packets []*Packet) {
 	// We need to collect stats by traffic type and size class.
 	// Try to reduce the metrics lookup penalty by using some
 	// simpler staging data structure.
@@ -122,8 +124,8 @@ func UpdateOutputMetrics(ctx context.Context, metrics *InterfaceMetrics, packets
 	for t := range ttMax {
 		for sc := minSizeClass; sc < maxSizeClass; sc++ {
 			if writtenPkts[t][sc] > 0 {
-				metrics[sc].Output[t].OutputPacketsTotal.Add(ctx, int64(writtenPkts[t][sc]))
-				metrics[sc].Output[t].OutputBytesTotal.Add(ctx, int64(writtenBytes[t][sc]))
+				metrics[sc].Output[t].OutputPacketsTotal.Add(int64(writtenPkts[t][sc]))
+				metrics[sc].Output[t].OutputBytesTotal.Add(int64(writtenBytes[t][sc]))
 			}
 		}
 	}
@@ -150,8 +152,8 @@ func (s *inputMetricsStaging) add(size int) {
 func (s *inputMetricsStaging) flush(metrics *InterfaceMetrics) {
 	for sc := minSizeClass; sc < maxSizeClass; sc++ {
 		if packets := s.packets[sc]; packets > 0 {
-			metrics[sc].InputPacketsTotal.Add(context.Background(), int64(packets))
-			metrics[sc].InputBytesTotal.Add(context.Background(), int64(s.bytes[sc]))
+			metrics[sc].InputPacketsTotal.Add(int64(packets))
+			metrics[sc].InputBytesTotal.Add(int64(s.bytes[sc]))
 			s.packets[sc] = 0
 			s.bytes[sc] = 0
 		}
@@ -187,139 +189,167 @@ func stageProcessed(
 }
 
 // flush records the staged counts and clears them for the next batch.
-func (s *processedStaging) flush(ctx context.Context) {
+func (s *processedStaging) flush() {
 	for sc := minSizeClass; sc < maxSizeClass; sc++ {
 		if packets := s.packets[sc]; packets > 0 {
-			s.metrics[sc].ProcessedPackets.Add(ctx, int64(packets))
+			s.metrics[sc].ProcessedPackets.Add(int64(packets))
 			s.packets[sc] = 0
 		}
 	}
 }
 
-// interfaceMetrics is the set of metrics that are relevant for one given interface. It is a map
-// that associates each (traffic-type, size-class) pair with the set of metrics belonging to that
-// interface that have these label values. This set of metrics is itself a trafficMetric structure.
-// Explanation: Metrics are labeled by interface, local-as, neighbor-as, packet size, and (for
-// output metrics only) traffic type. Instances are grouped in a hierarchical manner for efficient
-// access by the using code. forwardingMetrics is a map of interface to interfaceMetrics. To access
-// a specific InputPacketsTotal counter, one refers to:
-//
-//	dataplane.forwardingMetrics[interface][size-class].
-//
-// trafficMetrics.Output is an array of outputMetrics indexed by traffic type.
+// InterfaceMetrics counts one interface's traffic by size class. Each count
+// is a total since the interface was first served.
 type InterfaceMetrics [maxSizeClass]trafficMetrics
 
-// trafficMetrics groups all the metrics instances that all share the same interface AND
-// sizeClass label values (but have different names - i.e. they count different things).
+// trafficMetrics counts the traffic of one interface and size class: what
+// it received, processed, and dropped by reason, and by traffic type what it
+// sent.
 type trafficMetrics struct {
-	InputBytesTotal             metric.Int64Counter
-	InputPacketsTotal           metric.Int64Counter
-	DroppedPacketsInvalid       metric.Int64Counter
-	DroppedPacketsBusyProcessor metric.Int64Counter
-	DroppedPacketsBusyForwarder metric.Int64Counter
-	DroppedPacketsBusySlowPath  metric.Int64Counter
-	ProcessedPackets            metric.Int64Counter
+	InputBytesTotal             atomic.Int64
+	InputPacketsTotal           atomic.Int64
+	DroppedPacketsInvalid       atomic.Int64
+	DroppedPacketsBusyProcessor atomic.Int64
+	DroppedPacketsBusyForwarder atomic.Int64
+	DroppedPacketsBusySlowPath  atomic.Int64
+	ProcessedPackets            atomic.Int64
 	Output                      [ttMax]outputMetrics
 }
 
-// outputMetrics groups all the metrics about traffic that has reached the output stage. Metrics
-// instances in each of these all have the same interface AND sizeClass AND trafficType label
-// values.
+// outputMetrics counts the traffic of one interface, size class, and traffic
+// type that reached the output stage.
 type outputMetrics struct {
-	OutputBytesTotal   metric.Int64Counter
-	OutputPacketsTotal metric.Int64Counter
+	OutputBytesTotal   atomic.Int64
+	OutputPacketsTotal atomic.Int64
 }
 
-// Metrics holds the metric instruments shared by all interfaces of a data
-// plane. The instruments are created from the global otel meter provider; if
-// none is configured, all counters are no-ops.
+// zeroIA is the neighbor_as label every interface's series carry.
+var zeroIA = addr.IA(0).String()
+
+// Metrics reports the counters of a data plane's interfaces on observable
+// counters of the global meter provider, which observe nothing if none is
+// configured. A collection observes the interfaces the last Serve served,
+// so a retired interface's series end with the last generation that served
+// it.
 type Metrics struct {
-	meter            metric.Meter
-	inputBytes       metric.Int64Counter
-	inputPackets     metric.Int64Counter
-	processedPackets metric.Int64Counter
-	droppedPackets   metric.Int64Counter
-	outputBytes      metric.Int64Counter
-	outputPackets    metric.Int64Counter
+	localAS          string
+	inputBytes       metric.Int64ObservableCounter
+	inputPackets     metric.Int64ObservableCounter
+	processedPackets metric.Int64ObservableCounter
+	droppedPackets   metric.Int64ObservableCounter
+	outputBytes      metric.Int64ObservableCounter
+	outputPackets    metric.Int64ObservableCounter
+	registration     metric.Registration
+
+	// mu guards interfaces, the served interfaces' counters by interface ID.
+	mu         sync.Mutex
+	interfaces map[uint16]*InterfaceMetrics
 }
 
-func NewMetrics() (*Metrics, error) {
+// NewMetrics returns the metrics of the local IA's data plane, serving no
+// interface until Serve.
+func NewMetrics(localIA addr.IA) (*Metrics, error) {
 	meter := otel.GetMeterProvider().Meter("github.com/fancl20/cion/pkg/core/dataplane")
-	m := &Metrics{meter: meter}
+	m := &Metrics{localAS: localIA.String()}
 	var err error
-	if m.inputBytes, err = meter.Int64Counter("dataplane.input_bytes_total"); err != nil {
+	if m.inputBytes, err = meter.Int64ObservableCounter("dataplane.input_bytes_total"); err != nil {
 		return nil, err
 	}
-	if m.inputPackets, err = meter.Int64Counter("dataplane.input_packets_total"); err != nil {
+	if m.inputPackets, err = meter.Int64ObservableCounter("dataplane.input_packets_total"); err != nil {
 		return nil, err
 	}
-	if m.processedPackets, err = meter.Int64Counter("dataplane.processed_packets"); err != nil {
+	if m.processedPackets, err = meter.Int64ObservableCounter("dataplane.processed_packets"); err != nil {
 		return nil, err
 	}
-	if m.droppedPackets, err = meter.Int64Counter("dataplane.dropped_packets_total"); err != nil {
+	if m.droppedPackets, err = meter.Int64ObservableCounter("dataplane.dropped_packets_total"); err != nil {
 		return nil, err
 	}
-	if m.outputBytes, err = meter.Int64Counter("dataplane.output_bytes_total"); err != nil {
+	if m.outputBytes, err = meter.Int64ObservableCounter("dataplane.output_bytes_total"); err != nil {
 		return nil, err
 	}
-	if m.outputPackets, err = meter.Int64Counter("dataplane.output_packets_total"); err != nil {
+	if m.outputPackets, err = meter.Int64ObservableCounter("dataplane.output_packets_total"); err != nil {
+		return nil, err
+	}
+	m.registration, err = meter.RegisterCallback(m.observe, m.inputBytes, m.inputPackets,
+		m.processedPackets, m.droppedPackets, m.outputBytes, m.outputPackets)
+	if err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-// NewInterfaceMetrics returns the metrics for one interface, labeled by the
-// given interface ID, local IA, and neighbor IA.
-func (m *Metrics) NewInterfaceMetrics(ifID uint16, localIA, neighbor addr.IA) *InterfaceMetrics {
-	ifLabels := []attribute.KeyValue{
-		attribute.String("interface", strconv.Itoa(int(ifID))),
-		attribute.String("local_as", localIA.String()),
-		attribute.String("neighbor_as", neighbor.String()),
-	}
-	im := InterfaceMetrics{}
-	for sc := minSizeClass; sc < maxSizeClass; sc++ {
-		labels := append(slices.Clone(ifLabels), attribute.String("sizeclass", sc.String()))
-		tm := trafficMetrics{
-			InputBytesTotal:             m.bind(m.inputBytes, labels),
-			InputPacketsTotal:           m.bind(m.inputPackets, labels),
-			ProcessedPackets:            m.bind(m.processedPackets, labels),
-			DroppedPacketsInvalid:       m.bind(m.droppedPackets, labels, "reason", "invalid"),
-			DroppedPacketsBusyProcessor: m.bind(m.droppedPackets, labels, "reason", "busy_processor"),
-			DroppedPacketsBusyForwarder: m.bind(m.droppedPackets, labels, "reason", "busy_forwarder"),
-			DroppedPacketsBusySlowPath:  m.bind(m.droppedPackets, labels, "reason", "busy_slow_path"),
+// Serve returns the counters of the given interfaces, from then on the ones
+// a collection observes: an interface the last call served keeps its
+// counters, and any other counts from zero.
+func (m *Metrics) Serve(ifIDs ...uint16) map[uint16]*InterfaceMetrics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	served := make(map[uint16]*InterfaceMetrics, len(ifIDs))
+	for _, ifID := range ifIDs {
+		im := m.interfaces[ifID]
+		if im == nil {
+			im = new(InterfaceMetrics)
 		}
-		for t := range ttMax {
-			tm.Output[t] = outputMetrics{
-				OutputBytesTotal:   m.bind(m.outputBytes, labels, "type", t.String()),
-				OutputPacketsTotal: m.bind(m.outputPackets, labels, "type", t.String()),
+		served[ifID] = im
+	}
+	m.interfaces = served
+	return maps.Clone(served)
+}
+
+// Close stops the collections observing the interfaces.
+func (m *Metrics) Close() error {
+	return m.registration.Unregister()
+}
+
+// observe observes the served interfaces' counts, labeled by interface,
+// local IA, neighbor IA, size class, and the drop reason or the traffic
+// type.
+func (m *Metrics) observe(_ context.Context, o metric.Observer) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ifID, im := range m.interfaces {
+		labels := []attribute.KeyValue{
+			attribute.String("interface", strconv.Itoa(int(ifID))),
+			attribute.String("local_as", m.localAS),
+			attribute.String("neighbor_as", zeroIA),
+			{}, // the size class
+			{}, // the drop reason or the traffic type
+		}
+		for sc := minSizeClass; sc < maxSizeClass; sc++ {
+			tm := &im[sc]
+			labels[3] = attribute.String("sizeclass", sc.String())
+			observeCount(o, m.inputBytes, &tm.InputBytesTotal, labels[:4])
+			observeCount(o, m.inputPackets, &tm.InputPacketsTotal, labels[:4])
+			observeCount(o, m.processedPackets, &tm.ProcessedPackets, labels[:4])
+			for _, drop := range []struct {
+				reason string
+				count  *atomic.Int64
+			}{
+				{"invalid", &tm.DroppedPacketsInvalid},
+				{"busy_processor", &tm.DroppedPacketsBusyProcessor},
+				{"busy_forwarder", &tm.DroppedPacketsBusyForwarder},
+				{"busy_slow_path", &tm.DroppedPacketsBusySlowPath},
+			} {
+				labels[4] = attribute.String("reason", drop.reason)
+				observeCount(o, m.droppedPackets, drop.count, labels)
+			}
+			for t := range ttMax {
+				labels[4] = attribute.String("type", t.String())
+				observeCount(o, m.outputBytes, &tm.Output[t].OutputBytesTotal, labels)
+				observeCount(o, m.outputPackets, &tm.Output[t].OutputPacketsTotal, labels)
 			}
 		}
-		im[sc] = tm
 	}
-	return &im
+	return nil
 }
 
-// bind returns the given instrument with the label set formed from labels and
-// the given extra key/value pair, if any.
-func (m *Metrics) bind(
-	instrument metric.Int64Counter,
+// observeCount observes the count under the labels unless it is zero: an
+// interface's series start with its first count.
+func observeCount(
+	o metric.Observer, instrument metric.Int64Observable, count *atomic.Int64,
 	labels []attribute.KeyValue,
-	extra ...string,
-) metric.Int64Counter {
-
-	if len(extra) != 0 {
-		labels = append(slices.Clone(labels), attribute.String(extra[0], extra[1]))
+) {
+	if n := count.Load(); n != 0 {
+		o.ObserveInt64(instrument, n, metric.WithAttributes(labels...))
 	}
-	return labeledCounter{Int64Counter: instrument, attrs: attribute.NewSet(labels...)}
-}
-
-// labeledCounter is an otel counter with a pre-bound attribute set so that
-// recording requires only the increment.
-type labeledCounter struct {
-	metric.Int64Counter
-	attrs attribute.Set
-}
-
-func (c labeledCounter) Add(ctx context.Context, incr int64, _ ...metric.AddOption) {
-	c.Int64Counter.Add(ctx, incr, metric.WithAttributeSet(c.attrs))
 }

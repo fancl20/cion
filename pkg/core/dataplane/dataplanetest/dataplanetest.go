@@ -68,18 +68,22 @@ func StartNode(t *testing.T, host netip.Addr, ia, neighbor addr.IA, extLocal, ex
 	}
 	key := []byte(macKey)
 
-	metrics, err := dataplane.NewMetrics()
+	metrics, err := dataplane.NewMetrics(ia)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := metrics.Close(); err != nil {
+			t.Errorf("closing the metrics: %v", err)
+		}
+	})
+	counters := metrics.Serve(0, IfID)
 	provider := dataplane.NewUDPProvider(64, 0, 0, underlay.Kernel, nil)
-	il, err := provider.NewInternalLink(internal, 64,
-		metrics.NewInterfaceMetrics(0, ia, 0))
+	il, err := provider.NewInternalLink(internal, 64, counters[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	el, err := provider.NewExternalLink(64, nil, nil, extLocal, extRemote, IfID,
-		metrics.NewInterfaceMetrics(IfID, ia, 0))
+	el, err := provider.NewExternalLink(64, nil, nil, extLocal, extRemote, IfID, counters[IfID])
 	if err != nil {
 		t.Fatal(err)
 	}

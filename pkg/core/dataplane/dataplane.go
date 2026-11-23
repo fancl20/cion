@@ -323,7 +323,7 @@ func (d *DataPlane) runProcessor(ctx context.Context, id int, q <-chan *Packet, 
 				select {
 				case slowQ <- p:
 				default:
-					metrics[sc].DroppedPacketsBusySlowPath.Add(ctx, 1)
+					metrics[sc].DroppedPacketsBusySlowPath.Add(1)
 					d.packetPool.Put(p)
 				}
 				continue
@@ -331,7 +331,7 @@ func (d *DataPlane) runProcessor(ctx context.Context, id int, q <-chan *Packet, 
 				d.packetPool.Put(p)
 				continue
 			case pDiscard: // Everything else
-				metrics[sc].DroppedPacketsInvalid.Add(ctx, 1)
+				metrics[sc].DroppedPacketsInvalid.Add(1)
 				d.packetPool.Put(p)
 				continue
 			default: // Newly added dispositions need to be handled.
@@ -343,18 +343,18 @@ func (d *DataPlane) runProcessor(ctx context.Context, id int, q <-chan *Packet, 
 			if fwLink == nil {
 				slog.Debug("Error determining forwarder. Egress is invalid", "egress", p.egress)
 				d.packetPool.Put(p)
-				metrics[sc].DroppedPacketsInvalid.Add(ctx, 1)
+				metrics[sc].DroppedPacketsInvalid.Add(1)
 				continue
 			}
 			if !fwLink.Send(p) {
 				d.packetPool.Put(p)
-				metrics[sc].DroppedPacketsBusyForwarder.Add(ctx, 1)
+				metrics[sc].DroppedPacketsBusyForwarder.Add(1)
 			}
 		}
 
 		// The batch's processed counts, recorded once per non-zero cell.
 		for i := range processed {
-			processed[i].flush(ctx)
+			processed[i].flush()
 		}
 	}
 }
@@ -377,7 +377,7 @@ func (d *DataPlane) runSlowPathProcessor(ctx context.Context, id int, q <-chan *
 		if err != nil {
 			processor.discards.log("Error processing packet", "err", err)
 			sc := ClassOfSize(len(p.RawPacket))
-			p.Link.Metrics()[sc].DroppedPacketsInvalid.Add(ctx, 1)
+			p.Link.Metrics()[sc].DroppedPacketsInvalid.Add(1)
 			d.packetPool.Put(p)
 			continue
 		}

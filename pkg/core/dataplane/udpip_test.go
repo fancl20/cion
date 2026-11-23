@@ -53,11 +53,7 @@ func newTestPool(size, headroom int) PacketPool {
 
 func newTestMetrics(t *testing.T, ifID uint16) *InterfaceMetrics {
 	t.Helper()
-	m, err := NewMetrics()
-	if err != nil {
-		t.Fatalf("NewMetrics: %v", err)
-	}
-	return m.NewInterfaceMetrics(ifID, addr.MustIAFrom(1, 1), addr.MustIAFrom(1, 2))
+	return servedMetrics(t, addr.MustIAFrom(1, 1), ifID)[ifID]
 }
 
 // recvFromQueues returns the first packet received from any of the queues.

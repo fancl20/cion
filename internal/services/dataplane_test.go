@@ -3,7 +3,10 @@ package services
 import (
 	"context"
 	"net"
+	"net/http/httptest"
 	"net/netip"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +106,123 @@ func TestGenerationSwapKeepsObservations(t *testing.T) {
 	defer gen.stop()
 	if got := n.observedSource(kept.IfID); got.IsValid() {
 		t.Errorf("interface %d on a new local address observed %v, want none", kept.IfID, got)
+	}
+}
+
+// servedInputs scrapes the metrics mount for the input packets it serves of
+// the node's interfaces, summed over the size classes, by interface label.
+func servedInputs(t *testing.T, n *node) map[string]int64 {
+	t.Helper()
+	mount, err := metricsMount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	mount.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	local := `local_as="` + n.ident.ia.String() + `"`
+	inputs := make(map[string]int64)
+	for line := range strings.Lines(rec.Body.String()) {
+		series, ok := strings.CutPrefix(line, "dataplane_input_packets_total{")
+		if !ok || !strings.Contains(series, local) {
+			continue
+		}
+		labels, value, _ := strings.Cut(strings.TrimSpace(series), "} ")
+		_, ifc, _ := strings.Cut(labels, `interface="`)
+		ifc, _, _ = strings.Cut(ifc, `"`)
+		count, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			t.Fatalf("scraped %q: %v", line, err)
+		}
+		inputs[ifc] += int64(count)
+	}
+	return inputs
+}
+
+// TestGenerationSwapCarriesCounters checks the counters across the swap,
+// through the metrics mount: a link that keeps serving counts on from what
+// the previous generation counted, and a retired link's series leave the
+// scrape, as every series of the node does once the node stops.
+func TestGenerationSwapCarriesCounters(t *testing.T) {
+	if err := installMeterProvider(); err != nil {
+		t.Fatal(err)
+	}
+	n := setupFounderNode(t, func(*NodeConfig) {})
+	insert := func(neighbor uint64, local, remote string) *links.Link {
+		l := &links.Link{
+			NeighborIA: addr.MustIAFrom(n.ident.ia.ISD(), addr.AS(neighbor)),
+			Local:      netip.MustParseAddrPort(local),
+			Remote:     netip.MustParseAddrPort(remote),
+			State:      links.StateEstablished,
+		}
+		if err := n.linkStore.Insert(t.Context(), l); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	kept := insert(0xfd00000000b1, "127.0.0.124:30070", "127.0.0.124:30071")
+	retired := insert(0xfd00000000b2, "127.0.0.124:30072", "127.0.0.124:30073")
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 124)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	send := func(l *links.Link, datagrams int) {
+		t.Helper()
+		for range datagrams {
+			if _, err := peer.WriteToUDP([]byte("from the peer"), net.UDPAddrFromAddrPort(l.Local)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	keptID, retiredID := strconv.Itoa(int(kept.IfID)), strconv.Itoa(int(retired.IfID))
+	// await scrapes until the kept and the retired link serve the given
+	// input counts, a negative count standing for no series at all.
+	await := func(keptWant, retiredWant int64) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for {
+			inputs := servedInputs(t, n)
+			retiredGot, served := inputs[retiredID]
+			if inputs[keptID] == keptWant && (served && retiredGot == retiredWant || !served && retiredWant < 0) {
+				return
+			}
+			select {
+			case <-n.linkNudges:
+			case <-time.After(10 * time.Millisecond):
+			case <-deadline:
+				t.Fatalf("served inputs %v, want %d on interface %s and %d on %s",
+					inputs, keptWant, keptID, retiredWant, retiredID)
+			}
+		}
+	}
+
+	gen, err := n.startGeneration(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(kept, 2)
+	send(retired, 3)
+	await(2, 3)
+
+	retired.State = links.StateRetired
+	retired.Retired = time.Now()
+	if err := n.linkStore.Update(t.Context(), retired); err != nil {
+		t.Fatal(err)
+	}
+	gen.stop()
+	next, err := n.startGeneration(t.Context(), gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.stop()
+	send(kept, 1)
+	await(3, -1)
+
+	if err := n.group.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if inputs := servedInputs(t, n); len(inputs) != 0 {
+		t.Errorf("the stopped node serves inputs %v, want none", inputs)
 	}
 }
 

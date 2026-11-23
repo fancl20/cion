@@ -30,21 +30,17 @@ func startDownNode(t *testing.T) (n *node, key []byte) {
 	t.Helper()
 	key = []byte("0123456789abcdef")
 	ia := addr.MustIAFrom(1, 0xff0000000001)
-	metrics, err := NewMetrics()
-	if err != nil {
-		t.Fatal(err)
-	}
+	counters := servedMetrics(t, ia, 0, 1)
 	provider := NewUDPProvider(64, 0, 0, underlay.Kernel, nil)
 	internal, ext := freeUDPAddr(t), freeUDPAddr(t)
-	il, err := provider.NewInternalLink(internal, 64,
-		metrics.NewInterfaceMetrics(0, ia, 0))
+	il, err := provider.NewInternalLink(internal, 64, counters[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The remote end is nothing at all: the link's own socket is connected
 	// to an address no one binds, and the verdict is down regardless.
 	el, err := provider.NewExternalLink(64, downSession{}, nil, ext,
-		freeUDPAddr(t), 1, metrics.NewInterfaceMetrics(1, ia, 0))
+		freeUDPAddr(t), 1, counters[1])
 	if err != nil {
 		t.Fatal(err)
 	}

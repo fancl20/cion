@@ -111,10 +111,7 @@ type benchNode struct {
 func newBenchNode(tb testing.TB, rc RunConfig) *benchNode {
 	tb.Helper()
 
-	metrics, err := NewMetrics()
-	if err != nil {
-		tb.Fatal(err)
-	}
+	counters := servedMetrics(tb, benchLocal, 0, 1, 2)
 	provider := NewUDPProvider(rc.BatchSize, rc.ReceiveBufferSize, rc.SendBufferSize, underlay.Kernel, nil)
 	if rc.Congestion != nil {
 		// The external links take the policy as they are made, as the
@@ -138,21 +135,21 @@ func newBenchNode(tb testing.TB, rc RunConfig) *benchNode {
 		_ = dstEnd.SetReadBuffer(rc.ReceiveBufferSize)
 	}
 	internal, err := provider.NewInternalLink(
-		freeUDPAddr(tb), benchEgressQSize, metrics.NewInterfaceMetrics(0, benchLocal, 0),
+		freeUDPAddr(tb), benchEgressQSize, counters[0],
 	)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	if1, err := provider.NewExternalLink(
 		benchEgressQSize, &idleSession{}, nil, freeUDPAddr(tb), srcEnd.LocalAddr().String(),
-		1, metrics.NewInterfaceMetrics(1, benchLocal, benchSrcAS),
+		1, counters[1],
 	)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	if2, err := provider.NewExternalLink(
 		benchEgressQSize, nil, nil, freeUDPAddr(tb), dstEnd.LocalAddr().String(),
-		2, metrics.NewInterfaceMetrics(2, benchLocal, benchDstAS),
+		2, counters[2],
 	)
 	if err != nil {
 		tb.Fatal(err)

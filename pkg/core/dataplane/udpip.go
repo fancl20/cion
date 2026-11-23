@@ -599,7 +599,7 @@ func (u *udpConnection) send(ctx context.Context, batchSize int, pool PacketPool
 		}
 		pace.setRate(rate, time.Now())
 		trimmed := pace.trim(queue, func(p *Packet) {
-			metrics[ClassOfSize(len(p.RawPacket))].DroppedPacketsBusyForwarder.Add(ctx, 1)
+			metrics[ClassOfSize(len(p.RawPacket))].DroppedPacketsBusyForwarder.Add(1)
 			pool.Put(p)
 		})
 		if u.bound != nil {
@@ -666,7 +666,7 @@ func (u *udpConnection) send(ctx context.Context, batchSize int, pool PacketPool
 			// packets written.
 			written = 0
 		}
-		UpdateOutputMetrics(ctx, metrics, pkts[:written])
+		UpdateOutputMetrics(metrics, pkts[:written])
 		if u.policy != nil {
 			bytes := 0
 			for _, p := range pkts[:written] {
@@ -680,7 +680,7 @@ func (u *udpConnection) send(ctx context.Context, batchSize int, pool PacketPool
 		if written != toWrite {
 			// Only one is dropped at this time. We'll retry the rest.
 			sc := ClassOfSize(len(pkts[written].RawPacket))
-			metrics[sc].DroppedPacketsInvalid.Add(ctx, 1)
+			metrics[sc].DroppedPacketsInvalid.Add(1)
 			pool.Put(pkts[written])
 			toWrite -= written + 1
 			// Shift the leftovers to the head of the buffers.
@@ -959,8 +959,7 @@ func (l *externalLink) Send(p *Packet) bool {
 func (l *externalLink) sendOverOldest(q chan *Packet, p *Packet) bool {
 	dropped, ok := enqueueOverOldest(q, p)
 	if dropped != nil {
-		l.metrics[ClassOfSize(len(dropped.RawPacket))].DroppedPacketsBusyForwarder.Add(
-			context.Background(), 1)
+		l.metrics[ClassOfSize(len(dropped.RawPacket))].DroppedPacketsBusyForwarder.Add(1)
 		l.pool.Put(dropped)
 	}
 	return ok
@@ -1021,7 +1020,7 @@ func (l *externalLink) receive(size int, srcAddr *net.UDPAddr, p *Packet) {
 	procID, ok := computeProcID(p.RawPacket, len(l.procQs), l.seed)
 	if !ok {
 		l.pool.Put(p)
-		metrics[sc].DroppedPacketsInvalid.Add(context.Background(), 1)
+		metrics[sc].DroppedPacketsInvalid.Add(1)
 		return
 	}
 	queueArrival(l.procQs[procID], p, l.pool, metrics, sc)
@@ -1031,10 +1030,9 @@ func (l *externalLink) receive(size int, srcAddr *net.UDPAddr, p *Packet) {
 // loop, ahead of every queue, counting it processed as a processor would,
 // and returns its buffer to the pool.
 func (l *externalLink) receiveBFD(sc sizeClass, p *Packet) {
-	ctx := context.Background()
-	l.metrics[sc].ProcessedPackets.Add(ctx, 1)
+	l.metrics[sc].ProcessedPackets.Add(1)
 	if !l.bfdReader.read(p.RawPacket, l.bfdSession) {
-		l.metrics[sc].DroppedPacketsInvalid.Add(ctx, 1)
+		l.metrics[sc].DroppedPacketsInvalid.Add(1)
 	}
 	l.pool.Put(p)
 }
@@ -1108,7 +1106,7 @@ func (l *internalLink) runProcessor() {
 				select {
 				case p := <-l.procQ:
 					sc := ClassOfSize(len(p.RawPacket))
-					l.metrics[sc].DroppedPacketsBusyProcessor.Add(context.Background(), 1)
+					l.metrics[sc].DroppedPacketsBusyProcessor.Add(1)
 					l.pool.Put(p)
 				default:
 					close(l.procDone)
@@ -1210,8 +1208,7 @@ func (l *internalLink) egressAddr(p *Packet) *net.UDPAddr {
 func (l *internalLink) Send(p *Packet) bool {
 	dropped, ok := enqueueOverOldest(egressQueue(p, l.egressQ, l.egressControlQ), p)
 	if dropped != nil {
-		l.metrics[ClassOfSize(len(dropped.RawPacket))].DroppedPacketsBusyForwarder.Add(
-			context.Background(), 1)
+		l.metrics[ClassOfSize(len(dropped.RawPacket))].DroppedPacketsBusyForwarder.Add(1)
 		l.pool.Put(dropped)
 	}
 	return ok

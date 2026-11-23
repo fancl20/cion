@@ -40,9 +40,8 @@ func TestMemoryPartOf(t *testing.T) {
 	}{
 		{"the SDK inside the data plane", []string{
 			"runtime.mallocgc",
-			"go.opentelemetry.io/otel/sdk/metric/exemplar.newStorage",
 			"go.opentelemetry.io/otel/sdk/metric/internal/aggregate.(*sumValueMap[go.shape.int64]).measure.func1",
-			"github.com/fancl20/cion/pkg/core/dataplane.labeledCounter.Add",
+			"github.com/fancl20/cion/pkg/core/dataplane.observeCount",
 		}, PartMetrics},
 		{"the data plane called back from the SDK", []string{
 			"runtime.mallocgc",
@@ -221,12 +220,10 @@ func bootChurnLab(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) (joiner
 // other way; the elastic lab's four, idle and then under sixteen Reno flows
 // or four BBR flows. Every load runs memoryLoad, and each traffic phase
 // reports what its flows carried; the goroutines count the flows' own. The
-// elastic lab's nodes take fixed ISD-ASes, so a load that follows another in
-// one process finds its metric series recorded already, and its metrics
-// part reads low, idle and loaded. The churn lab's four nodes are read
-// before and after their link between the joiner and X is replaced
-// memoryReplacements times, each replacement a fresh interface at both
-// ends, and report the growth per replacement of the heap and of each part.
+// churn lab's four nodes are read before and after their link between the
+// joiner and X is replaced memoryReplacements times, each replacement a
+// fresh interface at both ends, and report the growth per replacement of the
+// heap and of each part.
 func TestBenchMemoryLoads(t *testing.T) {
 	requireBench(t)
 	skipUnderRace(t)

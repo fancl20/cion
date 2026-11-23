@@ -1,8 +1,6 @@
 package dataplane
 
 import (
-	"context"
-
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/scionproto/scion/pkg/slayers"
@@ -109,7 +107,7 @@ func queueArrival(
 ) {
 	if !enqueue(q, p) {
 		pool.Put(p)
-		metrics[sc].DroppedPacketsBusyProcessor.Add(context.Background(), 1)
+		metrics[sc].DroppedPacketsBusyProcessor.Add(1)
 	}
 }
 

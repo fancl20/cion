@@ -149,13 +149,14 @@ func (g *generation) stop() {
 	<-g.done
 }
 
-// setupMetrics creates the node's metrics, shared across generations; the
-// per-link counters reset with each generation.
+// setupMetrics creates the node's metrics, which every generation's
+// interfaces count in and the group closes on its stop.
 func (n *node) setupMetrics() error {
-	metrics, err := dataplane.NewMetrics()
+	metrics, err := dataplane.NewMetrics(n.ident.ia)
 	if err != nil {
 		return fmt.Errorf("creating metrics: %w", err)
 	}
+	n.group.Own("data plane metrics", metrics.Close)
 	n.metrics = metrics
 	return nil
 }
@@ -164,7 +165,9 @@ func (n *node) setupMetrics() error {
 // serving entries: a provider, the internal link, one external link per
 // entry, every service backend registered on the new provider. Its links
 // continue the observation records carryObservations takes from prev, the
-// generation it replaces; a nil prev hands on none. An external link whose
+// generation it replaces; a nil prev hands on none. Its interfaces are the
+// ones the metrics serve: each keeps the counters an earlier generation
+// counted in, and a retired interface's series end. An external link whose
 // address another socket holds is left unbound, the generation recording it;
 // any other failure fails the generation.
 func (n *node) startGeneration(ctx context.Context, prev *generation) (*generation, error) {
@@ -173,13 +176,19 @@ func (n *node) startGeneration(ctx context.Context, prev *generation) (*generati
 		return nil, err
 	}
 	observations := carryObservations(prev, entries)
+	ifIDs := make([]uint16, 0, len(entries)+1)
+	ifIDs = append(ifIDs, 0)
+	for _, l := range entries {
+		ifIDs = append(ifIDs, l.IfID)
+	}
+	counters := n.metrics.Serve(ifIDs...)
 	provider := dataplane.NewUDPProvider(
 		n.opts.BatchSize, receiveBufferSize, sendBufferSize, n.sockets, n.nudgeLinkState)
 	provider.PaceBy(n.congestion)
 
 	dlinks := make([]dataplane.Link, 0, len(entries)+1)
 	internalLink, err := provider.NewInternalLink(
-		n.cfg.internalAddr.String(), n.opts.QueueSize, n.metrics.NewInterfaceMetrics(0, n.ident.ia, 0))
+		n.cfg.internalAddr.String(), n.opts.QueueSize, counters[0])
 	if err != nil {
 		provider.Stop()
 		return nil, fmt.Errorf("creating internal link: %w", err)
@@ -195,8 +204,7 @@ func (n *node) startGeneration(ctx context.Context, prev *generation) (*generati
 		session := n.monitor.Session(l)
 		link, err := provider.NewExternalLink(
 			n.opts.QueueSize, session, observations[l.IfID],
-			l.Local.String(), l.Remote.String(), l.IfID,
-			n.metrics.NewInterfaceMetrics(l.IfID, n.ident.ia, 0),
+			l.Local.String(), l.Remote.String(), l.IfID, counters[l.IfID],
 		)
 		if errors.Is(err, syscall.EADDRINUSE) {
 			slog.Warn("A link's address is held; serving without the link",

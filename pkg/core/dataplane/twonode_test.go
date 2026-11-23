@@ -57,19 +57,16 @@ func startTwoNodes(t *testing.T) (a, b *node) {
 
 	newNode := func(ia addr.IA, internal, extLocal, extRemote string) *node {
 		t.Helper()
-		metrics, err := NewMetrics()
-		if err != nil {
-			t.Fatal(err)
-		}
+		counters := servedMetrics(t, ia, 0, 1)
 		provider := NewUDPProvider(64, 0, 0, underlay.Kernel, nil)
 		il, err := provider.NewInternalLink(
-			internal, 64, metrics.NewInterfaceMetrics(0, ia, 0),
+			internal, 64, counters[0],
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 		el, err := provider.NewExternalLink(
-			64, nil, nil, extLocal, extRemote, 1, metrics.NewInterfaceMetrics(1, ia, 0),
+			64, nil, nil, extLocal, extRemote, 1, counters[1],
 		)
 		if err != nil {
 			t.Fatal(err)

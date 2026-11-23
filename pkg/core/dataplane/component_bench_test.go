@@ -1,7 +1,6 @@
 package dataplane
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -9,8 +8,6 @@ import (
 	"github.com/scionproto/scion/pkg/private/util"
 	"github.com/scionproto/scion/pkg/scrypto"
 	"github.com/scionproto/scion/pkg/slayers/path"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 // benchPads pads the UDP payload to the small and the Ethernet-scale ends of
@@ -145,58 +142,32 @@ func BenchmarkProcessBFD(b *testing.B) {
 	}
 }
 
-// BenchmarkPacketMetrics measures the per-packet metrics calls under the
-// default no-op provider and under a configured one, because both sit on
-// every forwarded packet and the no-op is not free: the processor pays one
-// Add per packet, the connection's sender one UpdateOutputMetrics per
-// written batch.
+// BenchmarkPacketMetrics measures the metrics calls the forwarding path
+// makes: an Add, as each drop and each batch's staged counts pay, and an
+// UpdateOutputMetrics, as the connection's sender pays per written batch.
+// Neither reaches the meter, which reads the counts at a collection.
 func BenchmarkPacketMetrics(b *testing.B) {
-	for _, provider := range []struct {
-		name   string
-		config bool
-	}{
-		{"noop", false},
-		{"configured", true},
-	} {
-		b.Run("provider="+provider.name, func(b *testing.B) {
-			if provider.config {
-				mp := sdkmetric.NewMeterProvider(
-					sdkmetric.WithReader(sdkmetric.NewManualReader()))
-				prev := otel.GetMeterProvider()
-				otel.SetMeterProvider(mp)
-				b.Cleanup(func() {
-					otel.SetMeterProvider(prev)
-					_ = mp.Shutdown(context.Background())
-				})
-			}
-			metrics, err := NewMetrics()
-			if err != nil {
-				b.Fatal(err)
-			}
-			im := metrics.NewInterfaceMetrics(1, benchLocal, benchSrcAS)
-			sc := ClassOfSize(1280)
-			ctx := context.Background()
+	im := servedMetrics(b, benchLocal, 1)[1]
+	sc := ClassOfSize(1280)
 
-			b.Run("call=Add", func(b *testing.B) {
-				b.ReportAllocs()
-				for range b.N {
-					im[sc].ProcessedPackets.Add(ctx, 1)
-				}
-			})
-			b.Run("call=UpdateOutput", func(b *testing.B) {
-				pool := newTestPool(benchMetricsBatch, minHeadroom)
-				pkts := make([]*Packet, benchMetricsBatch)
-				for i := range pkts {
-					pkts[i] = pool.Get()
-					pkts[i].RawPacket = pkts[i].RawPacket[:1280]
-					pkts[i].trafficType = ttBrTransit
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for range b.N {
-					UpdateOutputMetrics(ctx, im, pkts)
-				}
-			})
-		})
-	}
+	b.Run("call=Add", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			im[sc].ProcessedPackets.Add(1)
+		}
+	})
+	b.Run("call=UpdateOutput", func(b *testing.B) {
+		pool := newTestPool(benchMetricsBatch, minHeadroom)
+		pkts := make([]*Packet, benchMetricsBatch)
+		for i := range pkts {
+			pkts[i] = pool.Get()
+			pkts[i].RawPacket = pkts[i].RawPacket[:1280]
+			pkts[i].trafficType = ttBrTransit
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			UpdateOutputMetrics(im, pkts)
+		}
+	})
 }
