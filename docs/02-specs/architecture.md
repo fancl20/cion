@@ -1,0 +1,248 @@
+# System architecture specification
+
+This document is the normative **Declaration** of the CION node and network
+architecture, grounded in the [product intent](/docs/00-intent/product.md) and
+the [engineering intent](/docs/00-intent/engineering.md), and paired with the
+[security specification](/docs/02-specs/security.md).
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
+"SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be
+interpreted as described in [RFC 2119](https://www.ietf.org/rfc/rfc2119.txt)
+and [RFC 8174](https://www.ietf.org/rfc/rfc8174.txt).
+
+[TOC]
+
+## System model
+
+A CION network consists of autonomous nodes, pairwise UDP/IP underlay links, and
+client endhosts:
+
+*   **One node, one AS, one process:** Each node MUST execute as a single
+    userspace OS process representing exactly one SCION Autonomous System (AS)
+    in one Isolation Domain (ISD), requiring no host kernel packet-forwarding,
+    routing-table, or virtual-interface privileges. Each AS MUST hold one of
+    three tiered roles: founding `core` (authoritative with regular and
+    sensitive TRC voting rights), onboarded `authoritative` core (core routing
+    and chain renewal with regular TRC voting rights), or `normal` non-core AS.
+*   **Stateless packet-carried forwarding:** Data-plane packets MUST carry their
+    forwarding path in the SCION packet header, and forwarding nodes MUST NOT
+    maintain per-destination routing tables.
+
+## Component roofs and dependency rules
+
+Packages under `/pkg/` reside beneath four component roofs, each accompanied by
+a `walk_test.go` suite asserting roof membership and enforced import boundaries:
+
+1.  **Node core (`/pkg/core/`):** Mechanisms required for network-wide
+    interoperability regardless of local operator policy. Intra-repository
+    production imports in `/pkg/core/` MUST reference only `/pkg/libs/`, module
+    contracts (`/pkg/modules/<name>`), sibling `/pkg/core/` packages, or
+    `/proto/`, and MUST NOT import module implementations
+    (`/pkg/modules/<name>/impl/...`), `/pkg/apps/`, `/internal/`, or `/cmd/`.
+2.  **Shared libraries (`/pkg/libs/`):** Reusable protocol, cryptographic,
+    transport, event-bus, and statistical-evidence building blocks shared across
+    roofs. Intra-repository production imports MUST reference only sibling
+    `/pkg/libs/` packages and module contracts (`/pkg/modules/<name>`), and MUST
+    NOT import `/pkg/core/`, module `impl` packages, `/pkg/apps/`, `/proto/`,
+    `/internal/`, or `/cmd/`.
+3.  **Modules (`/pkg/modules/`):** Pluggable storage, policy, and topology
+    seams, each exposing a contract package `/pkg/modules/<name>` declaring
+    `Kind: storage|policy|source` in its package comment, with concrete
+    providers isolated beneath `/pkg/modules/<name>/impl/<provider>` and
+    verified against a shared contract test suite under `impl/`. Module
+    contracts MUST NOT import module `impl` packages, `/pkg/apps/`,
+    `/internal/`, or `/cmd/`; module `impl` packages MUST NOT import other
+    modules' `impl` packages, `/pkg/apps/`, `/internal/`, or `/cmd/`.
+4.  **Applications (`/pkg/apps/`):** Optional node-resident services offered to
+    endhosts, operators, or the mesh, registered in `/pkg/apps/`'s closed
+    application table. Concrete application packages (`/pkg/apps/<name>/...`)
+    MUST NOT import the `/pkg/apps` table root package, module `impl` packages,
+    `/internal/`, `/cmd/`, or any sibling application not declared in their
+    table entry's `Requires` list.
+
+Production packages outside `/internal/services` MUST NOT import module `impl`
+packages; supervision (`/internal/supervise`) and CLI commands (`/cmd/cion`)
+invoke the composed services without importing module `impl` packages directly.
+
+### Core members
+
+`/pkg/core/` MUST contain exactly six member packages:
+
+*   `dataplane` — forwards SCION packets across serving link-set generations,
+    records observed inbound source addresses per interface, paces and marks
+    link traffic under the `congestion` module contract, and exposes
+    per-interface packet and byte counters; per-interface telemetry MUST report
+    only interfaces served by the active generation.
+*   `controlplane` — serves SCION-native control RPCs (beaconing, segment
+    registration and lookup, trust material distribution, and operational
+    certificate chain renewal) along with composition-mounted HTTP handlers
+    (such as `/metrics`) over `scionrpc`.
+*   `liveness` — runs Bidirectional Forwarding Detection (BFD) sessions per
+    serving link and publishes binary up/down link verdicts across data-plane
+    generations.
+*   `responder` — answers incoming SCMP echo requests along their reversed
+    arrival path and reports inbound one-hop neighbor echo requests.
+*   `trust` — verifies TRCs, issues and renews certificate chains, watches key
+    rotations, and evaluates founding-core TRC update votes.
+*   `webpki` — manages ACME/WebPKI TLS certificates on the founding core and
+    provides the WebPKI-TLS client channel to the founding core's trust endpoint.
+
+### Shared libraries
+
+`/pkg/libs/` provides shared contracts and mechanics without background loops of
+their own, including `scion` (SCION datagram/SCMP sockets, per-destination ECN
+write pacing, and the two-leg path provider and lease manager), `scionrpc`
+(TRC-authenticated HTTP/3-over-QUIC RPC transport and protocol service
+resolution; servers and clients MUST offer `snappy` stream encoding ahead of
+`gzip` while retaining `gzip` support, leaving the minimum message size
+compressed to Layer 3 policy), `bus` (in-process publish/subscribe state topics
+and ordered change journaling), `ping`, `evidence`, `segment`, `peeria`,
+`underlay`, `statefile`, `expiring`, `ratelimit`, and `loops`.
+
+### Modules
+
+`/pkg/modules/` MUST contain eight pluggable module roots:
+
+*   `trustdb`, `pathdb`, and `links` (`Kind: storage`) — persist trust material,
+    path segments, and the authoritative neighbor link table. Data-plane
+    generations MUST be constructed from `links` snapshots: when a serving
+    link's persisted remote locator in `links` changes while serving link IDs,
+    local bind addresses, and bound socket state remain unchanged, the active
+    generation MUST re-aim that link's remote locator in place without swapping
+    generations (`dataplane` MUST NOT re-aim transit forwarding locators
+    directly from unconfirmed inbound packet source addresses); generations MUST
+    swap when serving link membership or local bind addresses change or when a
+    previously unbound link retries socket binding.
+*   `enrollauth` (`Kind: policy`, selected via `--trust.enroll-auth`) —
+    evaluates node first-issuance, host registration, and sensitive core-voting
+    requests.
+*   `membership` (`Kind: policy`, selected via `--trust.membership`, which MUST
+    match across participating nodes) — enforces founder-issued ISD-AS-to-key
+    membership bindings (`founder` by default, or `none`).
+*   `beaconing` (`Kind: policy`) — selects candidate routes to propagate per
+    neighbor and link (`MAY` vary scoring and diversity heuristics in Layer 3).
+*   `congestion` (`Kind: policy`) — tracks one-hop link echo activity, computes
+    per-link egress pacing rates and ECN marking decisions, and publishes link
+    throttle state on `bus` (`MAY` vary estimator formulas in Layer 3).
+*   `topology` (`Kind: source`, defaulting to measured selection over
+    `/proto/node/` wire messages unless `--topology.link-set` selects static
+    file configuration) — maintains neighbor links in `links`.
+
+### Applications
+
+`/pkg/apps/` enumerates resident applications in a deterministic dependency
+order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
+`ping`):
+
+*   When `--applications` is unset, the node MUST infer and start every
+    application whose role bounds, paired admission method, required arguments,
+    and prerequisite applications are satisfied.
+*   When `--applications` is explicitly specified (including empty), the node
+    MUST load exact named entries in table order and MUST fail startup with an
+    error on any unknown name, unmet role/admission pairing, missing argument,
+    or omitted prerequisite application.
+*   If any loaded application serves endhosts on a shared UDP host port, the
+    node MUST bind that UDP port prior to opening ephemeral underlay sockets.
+
+## Cross-component protocol invariants
+
+### Trust and enrollment
+
+*   The founding core MUST self-issue the base TRC and expose it over its
+    WebPKI-TLS endpoint; a joining node MUST anchor its initial fetch of the
+    base TRC via WebPKI TLS, MUST verify all subsequent TRCs and certificate
+    chains cryptographically against the pinned TRC (even when fetched or
+    renewed over the founding core's WebPKI-TLS transport channel), and MUST
+    authenticate interactive peer-to-peer control RPCs (`scionrpc`) with
+    TRC-anchored certificate chains without depending on WebPKI authorities —
+    mutually once pinned, except that `scionrpc` client dials for `Beacon` and
+    `Probe` RPCs omit server chain verification and unpinned joiner server
+    handshakes withhold verified peer identity.
+*   Initial chain issuance for an unbound `ISD-AS` at the founding core MUST
+    pass the configured `enrollauth` authorizer when set and bind that `ISD-AS`
+    to the joiner's public key.
+*   The founding core's and each onboarded authoritative core's root certificate
+    MUST appear in the TRC so enrolled nodes MAY renew operational chains at any
+    reachable onboarded core; under `founder` membership mode, pinned
+    interactive peer handshakes MUST additionally verify a founder-issued
+    membership chain binding the peer's `ISD-AS` to its key.
+*   Nodes MUST accept a non-base TRC update ONLY when it carries a valid
+    signature from the predecessor TRC's founding sensitive voter (for both
+    regular and sensitive TRC updates).
+
+### Path discovery and composition
+
+*   Core ASes MUST originate Path Construction Beacons (PCBs) aligned with the
+    [SCION control-plane specification](/docs/99-external/specs/draft-dekater-scion-controlplane.txt),
+    propagating core routes across core links (rejecting any beacon that
+    traversed a non-core AS), terminating core routes as their own local
+    segments, and forwarding held core routes downward across non-core links;
+    link roles MUST emerge from the TRC and beacon flow without static
+    `parent`/`child`/`core`/`peer` link-type configuration.
+*   Enrolled transiting ASes MUST verify incoming beacon signatures against the
+    TRC, prune neighbors already on the route (and core neighbors when the local
+    AS is non-core), and append their own cryptographically signed hop entry
+    before propagating over active links. Unverified or bootstrap beacon routes
+    MUST NOT be stored in `pathdb`, propagated, or registered as path segments,
+    and MAY be used locally as temporary return routes toward their originating
+    core until verified segments compose. Propagation cadence, deduplication,
+    and route selection heuristics MAY vary in Layer 3.
+*   Non-core ASes MUST register selected up-segments locally and down-segments
+    at each originating core, and all node components (including `controlplane`
+    RPCs and `wireguard`) MUST obtain end-to-end paths through the `scion` path
+    provider seam, which composes at most two legs (a local up or core segment
+    and a destination down-segment truncated at a common on-path AS).
+
+### Topology formation and NAT traversal
+
+*   Nodes running measured topology MUST replicate signed `/proto/node/`
+    directory entries across links within each directory scope, publish locally
+    derived node tags only on the in-process `bus`, and coordinate link
+    confirmation and NAT punch-through probes over `/proto/node/` `LinkService`
+    and underlay `Rendezvous` messages (`MAY` vary candidate scheduling,
+    reflector selection, cluster thresholds, and link-cap or staging heuristics
+    in Layer 3).
+*   `links` entries carry `active` or `passive` mode: `dataplane` MUST serve
+    control, probe, and data packets across both modes, whereas `controlplane`
+    MUST originate or propagate beacons toward TRC-enrolled peers ONLY over
+    `active` links (sending beacons over `passive` links only toward peers not
+    yet TRC-enrolled on the beacon channel).
+
+### Flow control, ECN signaling, and link liveness
+
+*   `dataplane` MUST transmit BFD frames directly on link sockets ahead of
+    forwarding queues, give control/SCMP traffic non-starving priority ahead of
+    bulk data without waiting on bulk-data pacing timers, pace each link's bulk
+    data queue according to the `congestion` module contract, and set the SCION
+    Traffic Class `CE` codepoint (`0x3`) on validated inbound external `ECT`
+    packets when marked by `congestion`.
+*   `responder` MUST answer every incoming SCMP echo request along its reversed
+    arrival path and report inbound one-hop neighbor echo requests to
+    `congestion`; `liveness` MAY sustain an established `Up` BFD session in
+    RFC 5880 demand mode while `congestion` reports recent bidirectional one-hop
+    echo activity across that link (leaving interval thresholds to Layer 3).
+*   `scion` sockets MUST mark outbound SCION packets `ECT` and MUST pace
+    non-control datagram writes per destination when echoed `CE` marks arrive;
+    concrete bottleneck-estimation, rate-pacing, throttle-publication,
+    path-lease migration, and link-addition policies MAY vary in Layer 3.
+
+### Endhost connectivity, WireGuard directory, and egress
+
+*   When `wireguard` is loaded on the founding core, it MUST serve a centralized
+    WireGuard/tailnet directory RPC (`/proto/wireguard/`) that assigns each
+    participating node a `/24` tailnet address slice and distributes node
+    WireGuard keys and registered host records (distinct from the peer-to-peer
+    topology node directory).
+*   When `coordination` is loaded, endhosts MUST connect as standard Tailscale
+    clients authenticated via node-naming authorization keys against the
+    founding core's `coordination` application (which also provides an embedded
+    DERP fallback relay).
+*   Across nodes running `wireguard`, host-to-host traffic and
+    host-to-remote-exit sessions MUST traverse the `wireguard` mesh over SCION
+    paths, with the host's home node relaying encrypted WireGuard sessions to
+    remote exit nodes without terminating the host's end-to-end WireGuard
+    cryptography.
+*   Nodes running `egress` MUST terminate authorized exit TCP/UDP flows in a
+    userspace netstack (and `mihomo` when loaded MUST expose per-exit proxy
+    selection to attached hosts) without requiring host kernel forwarding
+    privileges.

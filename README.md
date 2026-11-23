@@ -2,23 +2,29 @@
 
 **Non-scalable SCION**
 
-CION is a lightweight, single-binary implementation of the SCION Internet
-architecture, designed specifically for multi-operator environments with a "one
-node per Autonomous System (AS)" topology.
+CION is a lightweight, single-binary implementation of the SCION network
+architecture for small multi-operator deployments where one node serves one
+Autonomous System (AS).
 
-## Goal
+## Overview
 
-The primary goal of CION is to provide a simplified, "almost zero config"
-network solution that enables:
+A CION node combines border routing, control-plane services, trust lifecycle,
+automatic measured topology formation, and optional Tailscale/WireGuard host
+and exit services into a single unprivileged process.
 
-*   **Operator Sovereignty:** Operators retain absolute control over traffic
-    transit rules and path sharing.
-*   **Path Awareness:** Clients can dynamically select routing paths based on
-    latency, geography, or other metrics without network-side configuration
-    changes.
-*   **Operational Simplicity:** A collapsed architecture that combines standard
-    SCION components (Border Router, Control Service, Dispatcher) into a single,
-    easy-to-deploy binary.
+## Documentation
 
-> **Note:** CION does not target internal AS scalability. It is optimized for
-> scenarios where a single node handles the routing for an entire AS.
+Project, engineering, and governance intent, architectural decisions,
+specifications, and change history live under `/docs/`:
+
+*   [Governance intent](/docs/00-intent/governance.md),
+    [product intent](/docs/00-intent/product.md), and
+    [engineering intent](/docs/00-intent/engineering.md)
+*   [Governance specification](/docs/02-specs/governance.md),
+    [engineering specification](/docs/02-specs/engineering.md),
+    [system architecture specification](/docs/02-specs/architecture.md), and
+    [security specification](/docs/02-specs/security.md)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](/LICENSE).
