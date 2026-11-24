@@ -1524,8 +1524,8 @@ func TestBeaconingDropsARouteWhoseBeaconsStopped(t *testing.T) {
 // TestQualifyingRidesOutADownLinksFlap checks the down links' hold: the route
 // B holds over link 1 keeps qualifying while the link has been down for less
 // than downIntervals propagation intervals, stops once it has been down that
-// long, and qualifies again once the link is back up, a later down verdict
-// starting the hold anew.
+// long, its candidate kept, and qualifies again once the link is back up, a
+// later down verdict starting the hold anew.
 func TestQualifyingRidesOutADownLinksFlap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newBeaconFixture(t)
@@ -1534,10 +1534,12 @@ func TestQualifyingRidesOutADownLinksFlap(t *testing.T) {
 		if err := f.beaconer.HandleBeacon(ctx, lineBeacon(t, f, time.Now()), 1); err != nil {
 			t.Fatal(err)
 		}
-		// qualifying returns how many routes qualify, the down interfaces'
-		// verdicts down.
+		// qualifying publishes the state whose down interfaces' verdicts are
+		// down and returns how many routes qualify in it.
 		qualifying := func(down ...uint16) int {
-			return len(f.beaconer.qualifying(tableState(table, down...)))
+			state := tableState(table, down...)
+			f.links.Publish(state)
+			return len(f.beaconer.qualifying(state))
 		}
 		if got := qualifying(1); got != 1 {
 			t.Fatalf("as link 1 goes down: %d qualifying, want 1", got)
@@ -1822,6 +1824,32 @@ func TestPropagateOnceSendsAgainWhatItFailedToDeliver(t *testing.T) {
 	}
 }
 
+// TestBeaconerForgetsByTheLatestLinkState checks the store's forgetting
+// against a pass whose link state predates a link: the older state binds
+// interface 5 to D, the newer to the core A, over which a candidate then
+// arrives. The pass over the older state selects nothing, its table binding
+// interface 5 to D rather than A, and the store keeps the candidate, which
+// goes at the first pass once the latest state binds the interface to D again.
+func TestBeaconerForgetsByTheLatestLinkState(t *testing.T) {
+	f := newBeaconFixture(t)
+	stale := tableState(map[uint16]addr.IA{2: iaLineC, 3: iaCore2Test, 5: iaLineD})
+	f.links.Publish(tableState(map[uint16]addr.IA{2: iaLineC, 3: iaCore2Test, 5: coreIATest}))
+	if err := f.beaconer.HandleBeacon(context.Background(), lineBeacon(t, f, time.Now()), 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.beaconer.qualifying(stale)); got != 0 {
+		t.Errorf("the pass over the older state selected %d candidates, want none", got)
+	}
+	if got := f.store.Len(); got != 1 {
+		t.Fatalf("the store holds %d candidates after a pass over an older state, want the newer link's", got)
+	}
+	f.links.Publish(stale)
+	f.beaconer.qualifying(stale)
+	if got := f.store.Len(); got != 0 {
+		t.Errorf("the store holds %d candidates once the latest state bound their interface to D, want none", got)
+	}
+}
+
 // TestBeaconerSkipsCandidatesOfDepartedInterfaces checks the candidates the
 // passes select against the link table of the moment. B holds [A] from the
 // core over link 1 and [A, C] from C over link 2; then the core's link
@@ -1829,8 +1857,8 @@ func TestPropagateOnceSendsAgainWhatItFailedToDeliver(t *testing.T) {
 // D. Every held candidate names an interface that no longer leads to its
 // sender, so B propagates and terminates none of them — [A, C] would return
 // to C as a loop, and either would publish a hop through an interface that
-// no longer carries it. A fresh beacon over interface 5 then propagates and
-// terminates through it.
+// no longer carries it — and its store forgets them. A fresh beacon over
+// interface 5 then propagates and terminates through it.
 func TestBeaconerSkipsCandidatesOfDepartedInterfaces(t *testing.T) {
 	f := newBeaconFixture(t)
 	ctx := context.Background()
@@ -1850,6 +1878,9 @@ func TestBeaconerSkipsCandidatesOfDepartedInterfaces(t *testing.T) {
 	b.sends.Wait()
 	if got := propagatedHops(t, f); len(got) != 0 {
 		t.Fatalf("propagated %v over departed interfaces, want nothing", got)
+	}
+	if got := f.store.Len(); got != 0 {
+		t.Errorf("the store holds %d candidates over departed interfaces, want none", got)
 	}
 	ups, err := f.pathDB.Get(ctx, pathdb.Query{Type: pathdb.SegmentTypeUp})
 	if err != nil {

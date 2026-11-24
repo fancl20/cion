@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -103,6 +104,18 @@ func (s *BeaconStore) Qualifying(
 		}
 	}
 	return out
+}
+
+// Forget drops the candidates keep refuses: the beaconer's, those whose
+// arrival interface no longer leads to their sender. No insert evicts the
+// candidates of an interface the link table leaves out: the reception
+// checks refuse every beacon over it. keep runs under the store's lock.
+func (s *BeaconStore) Forget(keep func(beaconing.Candidate) bool) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	maps.DeleteFunc(s.beacons, func(_ beaconKey, cand candidate) bool {
+		return !keep(cand.Candidate)
+	})
 }
 
 // Len returns the number of stored candidates.

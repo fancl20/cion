@@ -180,11 +180,6 @@ type NodeDirectory struct {
 	chained   bool
 	signed    bool
 	withdrawn bool
-
-	// clients holds the one-hop client of each neighbor's directory
-	// service, by encoded authority.
-	clientsMtx sync.Mutex
-	clients    map[string]nodev1connect.DirectoryServiceClient
 }
 
 var _ nodev1connect.DirectoryServiceHandler = (*NodeDirectory)(nil)
@@ -239,7 +234,6 @@ func NewNodeDirectory(cfg NodeDirectoryConfig) *NodeDirectory {
 		forwardWake: make(chan struct{}, 1),
 		signWake:    make(chan struct{}, 1),
 		catchUp:     make(chan struct{}, 1),
-		clients:     make(map[string]nodev1connect.DirectoryServiceClient),
 	}
 }
 
@@ -1253,21 +1247,14 @@ func (d *NodeDirectory) pushTo(
 	return nil
 }
 
-// client returns the client of the neighbor's directory service over the
-// link's one-hop channel, keyed by its encoded authority so the transport
-// reuses the connection.
+// client returns a client of the neighbor's directory service over the
+// link's one-hop channel, whose transport reuses the connection of the
+// neighbor's authority.
 func (d *NodeDirectory) client(ifID uint16, ia addr.IA) nodev1connect.DirectoryServiceClient {
 	authority := scionrpc.PeerAuthority(&scion.Addr{IA: ia, Service: addr.SvcCS, IfID: ifID})
-	d.clientsMtx.Lock()
-	defer d.clientsMtx.Unlock()
-	clt, ok := d.clients[authority]
-	if !ok {
-		clt = nodev1connect.NewDirectoryServiceClient(connect.NewClient(
-			connecthttp.NewTransport(d.cfg.Peer.OneHopClient(), "https://"+authority,
-				scionrpc.CompressionV2()...)))
-		d.clients[authority] = clt
-	}
-	return clt
+	return nodev1connect.NewDirectoryServiceClient(connect.NewClient(
+		connecthttp.NewTransport(d.cfg.Peer.OneHopClient(), "https://"+authority,
+			scionrpc.CompressionV2()...)))
 }
 
 // caughtUp is one catch-up's outcome.

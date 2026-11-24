@@ -977,8 +977,12 @@ func (b *Beaconer) registerCoreOnce(ctx context.Context) {
 // interface ID, names an ingress interface that no longer leads to its
 // sender, and a hop extended or terminated through it would publish a route
 // the data plane cannot carry: the beaconer neither propagates nor terminates
-// it. Nor one whose link has since turned passive, which no route crosses,
-// or has stayed down past a flap.
+// it, and the store forgets it once the latest link state, read under the
+// store's lock, does not bind it either, so a beacon that arrived over a link
+// newer than the pass's state stays. A fresh beacon over a rebound interface
+// takes a forgotten one's place. Nor does the beaconer propagate or terminate
+// one whose link has since turned passive, which no route crosses, or has
+// stayed down past a flap.
 func (b *Beaconer) qualifying(state bus.LinkState) []beaconing.Candidate {
 	table := state.Table()
 	now := time.Now()
@@ -1001,9 +1005,16 @@ func (b *Beaconer) qualifying(state bus.LinkState) []beaconing.Candidate {
 		gone[ifID] = now.Sub(since) >= downIntervals*b.propagation
 	}
 	b.recordsMtx.Unlock()
+	b.store.Forget(func(c beaconing.Candidate) bool { return bound(b.links.Latest(), c) })
 	return b.store.Qualifying(qualifyingOriginations*b.origination, func(c beaconing.Candidate) bool {
-		return table[c.Ingress].Equal(c.PCB.LastIA()) && state.Active(c.Ingress) && !gone[c.Ingress]
+		return bound(state, c) && state.Active(c.Ingress) && !gone[c.Ingress]
 	})
+}
+
+// bound reports whether the state's link table binds the candidate's
+// arrival interface to the neighbor that sent it.
+func bound(state bus.LinkState, c beaconing.Candidate) bool {
+	return state.Table()[c.Ingress].Equal(c.PCB.LastIA())
 }
 
 // ownSet returns the set the node terminates: the policy's answer for the

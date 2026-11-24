@@ -1270,16 +1270,16 @@ func localHeld(entries []*links.Link, l *links.Link) bool {
 
 // linkClient establishes links in-band over the peer client's mutually
 // verified one-hop channel — the drafts' client machinery consumed as a
-// library, a client per peer keyed by its encoded authority so the transport
-// reuses the connection. The one-hop dial is the point, and it names the
-// entry's own interface: the request rides the direct link of the entry it
-// confirms whatever the link's verdict — the confirm is the authenticated
-// instrument that restores the locator a down verdict waits on, so gating
-// its egress on the verdict would deadlock the very recovery it serves —
-// and the underlay source the peer's link observes is the requester's link
-// socket and not a transit's address. Each request tells the peer how the
-// node sees it on the link and whether its rendezvous port answered there,
-// and each reply tells the node the same of itself.
+// library, a client per request over the channel's transport, which reuses
+// the connection of the peer's authority. The one-hop dial is the point, and
+// it names the entry's own interface: the request rides the direct link of
+// the entry it confirms whatever the link's verdict — the confirm is the
+// authenticated instrument that restores the locator a down verdict waits
+// on, so gating its egress on the verdict would deadlock the very recovery
+// it serves — and the underlay source the peer's link observes is the
+// requester's link socket and not a transit's address. Each request tells
+// the peer how the node sees it on the link and whether its rendezvous port
+// answered there, and each reply tells the node the same of itself.
 type linkClient struct {
 	peer topology.PeerChannel
 	// links is the link state topic, whose observation of each link's peer
@@ -1288,12 +1288,23 @@ type linkClient struct {
 	links *bus.Topic[bus.LinkState]
 	echo  func(ctx context.Context, target netip.AddrPort) bool
 	seen  func(ifID uint16, observed netip.AddrPort, answered bool)
-
-	mtx  sync.Mutex
-	clts map[string]nodev1connect.LinkServiceClient
+	// newClient returns a client of the link service at the authority for
+	// one request; nil builds one over the peer client's one-hop channel.
+	newClient func(authority string) nodev1connect.LinkServiceClient
 }
 
 var _ LinkRequester = (*linkClient)(nil)
+
+// client returns a client of the link service at the authority for one
+// request.
+func (c *linkClient) client(authority string) nodev1connect.LinkServiceClient {
+	if c.newClient != nil {
+		return c.newClient(authority)
+	}
+	return nodev1connect.NewLinkServiceClient(connect.NewClient(
+		connecthttp.NewTransport(c.peer.OneHopClient(), "https://"+authority,
+			scionrpc.CompressionV2()...)))
+}
 
 // Link asks the peer to admit the entry's link and to hold it in the mode,
 // offering the requester's link address and interface ID beside how it sees
@@ -1318,18 +1329,7 @@ func (c *linkClient) Link(
 		Service: peer.Service,
 		IfID:    l.IfID,
 	})
-	c.mtx.Lock()
-	if c.clts == nil {
-		c.clts = make(map[string]nodev1connect.LinkServiceClient)
-	}
-	clt, ok := c.clts[authority]
-	if !ok {
-		clt = nodev1connect.NewLinkServiceClient(connect.NewClient(
-			connecthttp.NewTransport(c.peer.OneHopClient(), "https://"+authority,
-				scionrpc.CompressionV2()...)))
-		c.clts[authority] = clt
-	}
-	c.mtx.Unlock()
+	clt := c.client(authority)
 	reply, err := clt.Request(ctx, &nodev1.LinkRequest{
 		LocalAddr:          l.Local.String(),
 		IfId:               uint32(l.IfID),

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/quic-go/quic-go"
@@ -18,6 +19,7 @@ import (
 	"github.com/scionproto/scion/pkg/scrypto/cppki"
 
 	"github.com/fancl20/cion/pkg/core/trust"
+	"github.com/fancl20/cion/pkg/libs/expiring"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/libs/scionrpc"
 	"github.com/fancl20/cion/pkg/modules/trustdb"
@@ -46,20 +48,27 @@ type PeerClient struct {
 	// receivers records what each receiver's handshake on the beacon
 	// channel presented.
 	receivers scionrpc.Receivers
-
-	mtx         sync.Mutex
-	beaconClt   map[string]*Client
-	verifiedClt map[string]*Client
-	oneHopClt   map[string]*Client
+	// beaconClt, verifiedClt, and oneHopClt hold each channel's ConnectRPC
+	// client of a peer, by its encoded authority, until it lapses unused.
+	beaconClt   *expiring.Map[string, *Client]
+	verifiedClt *expiring.Map[string, *Client]
+	oneHopClt   *expiring.Map[string, *Client]
 }
+
+// clientLapse is how long the client keeps a peer's ConnectRPC client
+// unused. A peer addressed over a chosen link — an issuer's one-hop route, a
+// directory entry's trust server — names that link's interface in its
+// authority, so the clients of the links the node retired lapse; a peer
+// asked again past the lapse gets a client built anew.
+const clientLapse = 5 * time.Minute
 
 // NewPeerClient creates the client for the SCION-native channel.
 func NewPeerClient(cfg scionrpc.PeerClientConfig) *PeerClient {
 	c := &PeerClient{
 		qclt:        &quic.Transport{Conn: cfg.Conn},
-		beaconClt:   make(map[string]*Client),
-		verifiedClt: make(map[string]*Client),
-		oneHopClt:   make(map[string]*Client),
+		beaconClt:   expiring.New[string, *Client](),
+		verifiedClt: expiring.New[string, *Client](),
+		oneHopClt:   expiring.New[string, *Client](),
 	}
 	// Beacons ride the client-authenticated channel; registrations and
 	// lookups the mutually verified one. Both ride the same QUIC transport,
@@ -320,16 +329,16 @@ func (c *PeerClient) Close() error {
 }
 
 // client returns the ConnectRPC client for the peer over the given channel,
-// keyed by the peer's encoded authority so the HTTP/3 transport reuses the
-// connection.
-func (c *PeerClient) client(peer *scion.Addr, hclt *http.Client, clients map[string]*Client) *Client {
+// kept by the peer's encoded authority until clientLapse passes unused, and
+// built anew after.
+func (c *PeerClient) client(
+	peer *scion.Addr, hclt *http.Client, clients *expiring.Map[string, *Client]) *Client {
+
 	authority := scionrpc.PeerAuthority(peer)
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-	clt, ok := clients[authority]
+	clt, ok := clients.Get(authority)
 	if !ok {
 		clt = NewClient(hclt, "https://"+authority)
-		clients[authority] = clt
 	}
+	clients.Set(authority, clt, time.Now().Add(clientLapse))
 	return clt
 }

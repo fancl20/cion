@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fancl20/cion/pkg/core/trust/trusttest"
@@ -171,4 +172,55 @@ func TestIssuersMoveOnFromAFailingIssuer(t *testing.T) {
 			t.Errorf("call %d answered %v, want the founder's %v", i, trc.TRC.ID, f.TRC.TRC.ID)
 		}
 	}
+}
+
+// TestPeerClientLetsUnusedClientsLapse checks the clients the channels keep:
+// each channel holds clients of its own, a peer asked again within clientLapse
+// of its last use gets the client it got, and one asked again past the lapse a
+// client built anew, while each link of one neighbor, its interface in the
+// authority, gets its own.
+func TestPeerClientLetsUnusedClientsLapse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewPeerClient(scionrpc.PeerClientConfig{})
+		peer := &scion.Addr{IA: coreIATest, Service: addr.SvcCS, IfID: 1}
+		other := &scion.Addr{IA: coreIATest, Service: addr.SvcCS, IfID: 2}
+		channels := []struct {
+			name string
+			get  func(*scion.Addr) *Client
+		}{
+			{"beacon", func(p *scion.Addr) *Client { return c.client(p, c.beaconHCLT, c.beaconClt) }},
+			{"verified", func(p *scion.Addr) *Client { return c.client(p, c.verifiedHCLT, c.verifiedClt) }},
+			{"one-hop", func(p *scion.Addr) *Client { return c.client(p, c.oneHopHCLT, c.oneHopClt) }},
+		}
+		first := make([]*Client, len(channels))
+		for i, ch := range channels {
+			first[i] = ch.get(peer)
+			for j := range i {
+				if first[i] == first[j] {
+					t.Fatalf("%s and %s channels shared a client", ch.name, channels[j].name)
+				}
+			}
+		}
+		time.Sleep(clientLapse - time.Second)
+		for i, ch := range channels {
+			if ch.get(peer) != first[i] {
+				t.Fatalf("%s: a peer asked again within the lapse got a client built anew", ch.name)
+			}
+		}
+		time.Sleep(clientLapse - time.Second)
+		for i, ch := range channels {
+			if ch.get(peer) != first[i] {
+				t.Fatalf("%s: a use within the lapse did not keep the client", ch.name)
+			}
+			if ch.get(other) == first[i] {
+				t.Errorf("%s: another link of the neighbor shared its client", ch.name)
+			}
+		}
+		time.Sleep(clientLapse)
+		for i, ch := range channels {
+			if ch.get(peer) == first[i] {
+				t.Errorf("%s: a peer asked again past the lapse kept its client", ch.name)
+			}
+		}
+	})
 }

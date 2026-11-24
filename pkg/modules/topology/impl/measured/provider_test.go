@@ -1049,9 +1049,9 @@ func linkClientOf(fakes map[*links.Link]*fakeLinkServiceClient) *linkClient {
 		})] = fake
 	}
 	return &linkClient{
-		clts: clts,
-		echo: func(context.Context, netip.AddrPort) bool { return true },
-		seen: func(uint16, netip.AddrPort, bool) {},
+		newClient: func(authority string) nodev1connect.LinkServiceClient { return clts[authority] },
+		echo:      func(context.Context, netip.AddrPort) bool { return true },
+		seen:      func(uint16, netip.AddrPort, bool) {},
 	}
 }
 
