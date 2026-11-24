@@ -364,7 +364,7 @@ func (p *scionPacketProcessor) processOHP() disposition {
 	if err != nil {
 		return p.errorDiscard("error", err)
 	}
-
+	p.markArrival()
 	return pForward
 }
 
