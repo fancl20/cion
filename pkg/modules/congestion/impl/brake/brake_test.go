@@ -1277,3 +1277,61 @@ func TestKeepsLinksApart(t *testing.T) {
 		}
 	})
 }
+
+// TestForgetDropsWhatTheLinkHeld checks the policy's forgetting: a link keep
+// refuses loses its echoes, either way, its brake, what it owes in marks,
+// and its throttle, which leaves the topic, while a link keep admits holds
+// all it held.
+func TestForgetDropsWhatTheLinkHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		throttles := new(bus.Topic[bus.LinkThrottles])
+		p := New(func(uint16) {}, throttles)
+		for _, ifID := range []uint16{linkID, otherID} {
+			settle(p, ifID)
+		}
+		for _, ifID := range []uint16{linkID, otherID} {
+			p.Wrote(ifID, 100, 100_000, true)
+		}
+		time.Sleep(500 * ms)
+		for _, ifID := range []uint16{linkID, otherID} {
+			for range 3 {
+				p.Sampled(ifID, sent(lost))
+			}
+		}
+		time.Sleep(500 * ms)
+		for _, ifID := range []uint16{linkID, otherID} {
+			if p.Rate(ifID) == 0 {
+				t.Fatalf("link %d was not braked before forget", ifID)
+			}
+			p.Wrote(ifID, 1, 1000, true)
+			p.Requested(ifID, time.Now())
+			p.Mark(ifID, 0.5)
+		}
+		wantRate := p.Rate(linkID)
+		echoed := p.Echoed(linkID)
+		p.forget(func(ifID uint16) bool { return ifID == linkID })
+
+		owed := *p.owed.Load()
+		if p.links[otherID] != nil || owed[otherID] != nil {
+			t.Error("the link keep refused kept its record or its marks map entry")
+		}
+		if !p.Echoed(otherID).IsZero() {
+			t.Error("the link keep refused kept its last echo")
+		}
+		if throttles.Latest().Throttled(otherID, time.Now()) {
+			t.Error("the link keep refused kept its throttle on the topic")
+		}
+		if p.Rate(otherID) != 0 || p.Mark(otherID, 0.5) {
+			t.Error("the link keep refused kept its brake or its owed marks")
+		}
+		if p.links[linkID] == nil || !p.Echoed(linkID).Equal(echoed) || owed[linkID] == nil {
+			t.Error("the link keep admitted lost its record, its echoes, or its marks")
+		}
+		if p.Rate(linkID) != wantRate || !p.Mark(linkID, 0.5) {
+			t.Error("the link keep admitted lost its brake or its owed marks")
+		}
+		if !throttles.Latest().Throttled(linkID, time.Now()) {
+			t.Error("the link keep admitted lost its throttle")
+		}
+	})
+}

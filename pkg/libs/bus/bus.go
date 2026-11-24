@@ -42,8 +42,8 @@ func New() *Bus {
 
 // Links returns the node's link state topic. The node's assembly publishes
 // on it whenever the neighbor table, a link's verdict, or a link's
-// observation changes; the beaconer, the path provider, the conns, and the
-// topology provider read it.
+// observation changes; the beaconer, the path provider, the conns, the
+// topology provider, and the congestion module's brake read it.
 func (b *Bus) Links() *Topic[LinkState] {
 	return &b.links
 }
@@ -62,8 +62,10 @@ func (b *Bus) Latencies() *Topic[LinkLatencies] {
 }
 
 // Throttles returns the node's link throttle topic. The congestion module's
-// policy publishes on it as a link's throttle begins and ends; the ping
-// application's prober and the topology provider's selection read it.
+// policy publishes on it as a link's throttle begins and ends, and as it
+// drops the throttle of a link the node's link table no longer holds; the
+// ping application's prober, the SCION library's path provider, and the
+// topology provider's selection read it.
 func (b *Bus) Throttles() *Topic[LinkThrottles] {
 	return &b.throttles
 }

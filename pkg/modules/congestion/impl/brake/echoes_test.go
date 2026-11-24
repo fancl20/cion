@@ -308,3 +308,82 @@ func TestBrakeEchoesWhatItCalls(t *testing.T) {
 		<-done
 	})
 }
+
+// TestBrakeForgetsRetiredLinks checks the running brake: once the node's
+// link state leaves out a link the policy measured, the policy drops its
+// record, and the link's echo still in flight, lost or answered, brings
+// nothing of it back, while a link the table still holds, down among them,
+// keeps its record and takes its echo's outcome.
+func TestBrakeForgetsRetiredLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rtt    time.Duration
+		losing bool
+		// down publishes link 7 down where the state otherwise leaves it out.
+		down bool
+	}{
+		{"an echo lost", 0, true, false},
+		{"an echo answered", echoWait / 2, false, false},
+		{"a down link's echo", 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state := testLinks()
+				f := newFakeLink(tc.rtt, tc.losing)
+				b := newBrake(linkEchoesConfig{
+					links:   state,
+					echo:    f,
+					resolve: (&fakeNeighbors{}).resolve,
+				}, new(bus.Topic[bus.LinkThrottles]))
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = b.Run(ctx)
+				}()
+				// samples returns how many samples the policy holds of the
+				// link, and whether it holds the link.
+				samples := func(ifID uint16) (int, bool) {
+					b.mu.Lock()
+					defer b.mu.Unlock()
+					l := b.links[ifID]
+					if l == nil {
+						return 0, false
+					}
+					return len(l.samples), true
+				}
+				b.Wrote(7, maxGrant, maxGrant*1000, false)
+				synctest.Wait()
+				time.Sleep(leastSpan)
+				b.Wrote(7, maxGrant, maxGrant*1000, false)
+				b.Requested(9, time.Now())
+				synctest.Wait()
+				if got := len(f.sent()); got != 1 {
+					t.Fatalf("%d echoes in flight across link 7, want 1", got)
+				}
+				held := []bus.Link{{Entry: links.Link{IfID: 9, NeighborIA: neighbor9}, Down: true}}
+				if tc.down {
+					held = append(held, bus.Link{Entry: links.Link{IfID: 7, NeighborIA: neighbor7}, Down: true})
+				}
+				state.Publish(bus.NewLinkState(held...))
+				synctest.Wait()
+				if _, ok := samples(7); ok != tc.down {
+					t.Errorf("the brake holds link 7: %v, want %v", ok, tc.down)
+				}
+				time.Sleep(echoWait)
+				synctest.Wait()
+				switch n, ok := samples(7); {
+				case tc.down && n != 1:
+					t.Errorf("the down link took %d samples of its echo, want 1", n)
+				case !tc.down && ok:
+					t.Error("the echo in flight brought back the link the table left out")
+				}
+				if _, ok := samples(9); !ok {
+					t.Error("the brake forgot the down link the table holds")
+				}
+				cancel()
+				<-done
+			})
+		})
+	}
+}

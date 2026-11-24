@@ -80,8 +80,8 @@ type node struct {
 	metrics *dataplane.Metrics
 	// congestion paces and marks every generation's links' egress queues,
 	// so a link keeps its readings and its brake across the swaps, sends
-	// the echoes its brake reads, and tells the BFD sessions when an echo
-	// last crossed each link.
+	// the echoes its brake reads, tells the BFD sessions when an echo last
+	// crossed each link, and forgets each link the node retires.
 	congestion *brake.Brake
 
 	// backendsMtx guards the serving generation, the observation records its
@@ -332,7 +332,7 @@ func setupNode(
 // core's — the data plane serving the generation boot built, the link state
 // publisher, the BFD health monitor, beaconing, the control endpoint, the
 // SCMP echo responder — and the HTTPS server under Fatal, a failure stopping
-// the node; the congestion module's echoes, the loaded topology provider's,
+// the node; the congestion module's, the loaded topology provider's,
 // the membership method's, the change log, and the resident applications
 // under Degrade, a failure logged and the node serving on; and the role's own
 // loops under the policies its case in setupTrustRole gave them. The topology

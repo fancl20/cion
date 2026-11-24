@@ -28,7 +28,9 @@
 // is throttled from a write its rate holds data back until a second passes
 // without one, ending at the last such write: the policy publishes each
 // throttle on the node's link throttle topic as it begins, and as the link's
-// next write, rate, or echo outcome finds it ended.
+// next write, rate, or echo outcome finds it ended. Once the node's link
+// table no longer holds a link, the brake forgets all it holds of it, its
+// throttle leaving the topic.
 package brake
 
 import (
@@ -118,8 +120,9 @@ type Policy struct {
 	mu        sync.Mutex
 	links     map[uint16]*link
 	// owed holds what each link owes in marks, in markUnits, by interface:
-	// a map replaced whole under owedMu as a link first marks, and read
-	// without a lock.
+	// a map replaced whole under owedMu as a link first marks and as forget
+	// drops links that owe, and read without a lock: a Mark racing forget
+	// may move a count the map no longer holds.
 	owed   atomic.Pointer[map[uint16]*atomic.Int64]
 	owedMu sync.Mutex
 }
@@ -377,6 +380,39 @@ func (p *Policy) linkOf(ifID uint16) *link {
 		p.links[ifID] = l
 	}
 	return l
+}
+
+// forget drops all the policy holds of each link keep refuses — its echoes,
+// either way, its brake, what it owes in marks, and its throttle, which
+// leaves the topic — so that a link the node's link table no longer holds
+// costs nothing; a link a later touch brings back starts from nothing.
+func (p *Policy) forget(keep func(ifID uint16) bool) {
+	p.mu.Lock()
+	var gone []uint16
+	for ifID := range p.links {
+		if !keep(ifID) {
+			delete(p.links, ifID)
+			gone = append(gone, ifID)
+		}
+	}
+	if len(gone) != 0 {
+		p.throttles.Update(func(s bus.LinkThrottles) bus.LinkThrottles { return s.Without(gone...) })
+	}
+	p.mu.Unlock()
+	p.owedMu.Lock()
+	defer p.owedMu.Unlock()
+	prev := p.owed.Load()
+	if prev == nil {
+		return
+	}
+	for ifID := range *prev {
+		if !keep(ifID) {
+			owed := maps.Clone(*prev)
+			maps.DeleteFunc(owed, func(ifID uint16, _ *atomic.Int64) bool { return !keep(ifID) })
+			p.owed.Store(&owed)
+			return
+		}
+	}
 }
 
 // add adds the sample among the link's in the order their echoes were

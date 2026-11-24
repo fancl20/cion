@@ -31,6 +31,15 @@ func (s LinkThrottles) Ended(ifID uint16, at time.Time) LinkThrottles {
 	return s.with(ifID, throttle{ended: at})
 }
 
+// Without returns the throttles holding none of the given links'.
+func (s LinkThrottles) Without(ifIDs ...uint16) LinkThrottles {
+	m := maps.Clone(s.m)
+	for _, ifID := range ifIDs {
+		delete(m, ifID)
+	}
+	return LinkThrottles{m: m}
+}
+
 // with returns a copy of the throttles holding t as the link's.
 func (s LinkThrottles) with(ifID uint16, t throttle) LinkThrottles {
 	m := maps.Clone(s.m)

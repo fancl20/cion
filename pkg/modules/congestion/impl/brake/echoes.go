@@ -36,8 +36,8 @@ const (
 
 // Brake is the brake method as a node runs it: the policy, and the loop that
 // sends each echo the policy calls for across its link to the next hop's
-// responder, over the one-hop path out of the link, and hands the policy its
-// outcome.
+// responder, over the one-hop path out of the link, hands the policy its
+// outcome, and has the policy forget each link the node retires.
 type Brake struct {
 	*Policy
 	echoes  *linkEchoes
@@ -47,8 +47,9 @@ type Brake struct {
 
 // ResidentConfig configures the brake over the node's link state and conns.
 type ResidentConfig struct {
-	// Links is the node's link state topic, whose usable links name each
-	// echo's neighbor.
+	// Links is the node's link state topic: its usable links name each
+	// echo's neighbor, and the brake forgets each link its table no longer
+	// holds.
 	Links *bus.Topic[bus.LinkState]
 	// Throttles is the node's link throttle topic, on which the policy
 	// publishes each link's throttle.
@@ -82,18 +83,20 @@ func NewResident(cfg ResidentConfig) (*Brake, error) {
 }
 
 // newBrake returns a brake whose policy hands its calls for echoes to the
-// echoes configured, which hand it their outcomes, and publishes each link's
-// throttle on throttles.
+// echoes configured, which hand it their outcomes and have it forget each
+// link the configured link state's table no longer holds, and publishes each
+// link's throttle on throttles.
 func newBrake(cfg linkEchoesConfig, throttles *bus.Topic[bus.LinkThrottles]) *Brake {
 	b := &Brake{}
 	cfg.sampled = func(ifID uint16, s evidence.Sample) { b.Sampled(ifID, s) }
+	cfg.forget = func(keep func(ifID uint16) bool) { b.forget(keep) }
 	b.echoes = newLinkEchoes(cfg)
 	b.Policy = New(b.echoes.ask, throttles)
 	return b
 }
 
-// Run sends the echoes the policy calls for until ctx ends, then returns
-// nil.
+// Run sends the echoes the policy calls for, and has the policy forget each
+// link the node retires, until ctx ends, then returns nil.
 func (b *Brake) Run(ctx context.Context) error {
 	b.echoes.run(ctx)
 	return nil
@@ -121,8 +124,10 @@ type echoer interface {
 
 // linkEchoesConfig configures a brake's echoes.
 type linkEchoesConfig struct {
-	// links is the node's link state topic, whose usable links name each
-	// echo's neighbor.
+	// links is the node's link state topic: its usable links name each
+	// echo's neighbor, each state forgets the links its table no longer
+	// holds, and an echo's outcome goes to the policy while its table holds
+	// the echo's link.
 	links *bus.Topic[bus.LinkState]
 	// echo sends the echoes and delivers their replies.
 	echo echoer
@@ -131,11 +136,13 @@ type linkEchoesConfig struct {
 	// sampled takes each echo's outcome: its round trip, or its loss after
 	// echoWait.
 	sampled func(ifID uint16, s evidence.Sample)
+	// forget drops from the policy each link keep refuses.
+	forget func(keep func(ifID uint16) bool)
 }
 
-// linkEchoes sends the echoes a policy calls for and hands it their outcomes.
-// One loop owns its state; the replies and the resolutions reach it from
-// loops of their own.
+// linkEchoes sends the echoes a policy calls for, hands it their outcomes,
+// and has it forget retired links. One loop owns its state; the replies and
+// the resolutions reach it from loops of their own.
 type linkEchoes struct {
 	cfg     linkEchoesConfig
 	asks    chan uint16
@@ -187,15 +194,31 @@ func (e *linkEchoes) readReplies(ctx context.Context) {
 	}
 }
 
-// loop owns the echoes' state: it takes the calls, the replies, and the
-// resolutions as they come, and settles the echoes whose wait ran out.
+// loop owns the echoes' state: it takes the calls, the replies, the
+// resolutions, and the node's link states as they come, forgets each link
+// the link table no longer holds — a link the table holds, down or passive
+// among them, keeps what the policy holds of it — and settles the echoes
+// whose wait ran out.
 func (e *linkEchoes) loop(ctx context.Context) {
+	var links <-chan bus.LinkState
+	if e.cfg.links != nil && e.cfg.forget != nil {
+		links = e.cfg.links.Subscribe(ctx)
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case state, ok := <-links:
+			if !ok {
+				return
+			}
+			table := state.Table()
+			e.cfg.forget(func(ifID uint16) bool {
+				_, ok := table[ifID]
+				return ok
+			})
 		case ifID := <-e.asks:
 			e.send(ifID, time.Now())
 		case r := <-e.cfg.echo.Replies():
@@ -244,7 +267,7 @@ func (e *linkEchoes) answer(r ping.Reply) {
 		return
 	}
 	e.lostRun[s.Value.neighbor] = 0
-	e.cfg.sampled(s.Value.ifID, s.Sample)
+	e.settle(s)
 }
 
 // expire hands the policy each echo whose wait ran out as lost; staleLosses
@@ -252,7 +275,7 @@ func (e *linkEchoes) answer(r ping.Reply) {
 // meanwhile.
 func (e *linkEchoes) expire(now time.Time) {
 	for _, s := range e.pending.Expire(now) {
-		e.cfg.sampled(s.Value.ifID, s.Sample)
+		e.settle(s)
 		neighbor := s.Value.neighbor
 		e.lostRun[neighbor]++
 		if e.lostRun[neighbor] >= staleLosses {
@@ -260,6 +283,16 @@ func (e *linkEchoes) expire(now time.Time) {
 			e.hosts.Ask(neighbor, []*spath.Decoded{nil}, now)
 		}
 	}
+}
+
+// settle hands the policy the echo's outcome while the node's link table
+// holds the echo's link: an echo in flight as the link left the table brings
+// nothing of it back to the policy, which forgot it.
+func (e *linkEchoes) settle(s ping.Settled[hop]) {
+	if _, ok := e.cfg.links.Latest().Table()[s.Value.ifID]; !ok {
+		return
+	}
+	e.cfg.sampled(s.Value.ifID, s.Sample)
 }
 
 // resolution adopts a neighbor's resolved host, or spaces the retry of a
