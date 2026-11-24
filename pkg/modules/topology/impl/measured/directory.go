@@ -1513,6 +1513,12 @@ func (d *NodeDirectory) sender(ctx context.Context) (addr.IA, uint16, error) {
 		return 0, 0, connect.NewError(connect.CodePermissionDenied,
 			"the call arrived over no link; the directory's calls ride a link's one-hop channel")
 	}
+	if d.cfg.Links != nil {
+		if neighbor, ok := d.cfg.Links.Latest().Table()[remote.IfID]; !ok || !neighbor.Equal(from) {
+			return 0, 0, connect.NewError(connect.CodePermissionDenied,
+				"authenticated peer does not match the arrival link's neighbor")
+		}
+	}
 	return from, remote.IfID, nil
 }
 

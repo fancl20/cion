@@ -63,6 +63,16 @@ a `walk_test.go` suite asserting roof membership and enforced import boundaries:
 Production packages outside `/internal/services` MUST NOT import module `impl`
 packages; supervision (`/internal/supervise`) and CLI commands (`/cmd/cion`)
 invoke the composed services without importing module `impl` packages directly.
+Production packages in `/pkg/core/` (outside `/pkg/core/webpki`),
+`/pkg/modules/`, and `/pkg/apps/` MUST NOT import `crypto/tls` or
+`github.com/quic-go/quic-go/http3` directly, speaking SCION TLS and HTTP/3
+exclusively through `/pkg/libs/scionrpc`. Regime-partitioned
+`scionrpc.ServeEndpoint` dispatch and `EndpointTLSConfig.WebPKI` wiring MUST
+reside exclusively in `/internal/services` (and `/pkg/libs/scionrpc`), QUIC and
+HTTP/3 server listeners MUST reside exclusively in `/pkg/libs/scionrpc`, TLS
+listeners MUST reside exclusively in `/pkg/core/webpki`, and HTTP servers MUST
+reside exclusively in `/pkg/core/webpki`, `/pkg/apps/coordination`, and
+`/pkg/apps/mihomo`.
 
 ### Core members
 
@@ -154,10 +164,15 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
     chains cryptographically against the pinned TRC (even when fetched or
     renewed over the founding core's WebPKI-TLS transport channel), and MUST
     authenticate interactive peer-to-peer control RPCs (`scionrpc`) with
-    TRC-anchored certificate chains without depending on WebPKI authorities —
-    mutually once pinned, except that `scionrpc` client dials for `Beacon` and
-    `Probe` RPCs omit server chain verification and unpinned joiner server
-    handshakes withhold verified peer identity.
+    TRC-anchored certificate chains without depending on WebPKI authorities.
+    `scionrpc` server endpoints MUST isolate HTTP routing by handshake regime:
+    WebPKI bootstrap handshakes at the founding core reach ONLY
+    `TrustMaterialService` and `ChainRenewalService`, unpinned joiner server
+    handshakes reach ONLY `SegmentCreationService` (`Beacon`) and are retired
+    once the base TRC is pinned, and all other services and mounts require
+    mutually verified chains whose subject `ISD-AS` matches the SCION source
+    `ISD-AS` (`Beacon` and `Probe` client dials omit server chain verification
+    only on the client side).
 *   Initial chain issuance for an unbound `ISD-AS` at the founding core MUST
     pass the configured `enrollauth` authorizer when set and bind that `ISD-AS`
     to the joiner's public key.
@@ -234,10 +249,11 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
 ### Endhost connectivity, WireGuard directory, and egress
 
 *   When `wireguard` is loaded on the founding core, it MUST serve a centralized
-    WireGuard/tailnet directory RPC (`/proto/wireguard/`) that assigns each
-    participating node a `/24` tailnet address slice and distributes node
-    WireGuard keys and registered host records (distinct from the peer-to-peer
-    topology node directory).
+    WireGuard/tailnet directory RPC (`/proto/wireguard/`) exclusively over
+    mutually TRC-authenticated `scionrpc` (rejecting WebPKI and unauthenticated
+    handshakes) that assigns each participating node a `/24` tailnet address
+    slice and distributes node WireGuard keys and registered host records
+    (distinct from the peer-to-peer topology node directory).
 *   When `coordination` is loaded, endhosts MUST connect as standard Tailscale
     clients authenticated via node-naming authorization keys against the
     founding core's `coordination` application (which also provides an embedded

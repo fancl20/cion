@@ -28,42 +28,65 @@ type ControlPlane interface {
 // Services composes the trust and segment services into one ControlPlane;
 // the segment service's methods take precedence over the trust service's
 // unimplemented embeds. Mounts are the handlers a loaded application — the
-// topology provider and the voting application among them — serves behind
-// the peer-authenticating middleware, mounted beside the drafts' services;
-// empty when none loads.
+// topology provider, /metrics, and the voting application among them — serves
+// on the verified-member mux alone; empty when none loads.
 type Services struct {
 	*TrustService
 	*SegmentService
-	// Mounts are the application mounts the endpoint serves.
+	// Mounts are the verified-member application mounts the endpoint serves.
 	Mounts []scionrpc.Mount
 }
 
 var _ ControlPlane = (*Services)(nil)
 
-// Server implements the control plane server.
+// Server partitions the control plane's HTTP muxes by handshake regime:
+// Handler serves verified members (every service and mount behind fail-closed
+// peeria.Authenticate), Bootstrap serves the founding core's WebPKI channel
+// (TrustMaterialService and ChainRenewalService alone), and Unpinned serves a
+// joining node before it pins its first TRC (SegmentCreationService alone).
 type Server struct {
-	Handler http.Handler
+	Handler   http.Handler
+	Bootstrap http.Handler
+	Unpinned  http.Handler
 }
 
-// NewServer creates a new control plane server, its handlers sharing the
-// channel's compression.
+// Endpoint returns the regime-partitioned muxes for scionrpc.ServeEndpoint.
+func (s *Server) Endpoint() scionrpc.Endpoint {
+	return scionrpc.Endpoint{
+		Verified:  s.Handler,
+		Bootstrap: s.Bootstrap,
+		Unpinned:  s.Unpinned,
+	}
+}
+
+// NewServer creates a new control plane server, isolating the WebPKI
+// bootstrap and pre-TRC unpinned muxes from the fail-closed verified-member
+// mux.
 func NewServer(svc ControlPlane) *Server {
-	mux := http.NewServeMux()
-
 	compression := scionrpc.HandlerCompressionV1()
-	mux.Handle(control_planeconnect.NewSegmentCreationServiceHandler(svc, compression))
-	mux.Handle(control_planeconnect.NewTrustMaterialServiceHandler(svc, compression))
-	mux.Handle(control_planeconnect.NewSegmentRegistrationServiceHandler(svc, compression))
-	mux.Handle(control_planeconnect.NewSegmentLookupServiceHandler(svc, compression))
-	mux.Handle(control_planeconnect.NewChainRenewalServiceHandler(svc, compression))
 
+	verified := http.NewServeMux()
+	verified.Handle(control_planeconnect.NewSegmentCreationServiceHandler(svc, compression))
+	verified.Handle(control_planeconnect.NewTrustMaterialServiceHandler(svc, compression))
+	verified.Handle(control_planeconnect.NewSegmentRegistrationServiceHandler(svc, compression))
+	verified.Handle(control_planeconnect.NewSegmentLookupServiceHandler(svc, compression))
+	verified.Handle(control_planeconnect.NewChainRenewalServiceHandler(svc, compression))
 	if s, ok := svc.(*Services); ok {
 		for _, m := range s.Mounts {
-			mux.Handle(m.Pattern, peeria.Authenticate(m.Handler))
+			verified.Handle(m.Pattern, m.Handler)
 		}
 	}
 
+	bootstrap := http.NewServeMux()
+	bootstrap.Handle(control_planeconnect.NewTrustMaterialServiceHandler(svc, compression))
+	bootstrap.Handle(control_planeconnect.NewChainRenewalServiceHandler(svc, compression))
+
+	unpinned := http.NewServeMux()
+	unpinned.Handle(control_planeconnect.NewSegmentCreationServiceHandler(svc, compression))
+
 	return &Server{
-		Handler: mux,
+		Handler:   peeria.Authenticate(verified),
+		Bootstrap: bootstrap,
+		Unpinned:  unpinned,
 	}
 }

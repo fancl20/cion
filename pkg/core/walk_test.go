@@ -123,7 +123,8 @@ func TestWalkFixtures(t *testing.T) {
 
 // TestImportRule asserts the core's imports: no core package's production
 // sources import an application, a module implementation, the assembly and
-// the harness beneath internal/, or the commands.
+// the harness beneath internal/, or the commands, nor raw TLS or HTTP/3
+// outside webpki.
 func TestImportRule(t *testing.T) {
 	graph := walktest.Graph(t)
 	for _, path := range walktest.PackagesUnder(t, walktest.Dir(t, "pkg/core")) {
@@ -147,6 +148,12 @@ func importProblems(path string, graph map[string]*walktest.Package) []string {
 				"a core package imports libraries, module contracts, and core "+
 				"packages, never an application, a module implementation, "+
 				"internal/, or cmd/")
+		}
+		if !strings.HasSuffix(path, "test") && path != walktest.Module+"/pkg/core/webpki" &&
+			(imp == "crypto/tls" || imp == "github.com/quic-go/quic-go/http3") {
+			problems = append(problems, path+" imports "+imp+" in production: "+
+				"a core package outside webpki speaks TLS and HTTP/3 only "+
+				"through pkg/libs/scionrpc")
 		}
 	}
 	return problems
@@ -177,6 +184,7 @@ func forbidden(imp string) bool {
 func TestImportRuleFixtures(t *testing.T) {
 	const m = walktest.Module
 	path := m + "/pkg/core/controlplane"
+	webpkiPath := m + "/pkg/core/webpki"
 	graph := map[string]*walktest.Package{
 		path: {
 			Imports: []string{
@@ -184,17 +192,23 @@ func TestImportRuleFixtures(t *testing.T) {
 				m + "/pkg/modules/links/impl/bbolt",
 				m + "/internal/services",
 				m + "/cmd/cion",
+				"crypto/tls",
+				"github.com/quic-go/quic-go/http3",
 				m + "/pkg/libs/scion",
 				m + "/pkg/modules/links",
 				m + "/pkg/core/trust",
 				"github.com/scionproto/scion/pkg/addr",
 			},
-			TestImports: []string{m + "/internal/walktest"},
+			TestImports: []string{m + "/internal/walktest", "crypto/tls"},
+		},
+		webpkiPath: {
+			Imports: []string{"crypto/tls", "github.com/quic-go/quic-go/http3"},
 		},
 	}
 	got := importProblems(path, graph)
 	for _, want := range []string{
 		"/pkg/apps/wireguard ", "/pkg/modules/links/impl/bbolt ", "/internal/services ", "/cmd/cion ",
+		"crypto/tls ", "github.com/quic-go/quic-go/http3 ",
 	} {
 		found := false
 		for _, p := range got {
@@ -204,7 +218,10 @@ func TestImportRuleFixtures(t *testing.T) {
 			t.Errorf("no problem names %q; got %v", strings.TrimSpace(want), got)
 		}
 	}
-	if len(got) != 4 {
-		t.Errorf("problems = %v, want exactly the four forbidden imports", got)
+	if len(got) != 6 {
+		t.Errorf("problems = %v, want exactly the six forbidden imports", got)
+	}
+	if webpkiProblems := importProblems(webpkiPath, graph); len(webpkiProblems) != 0 {
+		t.Errorf("webpki problems = %v, want none", webpkiProblems)
 	}
 }

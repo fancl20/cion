@@ -1,6 +1,8 @@
 package services
 
 import (
+	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/fancl20/cion/pkg/core/controlplane"
 	"github.com/fancl20/cion/pkg/core/dataplane"
+	"github.com/fancl20/cion/pkg/libs/peeria"
 	"github.com/fancl20/cion/pkg/libs/scionrpc"
 )
 
@@ -41,11 +44,22 @@ func TestMetricsMountServesTheDataPlane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := controlplane.NewServer(&controlplane.Services{
+	srv := controlplane.NewServer(&controlplane.Services{
 		Mounts: []scionrpc.Mount{mount},
-	}).Handler
+	})
+	// Unauthenticated and bootstrap/unpinned muxes must refuse /metrics.
+	for _, h := range []http.Handler{srv.Handler, srv.Bootstrap, srv.Unpinned} {
+		unauth := httptest.NewRecorder()
+		h.ServeHTTP(unauth, httptest.NewRequest("GET", "/metrics", nil))
+		if unauth.Code == http.StatusOK {
+			t.Fatalf("unauthenticated GET /metrics answered 200")
+		}
+	}
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	req = req.WithContext(context.WithValue(req.Context(),
+		peeria.AuthenticatedIAContextKey(), addr.MustIAFrom(20, 0xff0000000302)))
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	srv.Handler.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("GET /metrics = %d, want 200", rec.Code)
 	}

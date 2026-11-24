@@ -324,6 +324,29 @@ func (b *Beaconer) goSend(t sendTarget, rpcs func()) {
 	})
 }
 
+// ErrPinnedRequiresAuth reports an unauthenticated beacon arrival after this
+// node has already pinned a TRC.
+var ErrPinnedRequiresAuth = serrors.New("no authenticated ISD-AS on a pinned node")
+
+// HandleBootstrapBeacon records a bootstrap route from a beacon arriving over
+// the pre-TRC unpinned channel, sampling trcPinned once and refusing with
+// ErrPinnedRequiresAuth if a TRC is already pinned so an unauthenticated call
+// never enters signature verification or candidate storage.
+func (b *Beaconer) HandleBootstrapBeacon(pcb *segment.PCB, ingress uint16) error {
+	if err := b.checkBeacon(pcb, ingress); err != nil {
+		return err
+	}
+	pinned, err := b.trcPinned()
+	if err != nil {
+		return err
+	}
+	if pinned {
+		return ErrPinnedRequiresAuth
+	}
+	b.recordBootstrap(ingress, pcb, true)
+	return nil
+}
+
 // HandleBeacon applies the reception checks of Section 2.3.1 to the received
 // PCB and stores it as a candidate. A node that has not pinned the TRC
 // cannot verify beacons; it records the freshest one as its bootstrap route

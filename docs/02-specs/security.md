@@ -39,18 +39,36 @@ A CION node enforces five distinct external boundaries:
     binding replies MUST NOT mutate link state or exceed the request datagram's
     byte length; and unauthenticated rendezvous and enrollment endpoints MUST
     enforce per-source or per-claim rate and candidate bounds.
-4.  **Node to node (control and forwarding):** Except for `Beacon` and `Probe`
-    client dials (which omit TLS server-chain verification) and unpinned joiner
-    server handshakes prior to TRC bootstrap (which withhold verified peer
-    identity), interactive control-plane RPC channels (`scionrpc`) MUST be
-    mutually authenticated using non-expired TRC-anchored operational
-    certificate chains (plus founder-issued membership chains when `founder`
-    membership mode is active). Candidate beacons (excluding unstored joiner bootstrap routes) and node-directory
-    entries MUST verify against TRC-anchored chains, and forwarded SCION
-    `scion.PathType` packets and outbound `onehop.PathType` packets MUST verify
-    or compute hop-field MACs under the local AS's forwarding key in accordance
-    with the
-    [SCION data-plane specification](/docs/99-external/specs/draft-dekater-scion-dataplane.txt).
+4.  **Node to node (control and forwarding):** Every SCION-borne HTTP/3 RPC
+    endpoint (`scionrpc`) MUST partition request routing by TLS handshake
+    regime and fail closed whenever an unauthenticated or unverified connection
+    targets a member-only surface — aborting peer-unverified native-TLS
+    handshakes on TRC-pinned endpoints at TLS setup, omitting member-only
+    routes from minimal bootstrap and pre-TRC multiplexers, and answering
+    `403 Forbidden` whenever an unpopulated regime or a verified-member
+    multiplexer is reached without a verified, source-consistent peer chain:
+    *   The founding core's WebPKI-TLS bootstrap regime MUST expose ONLY
+        `TrustMaterialService` and `ChainRenewalService`.
+    *   An unpinned joiner's pre-TRC server regime MUST expose ONLY
+        `SegmentCreationService` (`Beacon`), and MUST retire any connection
+        accepted before TRC pinning at its next request once the base TRC is
+        pinned locally.
+    *   Every other SCION-borne RPC procedure and HTTP mount (including
+        `SegmentRegistrationService`, `SegmentLookupService`, pinned `Beacon`
+        reception, topology `LinkService` and `DirectoryService`, `voting`,
+        `/metrics`, and the `wireguard` directory service; `Beacon` and `Probe`
+        client dials omit server-chain verification solely on the dialer side)
+        MUST require mutually verified non-expired TRC-anchored operational
+        certificate chains (plus founder-issued membership chains when
+        `founder` membership mode is active) AND MUST verify that the SCION
+        packet source `ISD-AS` equals the peer leaf certificate's subject
+        `ISD-AS`, withholding peer identity whenever they differ.
+    *   Candidate beacons (excluding unstored joiner bootstrap routes) and
+        node-directory entries MUST verify against TRC-anchored chains, and
+        forwarded SCION `scion.PathType` packets and outbound `onehop.PathType`
+        packets MUST verify or compute hop-field MACs under the local AS's
+        forwarding key in accordance with the
+        [SCION data-plane specification](/docs/99-external/specs/draft-dekater-scion-dataplane.txt).
 5.  **Transit nodes:** Confidentiality and integrity of inter-node control RPCs
     and endhost/mesh traffic MUST be enforced end-to-end above the SCION
     forwarding layer (`scionrpc` QUIC/TLS for control RPCs, WireGuard for
@@ -66,8 +84,15 @@ A CION node enforces five distinct external boundaries:
     `--trust.key-file`).
 *   On interactive channels, a peer's authenticated identity (`ISD-AS`) MUST be
     derived exclusively from its verified operational certificate chain (and its
-    founder membership chain when `--trust.membership=founder`), never from
-    unauthenticated underlay IP/port locators. Arriving packets MAY update a
+    founder membership chain when `--trust.membership=founder`) corroborated
+    against the SCION source `ISD-AS`, never from unauthenticated underlay
+    IP/port locators or unverified SCION headers alone. Once a node has pinned
+    its TRC, `Beacon` reception and `SegmentsRegistration` MUST require the
+    authenticated peer `ISD-AS` to match the segment's last-hop `ISD-AS` (and
+    missing registration trust material MUST be fetched solely from that
+    authenticated registrant `ISD-AS`), and topology `DirectoryService`
+    (`Push`/`Sync`) MUST require the authenticated peer `ISD-AS` to match the
+    neighbor bound to the arrival link interface. Arriving packets MAY update a
     link's volatile one-hop reply and BFD keepalive address (and unproven
     candidate links MAY follow BFD up-state prior to establishment), whereas
     updating an established link's persisted transit forwarding locators from

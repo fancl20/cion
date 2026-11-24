@@ -73,12 +73,17 @@ func (s *DirectoryService) Publish(
 	}, nil
 }
 
-// List returns every published entry, nodes and hosts together.
+// List returns every published entry, nodes and hosts together, to an
+// authenticated peer.
 func (s *DirectoryService) List(
 	ctx context.Context,
 	req *wireguardv1.ListRequest,
 ) (*wireguardv1.ListResponse, error) {
 
+	if AuthenticatedIA(ctx).IsZero() {
+		return nil, connect.NewError(connect.CodePermissionDenied,
+			"no authenticated ISD-AS; the channel verified no chain")
+	}
 	directory, err := s.Store.List(ctx)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal,

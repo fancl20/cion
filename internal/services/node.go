@@ -355,8 +355,8 @@ func (n *node) start(gen *generation) {
 	g.Go("control endpoint", supervise.Fatal, func(ctx context.Context) error {
 		// The serve returns with the socket released, so a restart in the
 		// same process rebinds the fixed endpoint port.
-		return scionrpc.ServeHTTP3(ctx, n.endpointConn,
-			controlplane.NewServer(n.services).Handler,
+		return scionrpc.ServeEndpoint(ctx, n.endpointConn,
+			controlplane.NewServer(n.services).Endpoint(),
 			scionrpc.EndpointTLS(scionrpc.EndpointTLSConfig{
 				Domain:      n.cfg.Domain,
 				WebPKI:      n.webPKI,

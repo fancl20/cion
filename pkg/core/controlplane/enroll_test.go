@@ -53,8 +53,15 @@ func serveCore(t *testing.T, n *testNode, wpki *webpkitest.CA) *trusttest.Founde
 		}
 	})
 	endpoint := n.newConn(t, scionrpc.EndpointPort)
+	coreEngine := f.Engine(t, n.IA)
 	go func() {
-		done <- scionrpc.ServeHTTP3(t.Context(), endpoint, NewServer(svc).Handler, tlsConf)
+		done <- scionrpc.ServeEndpoint(t.Context(), endpoint, NewServer(svc).Endpoint(),
+			scionrpc.EndpointTLS(scionrpc.EndpointTLSConfig{
+				Domain:      webpkitest.Domain,
+				WebPKI:      tlsConf,
+				Credentials: coreEngine,
+				Key:         coreEngine.Key,
+			}))
 	}()
 	return f
 }

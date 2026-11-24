@@ -991,6 +991,20 @@ func TestDirectoryHandlersRefuse(t *testing.T) {
 	if _, err := d.Sync(ctx, &nodev1.SyncRequest{Directory: named[:]}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Errorf("a sync over an unattached link = %v, want a failed precondition", err)
 	}
+
+	linksTopic := new(bus.Topic[bus.LinkState])
+	linksTopic.Publish(bus.NewLinkState(bus.Link{Entry: links.Link{
+		IfID: 1, NeighborIA: founderIA, State: links.StateEstablished,
+	}}))
+	boundDir := NewNodeDirectory(NodeDirectoryConfig{IA: directoryIA, Trust: &fakeTrust{}, Links: linksTopic})
+	boundDir.attach(1, netip.MustParseAddr("203.0.113.9"))
+	spoofed := asNeighbor(t.Context(), addr.MustIAFrom(20, 0xff0000000099), 1)
+	if _, err := boundDir.Push(spoofed, &nodev1.PushRequest{}); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("a push from another peer over interface 1 = %v, want permission denied", err)
+	}
+	if _, err := boundDir.Sync(spoofed, &nodev1.SyncRequest{Directory: named[:]}); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("a sync from another peer over interface 1 = %v, want permission denied", err)
+	}
 }
 
 // TestDirectorySyncKeepsTheLesserID checks the sync's handler: the link's

@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/scionproto/scion/pkg/addr"
 
+	"github.com/fancl20/cion/pkg/libs/peeria"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/libs/scionrpc"
 	wireguardv1connect "github.com/fancl20/cion/proto/wireguard/v1/wireguardv1connect"
@@ -25,6 +27,8 @@ type idleTransport struct {
 
 func (tr *idleTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	tr.hosts = append(tr.hosts, r.URL.Host)
+	r = r.WithContext(context.WithValue(r.Context(),
+		peeria.AuthenticatedIAContextKey(), addr.MustIAFrom(20, 0xff0000000009)))
 	w := httptest.NewRecorder()
 	tr.handler.ServeHTTP(w, r)
 	return w.Result(), nil

@@ -154,7 +154,10 @@ func TestDirectoryListServesEntries(t *testing.T) {
 	if err := store.PublishHost(context.Background(), host); err != nil {
 		t.Fatalf("publishing the host: %v", err)
 	}
-	resp, err := svc.List(context.Background(), &wireguardv1.ListRequest{})
+	if _, err := svc.List(context.Background(), &wireguardv1.ListRequest{}); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("unauthenticated List error = %v, want permission denied", err)
+	}
+	resp, err := svc.List(requestWithIA(t, ia), &wireguardv1.ListRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

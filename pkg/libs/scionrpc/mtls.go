@@ -31,9 +31,9 @@ import (
 // node that has not pinned the TRC yet cannot authenticate anyone: its
 // handshakes degrade to encryption without authentication, the window in
 // which a fresh node receives the unverified beacons that route its
-// enrollment fetch, and a connection it accepts then serves no peer identity
-// for its life. Beacons carry the authoritative signature; this layer
-// authenticates the transport.
+// enrollment fetch on the unpinned mux alone, and a connection it accepts
+// there is retired at its next request once the node pins a TRC. Beacons
+// carry the authoritative signature; this layer authenticates the transport.
 
 // EndpointTLSConfig configures the endpoint's two channels.
 type EndpointTLSConfig struct {
@@ -62,10 +62,14 @@ func EndpointTLS(cfg EndpointTLSConfig) *tls.Config {
 		MinVersion: tls.VersionTLS13,
 		NextProtos: []string{"h3"},
 		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			h := handshakeOf(chi.Context())
 			if cfg.WebPKI != nil && bootstrapHello(chi.ServerName, cfg.Domain) {
+				if h != nil {
+					h.bootstrap.Store(true)
+				}
 				return cfg.WebPKI, nil
 			}
-			return nativeServerTLS(cfg, handshakeOf(chi.Context())), nil
+			return nativeServerTLS(cfg, h), nil
 		},
 	}
 }
@@ -73,11 +77,11 @@ func EndpointTLS(cfg EndpointTLSConfig) *tls.Config {
 // nativeServerTLS returns the SCION-native channel's configuration for one
 // handshake: any client certificate required, verified against the TRC once
 // the node has pinned one, and a chain that verifies marks the handshake's
-// record h, when it has one, as does the ephemeral certificate the node
-// presents before it holds a chain. It issues no session tickets: crypto/tls
-// skips VerifyPeerCertificate on a resumed session and carries over the
-// certificates of the handshake it resumes, so a resumption would outlive
-// the trust that handshake ran under.
+// record h, when it has one, as do an unpinned handshake and the ephemeral
+// certificate the node presents before it holds a chain. It issues no session
+// tickets: crypto/tls skips VerifyPeerCertificate on a resumed session and
+// carries over the certificates of the handshake it resumes, so a resumption
+// would outlive the trust that handshake ran under.
 func nativeServerTLS(cfg EndpointTLSConfig, h *handshake) *tls.Config {
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
@@ -94,8 +98,13 @@ func nativeServerTLS(cfg EndpointTLSConfig, h *handshake) *tls.Config {
 		},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			verified, err := verifyPeerChain(cfg.Credentials, nil, rawCerts)
-			if verified && h != nil {
-				h.verified.Store(true)
+			if err == nil && h != nil {
+				if verified {
+					h.verified.Store(true)
+				} else {
+					creds := cfg.Credentials
+					h.unpinned.Store(&creds)
+				}
 			}
 			return err
 		},

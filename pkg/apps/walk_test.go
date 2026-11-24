@@ -130,18 +130,20 @@ func TestWalkFixtures(t *testing.T) {
 	}
 }
 
-// TestImportRule asserts the one-way direction and the borrowing rule: no
-// application package's production sources import anything above the roof —
-// not the assembly, not the harness, not the commands, not the roof's own
-// root — and an application imports a sibling only when its entry requires
-// it, so whatever it borrows is loaded beside it.
+// TestImportRule asserts the one-way direction, the borrowing rule, and the
+// transport-seam rule: no application package's production sources import
+// anything above the roof — not the assembly, not the harness, not the
+// commands, not the roof's own root — nor raw TLS or HTTP/3, and an
+// application imports a sibling only when its entry requires it, so whatever
+// it borrows is loaded beside it.
 func TestImportRule(t *testing.T) {
 	listing := walktest.Graph(t)
 	requires := make(map[string][]string, len(Table))
 	for _, e := range Table {
 		requires[e.Name] = e.Requires
 	}
-	for _, path := range walktest.PackagesUnder(t, walktest.Dir(t, "pkg/apps")) {
+	paths := append([]string{roofPath}, walktest.PackagesUnder(t, walktest.Dir(t, "pkg/apps"))...)
+	for _, path := range paths {
 		for _, problem := range importProblems(path, listing, requires) {
 			t.Error(problem)
 		}
@@ -149,7 +151,9 @@ func TestImportRule(t *testing.T) {
 }
 
 // importProblems reports every production import of one application package
-// that stands above the roof or reaches a sibling its entry does not require.
+// (or the pkg/apps table root itself) that stands above the roof, reaches a
+// sibling its entry does not require, or imports raw TLS or HTTP/3 outside
+// scionrpc.
 func importProblems(path string, listing map[string]*walktest.Package,
 	requires map[string][]string) []string {
 
@@ -160,17 +164,25 @@ func importProblems(path string, listing map[string]*walktest.Package,
 	app := appOf(path)
 	var problems []string
 	for _, imp := range p.Imports {
-		if aboveRoof(imp) {
+		if aboveRoof(path, imp) {
 			problems = append(problems, path+" imports "+imp+" in "+
 				"production: an application package imports the core and "+
 				"the libraries, never anything above the roof")
 			continue
 		}
-		if sibling := appOf(imp); sibling != "" && sibling != app &&
-			!slices.Contains(requires[app], sibling) {
+		if path != roofPath {
+			if sibling := appOf(imp); sibling != "" && sibling != app &&
+				!slices.Contains(requires[app], sibling) {
+				problems = append(problems, path+" imports "+imp+" in "+
+					"production: an application imports a sibling only when its "+
+					"entry requires it")
+			}
+		}
+		if !strings.HasSuffix(path, "test") &&
+			(imp == "crypto/tls" || imp == "github.com/quic-go/quic-go/http3") {
 			problems = append(problems, path+" imports "+imp+" in "+
-				"production: an application imports a sibling only when its "+
-				"entry requires it")
+				"production: an application speaks TLS and HTTP/3 only "+
+				"through pkg/libs/scionrpc")
 		}
 	}
 	return problems
@@ -187,9 +199,9 @@ func appOf(imp string) string {
 	return name
 }
 
-// aboveRoof reports whether an import path stands above the roof.
-func aboveRoof(imp string) bool {
-	if imp == roofPath {
+// aboveRoof reports whether an import path stands above the roof for pkg.
+func aboveRoof(pkg, imp string) bool {
+	if pkg != roofPath && imp == roofPath {
 		return true
 	}
 	return strings.HasPrefix(imp, moduleRoot+"/internal/") ||
@@ -220,6 +232,16 @@ func TestImportRuleFixtures(t *testing.T) {
 		roofPath + "/voting": {Imports: []string{
 			roofPath + "/coordination",
 		}},
+		roofPath + "/portal": {Imports: []string{
+			"crypto/tls",
+		}},
+		roofPath + "/ping": {Imports: []string{
+			"github.com/quic-go/quic-go/http3",
+		}},
+		roofPath: {Imports: []string{
+			"crypto/tls",
+			roofPath + "/wireguard",
+		}},
 		roofPath + "/coordination": {Imports: []string{
 			roofPath + "/wireguard",
 			roofPath + "/wireguard/impl/bbolt",
@@ -232,6 +254,9 @@ func TestImportRuleFixtures(t *testing.T) {
 		{roofPath + "/wireguard", roofPath},
 		{roofPath + "/egress", moduleRoot + "/internal/services"},
 		{roofPath + "/voting", roofPath + "/coordination"},
+		{roofPath + "/portal", "crypto/tls"},
+		{roofPath + "/ping", "github.com/quic-go/quic-go/http3"},
+		{roofPath, "crypto/tls"},
 	}
 	for _, w := range want {
 		problems := importProblems(w.path, listing, requires)

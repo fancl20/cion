@@ -132,8 +132,9 @@ func walkModule(t *testing.T, mod string, listing map[string]*walktest.Package) 
 }
 
 // TestImportRule asserts that implementation packages are imported by the
-// node's composition root and the tests alone — composition-root
-// exclusivity as a mechanical fact.
+// node's composition root and the tests alone — composition-root exclusivity
+// as a mechanical fact — and that no non-test module package imports raw TLS
+// or HTTP/3 in production.
 func TestImportRule(t *testing.T) {
 	roof := walktest.Dir(t, "pkg/modules")
 	listing := walktest.Graph(t)
@@ -148,6 +149,31 @@ func TestImportRule(t *testing.T) {
 			}
 		}
 	}
+	for _, path := range walktest.PackagesUnder(t, roof) {
+		for _, p := range transportImportProblems(path, listing) {
+			t.Error(p)
+		}
+	}
+}
+
+// transportImportProblems reports production imports of raw TLS or HTTP/3 in a
+// non-test module package; SCION channels go through pkg/libs/scionrpc.
+func transportImportProblems(path string, listing map[string]*walktest.Package) []string {
+	if strings.HasSuffix(path, "test") {
+		return nil
+	}
+	p := listing[path]
+	if p == nil {
+		return []string{path + " is not in the module's package graph"}
+	}
+	var problems []string
+	for _, imp := range p.Imports {
+		if imp == "crypto/tls" || imp == "github.com/quic-go/quic-go/http3" {
+			problems = append(problems, path+" imports "+imp+" in production: "+
+				"a module package speaks TLS and HTTP/3 only through pkg/libs/scionrpc")
+		}
+	}
+	return problems
 }
 
 // importProblems reports every production importer of one implementation
@@ -286,6 +312,18 @@ func TestImportRuleFixtures(t *testing.T) {
 
 		t.Errorf("problems = %v, want exactly the control plane's import "+
 			"flagged", problems)
+	}
+	transportListing := map[string]*walktest.Package{
+		impl: {Imports: []string{"crypto/tls", "github.com/quic-go/quic-go/http3"}},
+		"github.com/fancl20/cion/pkg/modules/m/impl/mtest": {
+			Imports: []string{"crypto/tls", "github.com/quic-go/quic-go/http3"},
+		},
+	}
+	if got := transportImportProblems(impl, transportListing); len(got) != 2 {
+		t.Errorf("transportImportProblems(%s) = %v, want 2 forbidden imports", impl, got)
+	}
+	if got := transportImportProblems("github.com/fancl20/cion/pkg/modules/m/impl/mtest", transportListing); len(got) != 0 {
+		t.Errorf("transportImportProblems(mtest) = %v, want none", got)
 	}
 }
 

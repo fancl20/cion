@@ -88,9 +88,9 @@ func TestSCIONClientRedialsOnceChained(t *testing.T) {
 	})
 	go func() {
 		served <- ServeHTTP3(t.Context(), endpoint,
-			peeria.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(peeria.AuthenticatedIA(r.Context()).String()))
-			})),
+			}),
 			countingTLS(EndpointTLS(EndpointTLSConfig{Credentials: serverCreds, Key: f.engine.Key}), &dials))
 	}()
 
@@ -106,7 +106,7 @@ func TestSCIONClientRedialsOnceChained(t *testing.T) {
 		Lease:       provider.Lease,
 	}, qclt, true)
 	server := &scion.Addr{IA: nodeIATest, Addr: netip.AddrPortFrom(core.ControlIP, endpoint.LocalPort())}
-	identity := func() string {
+	request := func() (int, string) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+PeerAuthority(server), nil)
 		if err != nil {
@@ -121,16 +121,16 @@ func TestSCIONClientRedialsOnceChained(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(body)
+		return resp.StatusCode, string(body)
 	}
 
-	if got := identity(); got != addr.IA(0).String() {
-		t.Fatalf("the peer authenticated %s before the node held a chain, want none", got)
+	if code, _ := request(); code != http.StatusForbidden {
+		t.Fatalf("status before the node held a chain = %d, want %d", code, http.StatusForbidden)
 	}
 	creds.enrolled.Store(true)
 	serverCreds.pinned.Store(true)
-	if got := identity(); got != iaLineC.String() {
-		t.Errorf("the peer authenticated %s once the node held a chain, want %s", got, iaLineC)
+	if code, got := request(); code != http.StatusOK || got != iaLineC.String() {
+		t.Errorf("once the node held a chain: status = %d, body = %q, want 200 and %s", code, got, iaLineC)
 	}
 	if got := dials.Load(); got != 2 {
 		t.Errorf("dials = %d, want 2: the chained request dialed anew", got)
@@ -239,12 +239,12 @@ func (forgedCredentials) Beside(context.Context, []*x509.Certificate) ([]*x509.C
 	return nil, nil
 }
 
-// TestEndpointServesNoIdentityItDidNotVerify checks the endpoint's side of
-// the bootstrap window: a connection it accepted before it pinned a TRC
-// carries a client chain it never verified — here an impostor's in the
-// peer's name — and serves no identity, before the pin and after it. The
-// impostor's next handshake fails, and an enrolled client's serves its
-// identity.
+// TestEndpointServesNoIdentityItDidNotVerify checks an endpoint that starts
+// without a pinned TRC: a connection accepted inside the bootstrap window
+// reaches only the unpinned mux with no verified identity, and once the
+// endpoint pins its TRC that pre-pin connection is retired at its next
+// request so the impostor's retry fails the handshake, while an enrolled
+// client reaches the verified mux with its ISD-AS.
 func TestEndpointServesNoIdentityItDidNotVerify(t *testing.T) {
 	f := newMTLSFixture(t)
 	extA, extB := freeUDPAddr(t), freeUDPAddr(t)
@@ -253,12 +253,30 @@ func TestEndpointServesNoIdentityItDidNotVerify(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	// The endpoint answers each request with the ISD-AS it authenticated.
 	serverCreds := &unpinnedCredentials{Credentials: f.engine}
-	server := serveNative(t, core,
-		peeria.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(peeria.AuthenticatedIA(r.Context()).String()))
-		})), EndpointTLS(EndpointTLSConfig{Credentials: serverCreds, Key: f.engine.Key}))
+	endpoint := core.newConn(t, 0)
+	served := make(chan error, 1)
+	t.Cleanup(func() {
+		select {
+		case err := <-served:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("ServeEndpoint returned (%v), want the closed socket's error", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the endpoint did not stop with the test's context")
+		}
+	})
+	go func() {
+		served <- ServeEndpoint(t.Context(), endpoint, Endpoint{
+			Verified: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("verified:" + peeria.AuthenticatedIA(r.Context()).String()))
+			}),
+			Unpinned: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("unpinned:" + peeria.AuthenticatedIA(r.Context()).String()))
+			}),
+		}, EndpointTLS(EndpointTLSConfig{Credentials: serverCreds, Key: f.engine.Key}))
+	}()
+	server := &scion.Addr{IA: nodeIATest, Addr: netip.AddrPortFrom(core.ControlIP, endpoint.LocalPort())}
 
 	conn := peer.newConn(t, 0)
 	qclt := &quic.Transport{Conn: conn}
@@ -293,21 +311,17 @@ func TestEndpointServesNoIdentityItDidNotVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	impostor := client(forgedCredentials{Credentials: f.peer, chain: forged}, key)
-	none := addr.IA(0).String()
-	if got, err := identity(impostor); err != nil || got != none {
-		t.Fatalf("the unpinned endpoint served (%s, %v) to the impostor, want no identity", got, err)
+	wantUnpinned := "unpinned:" + addr.IA(0).String()
+	if got, err := identity(impostor); err != nil || got != wantUnpinned {
+		t.Fatalf("the unpinned endpoint served (%s, %v) to the impostor, want %q", got, err, wantUnpinned)
 	}
 	serverCreds.pinned.Store(true)
-	if got, err := identity(impostor); err != nil || got != none {
-		t.Errorf("the pinned endpoint served (%s, %v) over the connection it accepted unpinned, "+
-			"want no identity", got, err)
-	}
-	impostor.CloseIdleConnections()
 	if got, err := identity(impostor); err == nil {
-		t.Errorf("the pinned endpoint took the impostor's chain, serving %s", got)
+		t.Errorf("the pinned endpoint kept serving the pre-pin impostor connection: %s", got)
 	}
-	if got, err := identity(client(f.peer, f.peer.Key)); err != nil || got != iaLineC.String() {
-		t.Errorf("the pinned endpoint served (%s, %v) to the enrolled peer, want %s", got, err, iaLineC)
+	wantVerified := "verified:" + iaLineC.String()
+	if got, err := identity(client(f.peer, f.peer.Key)); err != nil || got != wantVerified {
+		t.Errorf("the pinned endpoint served (%s, %v) to the enrolled peer, want %q", got, err, wantVerified)
 	}
 }
 
