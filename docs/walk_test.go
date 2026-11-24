@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/fancl20/cion/internal/walktest"
@@ -688,6 +689,20 @@ func checkGraphIntegrity(adrs map[string]*adrInfo, changes map[string]*changeInf
 func checkAllLinks(t *testing.T, root string, adrs map[string]*adrInfo) []string {
 	t.Helper()
 	var problems []string
+	anchorsCache := make(map[string]map[string]bool)
+	anchorsFor := func(mdPath string) map[string]bool {
+		if m, ok := anchorsCache[mdPath]; ok {
+			return m
+		}
+		mdLines, ok := readLines(t, mdPath)
+		if !ok {
+			anchorsCache[mdPath] = nil
+			return nil
+		}
+		m := markdownAnchors(mdLines)
+		anchorsCache[mdPath] = m
+		return m
+	}
 	err := filepath.WalkDir(root, func(fpath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -723,10 +738,17 @@ func checkAllLinks(t *testing.T, root string, adrs map[string]*adrInfo) []string
 		lines, _ := readLines(t, fpath)
 		for _, link := range extractDocLinks(lines) {
 			rawTarget := link.text
-			if strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") || strings.HasPrefix(rawTarget, "mailto:") || strings.HasPrefix(rawTarget, "#") {
+			if strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") || strings.HasPrefix(rawTarget, "mailto:") {
 				continue
 			}
-			targetPath, _, _ := strings.Cut(rawTarget, "#")
+			if strings.HasPrefix(rawTarget, "#") {
+				frag := rawTarget[1:]
+				if frag == "" || !anchorsFor(fpath)[frag] {
+					problems = append(problems, fmt.Sprintf("%s:%d: broken anchor link %s", rel, link.lineNo, rawTarget))
+				}
+				continue
+			}
+			targetPath, frag, hasFrag := strings.Cut(rawTarget, "#")
 			if targetPath == "" {
 				continue
 			}
@@ -741,8 +763,13 @@ func checkAllLinks(t *testing.T, root string, adrs map[string]*adrInfo) []string
 			targetsAppendOnlyBridge := strings.HasPrefix(targetPath, "/docs/01-adrs/") || strings.HasPrefix(targetPath, "/docs/03-changes/") || trimmed == "/docs/01-adrs" || trimmed == "/docs/03-changes"
 			if mustResolveAll || targetsAppendOnlyBridge {
 				fullTarget := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(trimmed, "/")))
-				if _, statErr := os.Stat(fullTarget); statErr != nil {
+				st, statErr := os.Stat(fullTarget)
+				if statErr != nil {
 					problems = append(problems, fmt.Sprintf("%s:%d: broken link %s", rel, link.lineNo, rawTarget))
+				} else if hasFrag {
+					if st.IsDir() || !strings.HasSuffix(trimmed, ".md") || frag == "" || !anchorsFor(fullTarget)[frag] {
+						problems = append(problems, fmt.Sprintf("%s:%d: broken anchor link %s", rel, link.lineNo, rawTarget))
+					}
 				}
 			}
 		}
@@ -752,6 +779,101 @@ func checkAllLinks(t *testing.T, root string, adrs map[string]*adrInfo) []string
 		t.Fatal(err)
 	}
 	return problems
+}
+
+func markdownAnchors(lines []string) map[string]bool {
+	anchors := make(map[string]bool)
+	counts := make(map[string]int)
+	var fence fenceState
+	for _, l := range lines {
+		if fence.step(l) {
+			continue
+		}
+		s := l
+		for range 3 {
+			if after, ok := strings.CutPrefix(s, " "); ok {
+				s = after
+			}
+		}
+		hashes := 0
+		for hashes < len(s) && s[hashes] == '#' {
+			hashes++
+		}
+		if hashes == 0 || hashes > 6 || (hashes < len(s) && s[hashes] != ' ' && s[hashes] != '\t') {
+			continue
+		}
+		title := strings.TrimSpace(s[hashes:])
+		if trimmedHash := strings.TrimRight(title, "#"); len(trimmedHash) < len(title) {
+			if trimmedHash == "" || trimmedHash[len(trimmedHash)-1] == ' ' || trimmedHash[len(trimmedHash)-1] == '\t' {
+				title = strings.TrimSpace(trimmedHash)
+			}
+		}
+		title = stripInlineLinkSyntax(title)
+		var b strings.Builder
+		for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+			switch {
+			case unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || r == '-' || r == '_':
+				b.WriteRune(r)
+			case unicode.IsSpace(r):
+				b.WriteByte('-')
+			}
+		}
+		slug := b.String()
+		if slug == "" {
+			continue
+		}
+		n := counts[slug]
+		counts[slug] = n + 1
+		if n == 0 {
+			anchors[slug] = true
+		} else {
+			anchors[fmt.Sprintf("%s-%d", slug, n)] = true
+		}
+	}
+	return anchors
+}
+
+func stripInlineLinkSyntax(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				b.WriteByte(s[i+1])
+				i += 2
+				continue
+			}
+			i++
+		case '`':
+			ticks := 1
+			for i+ticks < len(s) && s[i+ticks] == '`' {
+				ticks++
+			}
+			delim := s[i : i+ticks]
+			if end := strings.Index(s[i+ticks:], delim); end >= 0 {
+				b.WriteString(s[i+ticks : i+ticks+end])
+				i += ticks + end + ticks
+				continue
+			}
+			b.WriteString(delim)
+			i += ticks
+		case '[':
+			labelEnd := findClosingBracket(s, i+1)
+			if labelEnd >= i+1 && labelEnd+1 < len(s) && s[labelEnd+1] == '(' {
+				if _, nextIdx, ok := parseLinkDestination(s, labelEnd+2); ok {
+					b.WriteString(stripInlineLinkSyntax(s[i+1 : labelEnd]))
+					i = nextIdx
+					continue
+				}
+			}
+			b.WriteByte(s[i])
+			i++
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
 }
 
 func checkCodeAndProtoComments(t *testing.T, root string) []string {
@@ -1633,6 +1755,28 @@ func TestWalkFixtures(t *testing.T) {
 			name:  "subdirectory README index fails",
 			files: with(map[string]string{"docs/01-adrs/README.md": "# Index\n"}),
 			want:  "README.md index files forbidden",
+		},
+		{
+			name:  "broken cross-file Markdown anchor fails",
+			files: with(map[string]string{"AGENTS.md": "# Agents\n\nSee [missing](/docs/02-specs/governance.md#no-such-section).\n"}),
+			want:  "broken anchor link /docs/02-specs/governance.md#no-such-section",
+		},
+		{
+			name:  "broken same-document Markdown anchor fails",
+			files: with(map[string]string{"AGENTS.md": "# Agents\n\nSee [missing](#no-such-section).\n"}),
+			want:  "broken anchor link #no-such-section",
+		},
+		{
+			name:  "broken same-document Markdown anchor in Change fails",
+			files: with(map[string]string{"docs/03-changes/0000-boot.md": base()["docs/03-changes/0000-boot.md"] + "\nSee [missing](#no-such-section).\n"}),
+			want:  "broken anchor link #no-such-section",
+		},
+		{
+			name: "headings with code spans and titled links slugify accurately",
+			files: with(map[string]string{
+				"AGENTS.md": "# Agents\n\n## Call `fn[T](x)`\n\n## See [spec](/docs/02-specs/governance.md \"draft (v1)\")\n\nJump to [fn](#call-fntx) and [spec](#see-spec).\n",
+			}),
+			want: "",
 		},
 	}
 

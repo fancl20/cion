@@ -294,9 +294,10 @@ and five non-empty MADR H2 sections in order:
 Active (`proposed` or `accepted`) ADRs MUST NOT reference Layer 3 source or test
 paths, `/proto/` paths, filenames, test identifiers, or CLI flags, MUST NOT
 reference or link to `/docs/03-changes/`, and SHOULD NOT duplicate concrete
-tunable parameters or internal heuristics. Once `accepted`, an ADR's `Status:` MAY transition only to `superseded by ...` or `retired`; once
-`rejected`, `superseded by ...`, or `retired`, an ADR's `Status:` MUST NOT
-change. Aside from those permitted `Status:` transitions on `accepted` ADRs,
+tunable parameters or internal heuristics. Once `accepted`, an ADR's `Status:`
+MAY transition only to `superseded by ...` or `retired`; once `rejected`,
+`superseded by ...`, or `retired`, an ADR's `Status:` MUST NOT change. Aside
+from those permitted `Status:` transitions on `accepted` ADRs,
 factual/broken-link corrections, or mechanical structural migrations when a
 governance update changes this schema, terminal (`accepted`, `rejected`,
 `superseded`, or `retired`) ADRs MUST NOT be modified.
@@ -365,6 +366,72 @@ governance update changes this schema.
     record to `Status: implemented` or `Status: rejected` (at most one such
     Change per commit) MUST end its summary with `(change NNNN)`, and all other
     commits MUST NOT carry a `(change NNNN)` suffix.
+
+## Continuous review and convergence
+
+*   **Cold-start isolation and blast-radius scope:** Before landing on mainline,
+    every repository commit — except commits confined to purely mechanical
+    maintenance (formatting, symbol/file renames without behavioral changes,
+    dependency patch or minor updates to already-accepted dependencies, or
+    mechanical typo/broken-link fixes) — MUST undergo review in an independent
+    context supplied solely with the repository working tree and version-control
+    diff/history on disk, without any authoring-session context, summaries, or
+    reasoning transcripts. Per-commit review MUST derive its read set from the
+    repository diff and [root `AGENTS.md`](/AGENTS.md) rather than an
+    author-curated file list, inspecting the modified artifacts — together with
+    direct callers, dependents, or paired specifications when a seam changes,
+    and existing `accepted` or `rejected` ADRs sharing `Specs:` when
+    `/docs/01-adrs/` or Layer 2 changes — against the routed `/docs/00-intent/`
+    and Layer 2 targets; once applicable automated checks pass, per-commit
+    review MAY omit untouched subsystems, unrelated domain specifications and
+    historical records, and compliance-test harnesses unaffected by the
+    transition (reserving whole-repository sweeps for periodic audits).
+*   **Four falsification tests:** Within the evaluated scope, cold-start review
+    MUST evaluate the transition across four criteria:
+    1.  **Conformance (vertical fidelity):** The transition as a whole and every
+        added or modified artifact MUST satisfy all applicable obligations in
+        Layer 2 (`/docs/02-specs/` and non-vendored `/proto/` schemas) and
+        upstream commitments in `/docs/00-intent/`.
+    2.  **Consistency (horizontal coherence):** Enacted state (governed living
+        state, `accepted` ADRs, derived entrypoints, and any `implemented`
+        Change record created or transitioned in the commit) MUST hold no
+        contradiction across co-existing files or clauses within a file; every
+        added or modified `proposed` or `rejected` record MUST remain internally
+        coherent, and `proposed` Changes MUST remain consistent with settled
+        `/docs/00-intent/`, Layer 2, and `accepted` ADRs.
+    3.  **Sufficiency (closure):** Required ADR, Change, and automated
+        compliance-test artifacts (per the trigger and auditing sections of this
+        specification) MUST accompany their corresponding edits, boundary
+        predicates MUST cover their declared state space, and Layer 3 behavioral
+        changes SHOULD carry deterministic tests that fail when the claimed
+        behavior is mutated.
+    4.  **Necessity (ablation):** Clauses, checks, tests, or comments SHOULD be
+        omitted whenever removing them weakens no canonical commitment at its
+        rightful layer, opens no unvalidated boundary precondition, stops
+        catching no distinct failure class, and drops no locally non-derivable
+        fact.
+*   **Finding disposition and convergence:** Every concrete finding emitted by a
+    cold-start pass MUST be resolved prior to landing under one of four closed
+    dispositions:
+    1.  **Factually refuted:** The finding is contradicted by actual
+        working-tree or version-control state on disk (citing the refuting path,
+        line range, or repository evidence, with no repository edit).
+    2.  **Justified local `SHOULD` / `SHOULD NOT` departure:** A local default
+        departure is deliberately retained as-is with weighed justification (no
+        repository edit; if explanatory context needs to be recorded on disk,
+        apply Disposition 4).
+    3.  **Out-of-scope pre-existing defect:** A violation resides solely in
+        untouched files outside the transition's scope; valid Layer 2 predicates
+        MUST be preserved rather than weakened, and the defect MUST be reported
+        or tracked explicitly (no repository edit).
+    4.  **In-scope edit:** Any remaining finding MUST halt landing for principal
+        alignment when it exposes a boundary or modality trade-off, and all
+        in-scope edits (including post-escalation edits) MUST be applied prior
+        to landing.
+    Whenever repository files are modified under Disposition 4, automated checks
+    and cold-start review MUST re-run over the updated transition's blast
+    radius; review converges on a pass requiring zero Disposition 4 edits (all
+    findings, if any, fall solely under Dispositions 1–3).
 
 ## Automated compliance auditing
 
