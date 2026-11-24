@@ -585,3 +585,116 @@ func TestFetchTRCNewest(t *testing.T) {
 		t.Errorf("the predecessor did not pin along the way (%v)", err)
 	}
 }
+
+// forgedBase returns f's genesis TRC renumbered as the next base generation,
+// B2-S2, and signed again with f's keys: a base TRC its own voting
+// certificates verify, as any base TRC's do.
+func forgedBase(t *testing.T, f *genesisFixture) cppki.SignedTRC {
+	t.Helper()
+	trc := f.trc.TRC
+	trc.ID.Base, trc.ID.Serial = 2, 2
+	signed, err := signTRC(trc, f.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
+// TestFetchTRCRefusesAnotherBase checks the anchor of a node whose ISD's base
+// is pinned: a base TRC no pinned TRC vouches for — a newer base generation,
+// or another payload under the pinned base's ID — pins nowhere, whether a
+// peer serves it to a notification, a successor cited by a notification
+// stands on it, or it answers the numbers-less ask; the founder's TRCs stay
+// pinned, its successor the newest.
+func TestFetchTRCRefusesAnotherBase(t *testing.T) {
+	ctx := context.Background()
+	_, base, successor, _ := newSuccessorFixture(t)
+	isd := base.TRC.ID.ISD
+	// The forger's own genesis, renumbered as the next base generation, and
+	// the successor its own sensitive vote completes over it.
+	forger := newCastFixture(t)
+	forgedGenesis := forger.founder.trc
+	forger.founder.trc = forgedBase(t, forger.founder)
+	forged := forger.founder.trc
+	_, _, forgedSuccessor := forger.successor(t)
+	server := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 30252}
+	notify := func(db trustdb.DB, id cppki.TRCID) error {
+		sender := &fakeRemote{byID: map[cppki.TRCID]cppki.SignedTRC{
+			forged.TRC.ID: forged, forgedSuccessor.TRC.ID: forgedSuccessor,
+		}}
+		provider := &NetworkProvider{DB: db, Peer: func(net.Addr) Fetcher { return sender }}
+		return provider.NotifyTRC(ctx, id, Server(server))
+	}
+	pull := func(db trustdb.DB, newest cppki.SignedTRC) error {
+		_, err := pullNewestTRC(ctx, db, &fakeRemote{trc: newest}, isd)
+		return err
+	}
+
+	for name, fetch := range map[string]func(trustdb.DB) error{
+		"newer base notified": func(db trustdb.DB) error {
+			return notify(db, forged.TRC.ID)
+		},
+		"successor of a newer base notified": func(db trustdb.DB) error {
+			return notify(db, forgedSuccessor.TRC.ID)
+		},
+		"newer base as the newest": func(db trustdb.DB) error {
+			return pull(db, forged)
+		},
+		"another payload under the pinned base's ID": func(db trustdb.DB) error {
+			return pull(db, forgedGenesis)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newTestDB(t)
+			for _, trc := range []cppki.SignedTRC{base, successor} {
+				if _, err := db.InsertTRC(ctx, trc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fetch(db); err == nil {
+				t.Error("the fetch succeeded, want refusal")
+			}
+			for _, trc := range []cppki.SignedTRC{base, successor} {
+				if pinned, err := db.SignedTRC(ctx, trc.TRC.ID); err != nil ||
+					!bytes.Equal(pinned.Raw, trc.Raw) {
+					t.Errorf("the founder's %v no longer pinned (%v)", trc.TRC.ID, err)
+				}
+			}
+			for _, id := range []cppki.TRCID{forged.TRC.ID, forgedSuccessor.TRC.ID} {
+				if pinned, err := db.SignedTRC(ctx, id); err != nil || !pinned.IsZero() {
+					t.Errorf("the forged %v pinned (%v)", id, err)
+				}
+			}
+			if newest, err := db.SignedTRC(ctx, NewestTRCID(isd)); err != nil ||
+				newest.TRC.ID != successor.TRC.ID {
+				t.Errorf("newest pinned TRC = %v (%v), want the founder's %v",
+					newest.TRC.ID, err, successor.TRC.ID)
+			}
+		})
+	}
+}
+
+// TestFetchTRCRefusesAPartlySignedFirstBase checks the first pin of an ISD: a
+// base TRC one of its own voting certificates did not sign pins nowhere, the
+// ISD left with nothing pinned.
+func TestFetchTRCRefusesAPartlySignedFirstBase(t *testing.T) {
+	ctx := context.Background()
+	f := newGenesisFixture(t)
+	sensitiveCert, err := signerCert(f.trc.TRC, cppki.Sensitive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned, err := signTRCPayload(f.trc.TRC,
+		[]*x509.Certificate{sensitiveCert}, []crypto.Signer{f.keys.Sensitive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := newTestDB(t)
+	isd := f.trc.TRC.ID.ISD
+	if _, err := pullNewestTRC(ctx, db, &fakeRemote{trc: unsigned}, isd); err == nil {
+		t.Error("the base its regular voting certificate did not sign pinned, want refusal")
+	}
+	if newest, err := db.SignedTRC(ctx, NewestTRCID(isd)); err != nil || !newest.IsZero() {
+		t.Errorf("newest pinned TRC = %v (%v), want none", newest.TRC.ID, err)
+	}
+}

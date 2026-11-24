@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -84,10 +85,10 @@ func (p *NetworkProvider) StoreChain(ctx context.Context, chain []*x509.Certific
 
 // GetSignedTRC returns the TRC with the given ID, fetching and validating it
 // from the network if it is not in the DB. A base TRC is verified with its
-// own voting certificates; an update is verified against its pinned
-// predecessor — fetched first when it is missing, so a node holding only the
-// base can chain its way to any successor. The numbers-less ID asks the
-// ISD's newest TRC.
+// own voting certificates, and pinned only as the first TRC of its ISD; an
+// update is verified against its pinned predecessor — fetched first when it
+// is missing, so a node holding only the base can chain its way to any
+// successor. The numbers-less ID asks the ISD's newest TRC.
 func (p *NetworkProvider) GetSignedTRC(
 	ctx context.Context,
 	id cppki.TRCID,
@@ -381,9 +382,9 @@ func pullNewestTRC(
 	return verifyAndPinTRC(ctx, db, fetcher, trc)
 }
 
-// verifyAndPinTRC verifies the TRC — a base TRC with its own voting
-// certificates, an update by verifySuccessor against the resolved
-// predecessor — and pins it in the DB. The posture is fail-closed: a TRC no
+// verifyAndPinTRC verifies the TRC — a base TRC by pinBase, an update by
+// verifySuccessor against the resolved predecessor — and pins it in the DB.
+// The posture is fail-closed: once a TRC of the ISD is pinned, a TRC no
 // pinned predecessor vouches for never enters the database.
 func verifyAndPinTRC(
 	ctx context.Context,
@@ -393,18 +394,47 @@ func verifyAndPinTRC(
 ) (cppki.SignedTRC, error) {
 
 	if trc.TRC.ID.IsBase() {
-		if err := trc.Verify(nil); err != nil {
-			return cppki.SignedTRC{}, serrors.Wrap("verifying fetched TRC", err, "id", trc.TRC.ID)
-		}
-	} else {
-		pred, err := fetchTRC(ctx, db, fetcher, predecessorID(trc.TRC.ID))
+		return pinBase(ctx, db, trc)
+	}
+	pred, err := fetchTRC(ctx, db, fetcher, predecessorID(trc.TRC.ID))
+	if err != nil {
+		return cppki.SignedTRC{}, err
+	}
+	if err := verifySuccessor(trc, pred); err != nil {
+		return cppki.SignedTRC{}, serrors.Wrap("verifying fetched TRC against its predecessor",
+			err, "id", trc.TRC.ID, "predecessor", pred.TRC.ID)
+	}
+	if _, err := db.InsertTRC(ctx, trc); err != nil {
+		return cppki.SignedTRC{}, fmt.Errorf("caching fetched TRC: %w", err)
+	}
+	return trc, nil
+}
+
+// pinBase pins a fetched base TRC, which its own voting certificates alone
+// verify, only as the first TRC of its ISD — the bootstrap anchor. Once the
+// ISD holds a pinned TRC, no base TRC verifies against the pinned chain: the
+// one pinned under the same ID with the same payload answers in its place,
+// and any other — a newer base generation among them — is refused.
+func pinBase(ctx context.Context, db trustdb.DB, trc cppki.SignedTRC) (cppki.SignedTRC, error) {
+	id := trc.TRC.ID
+	newest, err := db.SignedTRC(ctx, NewestTRCID(id.ISD))
+	if err != nil {
+		return cppki.SignedTRC{}, err
+	}
+	if !newest.IsZero() {
+		pinned, err := db.SignedTRC(ctx, id)
 		if err != nil {
 			return cppki.SignedTRC{}, err
 		}
-		if err := verifySuccessor(trc, pred); err != nil {
-			return cppki.SignedTRC{}, serrors.Wrap("verifying fetched TRC against its predecessor",
-				err, "id", trc.TRC.ID, "predecessor", pred.TRC.ID)
+		if pinned.IsZero() || !bytes.Equal(pinned.TRC.Raw, trc.TRC.Raw) {
+			return cppki.SignedTRC{}, serrors.New(
+				"fetched base TRC does not verify against the pinned TRC chain",
+				"id", id, "newest_pinned", newest.TRC.ID)
 		}
+		return pinned, nil
+	}
+	if err := trc.Verify(nil); err != nil {
+		return cppki.SignedTRC{}, serrors.Wrap("verifying fetched TRC", err, "id", id)
 	}
 	if _, err := db.InsertTRC(ctx, trc); err != nil {
 		return cppki.SignedTRC{}, fmt.Errorf("caching fetched TRC: %w", err)
