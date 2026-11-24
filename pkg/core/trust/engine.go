@@ -165,8 +165,9 @@ func (e *Engine) Verify(
 // mismatch named. The signed bytes of a beacon's AS entry claim the entry's
 // own ISD-AS; this form reads the claim back to the signer and refuses the
 // difference. Missing material is asked of server — the message's sender,
-// which holds what verifies it — and, with a nil server, of the provider's
-// own source.
+// which holds what verifies it — before the provider's own source once the
+// node has pinned its ISD's TRC, and of the provider's own source alone
+// before that or with a nil server.
 func (e *Engine) VerifyBound(
 	ctx context.Context,
 	ia addr.IA,

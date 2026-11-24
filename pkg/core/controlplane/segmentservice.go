@@ -57,9 +57,10 @@ func (s *SegmentService) Beacon(
 }
 
 // SegmentsRegistration receives down segments registered by a non-core
-// (Sections 3.1.3 and 3.3); the receiving core verifies each registered
-// segment as on beacon reception, asking the registrant for the trust
-// material it lacks.
+// (Sections 3.1.3 and 3.3); the receiving core, once it has pinned the TRC,
+// verifies each registered segment as on beacon reception, asking the
+// registrant for the trust material it lacks, and before its pin refuses
+// every registration unverified.
 func (s *SegmentService) SegmentsRegistration(
 	ctx context.Context,
 	req *connect.Request[cppb.SegmentsRegistrationRequest],

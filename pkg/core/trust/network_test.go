@@ -164,17 +164,66 @@ func TestGetChainsVerifiesStoredChains(t *testing.T) {
 	}
 }
 
-// TestNetworkProviderAsksTheServer checks the Server option: with a server
-// named, a miss goes first to the fetcher Peer returns for that server — the
+// TestNetworkProviderAnchorsAtTheRemote checks the node's first pin: while the
+// ISD has nothing pinned, the TRC a notification or a chain lookup needs
+// comes from the Remote alone, whatever server a Server option names, so the
+// base the server mints never becomes the anchor.
+func TestNetworkProviderAnchorsAtTheRemote(t *testing.T) {
+	ctx := context.Background()
+	remote := newFakeRemote(t)
+	minted := newGenesisFixture(t).trc
+	server := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 30252}
+	for name, ask := range map[string]func(*NetworkProvider) error{
+		"notification": func(p *NetworkProvider) error {
+			return p.NotifyTRC(ctx, remote.trc.TRC.ID, Server(server))
+		},
+		"chain lookup": func(p *NetworkProvider) error {
+			_, err := p.GetChains(ctx, trustdb.ChainQuery{IA: nodeIA}, Server(server))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sender := &fakeRemote{trc: minted}
+			db := newTestDB(t)
+			provider := &NetworkProvider{DB: db, Remote: remote,
+				Peer: func(net.Addr) Fetcher { return sender }}
+			if err := ask(provider); err != nil {
+				t.Fatal(err)
+			}
+			if sender.trcFetches != 0 || sender.chainFetches != 0 {
+				t.Errorf("a lookup begun before the pin asked the server for %d TRCs and %d chains, want none",
+					sender.trcFetches, sender.chainFetches)
+			}
+			if pinned, err := db.SignedTRC(ctx, NewestTRCID(nodeIA.ISD())); err != nil ||
+				!bytes.Equal(pinned.Raw, remote.trc.Raw) {
+
+				t.Errorf("pinned %v (%v), want the remote's base", pinned.TRC.ID, err)
+			}
+		})
+	}
+}
+
+// TestNetworkProviderAsksTheServer checks the Server option once the ISD is
+// pinned: a miss goes first to the fetcher Peer returns for that server — the
 // TRC and the chain alike, each verified and cached — and the Remote is not
 // asked; a chain the server returns that no pinned TRC anchors is refused,
 // never cached; a server that cannot answer leaves the miss to the Remote;
 // without a server, the Remote answers.
 func TestNetworkProviderAsksTheServer(t *testing.T) {
 	ctx := context.Background()
-	remote := newFakeRemote(t)
-	sender := &fakeRemote{trc: remote.trc, issuer: remote.issuer}
+	f := newCastFixture(t)
+	base, _, successor := f.successor(t)
+	issuer, err := NewIssuer(coreIA, f.founder.keys.IssuerKeys, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &fakeRemote{trc: base, issuer: issuer}
+	sender := &fakeRemote{trc: base, issuer: issuer,
+		byID: map[cppki.TRCID]cppki.SignedTRC{successor.TRC.ID: successor}}
 	db := newTestDB(t)
+	if _, err := db.InsertTRC(ctx, base); err != nil {
+		t.Fatal(err)
+	}
 	server := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 30252}
 	var asked []net.Addr
 	provider := &NetworkProvider{DB: db, Remote: remote, Peer: func(s net.Addr) Fetcher {
@@ -182,7 +231,7 @@ func TestNetworkProviderAsksTheServer(t *testing.T) {
 		return sender
 	}}
 
-	if _, err := provider.GetSignedTRC(ctx, remote.trc.TRC.ID, Server(server)); err != nil {
+	if _, err := provider.GetSignedTRC(ctx, successor.TRC.ID, Server(server)); err != nil {
 		t.Fatal(err)
 	}
 	if sender.trcFetches != 1 || remote.trcFetches != 0 {

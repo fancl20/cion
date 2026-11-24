@@ -373,7 +373,9 @@ func (b *Beaconer) HandleBeacon(
 // stores it in the path database (Sections 3.1.3 and 3.3). Missing trust
 // material is asked of server, the registrant's control service, before the
 // provider's own source: the registrant holds every chain its segment
-// references, whichever core issued them.
+// references, whichever core issued them. A node that has not pinned the
+// TRC refuses every registration before verifying it: it holds nothing that
+// verifies one, and no registrant prompts its trust fetches.
 func (b *Beaconer) HandleRegistration(
 	ctx context.Context,
 	pb *control_plane.PathSegment,
@@ -386,6 +388,13 @@ func (b *Beaconer) HandleRegistration(
 	}
 	if err := b.checkRegistered(pcb); err != nil {
 		return err
+	}
+	pinned, err := b.trcPinned()
+	if err != nil {
+		return err
+	}
+	if !pinned {
+		return serrors.New("registration before the TRC is pinned")
 	}
 	if err := b.verifySignatures(ctx, pcb, server); err != nil {
 		return err

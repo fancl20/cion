@@ -55,10 +55,13 @@ type NetworkProvider struct {
 	// Peer returns the fetcher that asks the server a Server option names:
 	// the sender of the message under verification, which holds the material
 	// that verifies it (control plane draft, Section 1.6). The provider asks
-	// the sender first and the Remote when the sender yields nothing: a node
-	// not yet enrolled cannot reach a sender's control service, whose channel
-	// admits enrolled peers alone, while the core's bootstrap channel serves
-	// it. Nil leaves the option unread.
+	// the sender first and the Remote when the sender yields nothing, once
+	// the ISD the material belongs to — the node's own, the only one the
+	// engine asks of it — holds a pinned TRC as the lookup starts. A lookup
+	// begun before that asks the Remote alone, for the chains it fetches
+	// after pinning too: the first TRC pinned is the node's anchor, which the
+	// bootstrap channel authenticates and a sender's channel, verifying no
+	// peer before the pin, cannot. Nil leaves the option unread.
 	Peer func(server net.Addr) Fetcher
 }
 
@@ -95,7 +98,11 @@ func (p *NetworkProvider) GetSignedTRC(
 	opts ...Option,
 ) (cppki.SignedTRC, error) {
 
-	return fetchTRC(ctx, p.DB, p.fetcher(collect(opts)), id)
+	fetcher, err := p.fetcher(ctx, collect(opts), id.ISD)
+	if err != nil {
+		return cppki.SignedTRC{}, err
+	}
+	return fetchTRC(ctx, p.DB, fetcher, id)
 }
 
 // GetChains returns the chains matching the query that verify against the
@@ -111,7 +118,10 @@ func (p *NetworkProvider) GetChains(
 ) ([][]*x509.Certificate, error) {
 
 	o := collect(opts)
-	fetcher := p.fetcher(o)
+	fetcher, err := p.fetcher(ctx, o, q.IA.ISD())
+	if err != nil {
+		return nil, err
+	}
 	stored, err := p.DB.Chains(ctx, q)
 	if err != nil {
 		return nil, err
@@ -146,23 +156,32 @@ func (p *NetworkProvider) GetChains(
 	return verified, nil
 }
 
-// fetcher returns where the options send a fetch: the Peer fetcher of the
-// server a Server option names, then the Remote; nil when neither applies.
-func (p *NetworkProvider) fetcher(o options) Fetcher {
+// fetcher returns where the options send a fetch of the ISD's material: the
+// Peer fetcher of the server a Server option names, then the Remote; nil
+// when neither applies. The Peer is left out when the ISD holds no pinned
+// TRC as the lookup starts, so the node's first pin comes from the Remote
+// alone.
+func (p *NetworkProvider) fetcher(ctx context.Context, o options, isd addr.ISD) (Fetcher, error) {
 	var sources inOrder
 	if o.server != nil && p.Peer != nil {
-		sources = append(sources, p.Peer(o.server))
+		newest, err := p.DB.SignedTRC(ctx, NewestTRCID(isd))
+		if err != nil {
+			return nil, err
+		}
+		if !newest.IsZero() {
+			sources = append(sources, p.Peer(o.server))
+		}
 	}
 	if p.Remote != nil {
 		sources = append(sources, p.Remote)
 	}
 	switch len(sources) {
 	case 0:
-		return nil
+		return nil, nil
 	case 1:
-		return sources[0]
+		return sources[0], nil
 	default:
-		return sources
+		return sources, nil
 	}
 }
 

@@ -2813,6 +2813,72 @@ func TestHandleRegistrationAsksTheRegistrant(t *testing.T) {
 	}
 }
 
+// dbRemote serves a database's trust material as the founder's channel
+// does, and renews nothing.
+type dbRemote struct {
+	nilRemote
+	db trustdb.DB
+}
+
+func (r dbRemote) TRC(ctx context.Context, id cppki.TRCID) (cppki.SignedTRC, error) {
+	return r.db.SignedTRC(ctx, id)
+}
+
+func (r dbRemote) Chains(ctx context.Context, q trustdb.ChainQuery) ([][]*x509.Certificate, error) {
+	return r.db.Chains(ctx, q)
+}
+
+// TestHandleRegistrationBeforeThePin checks a core that has not pinned the
+// TRC: it refuses a registration before verifying it, asking neither the
+// registrant nor the founder's channel — both of which serve every TRC and
+// chain the segment references — so it pins and stores nothing.
+func TestHandleRegistrationBeforeThePin(t *testing.T) {
+	f := newBeaconFixture(t)
+	ctx := context.Background()
+	registered := lineBeacon(t, f, time.Now())
+	if err := registered.AppendEntry(ctx, nodeIATest, segment.EntryOptions{
+		IngressIfID: 1,
+	}, macFactory(), f.engines[nodeIATest]); err != nil {
+		t.Fatal(err)
+	}
+	registrant := &scion.Addr{IA: nodeIATest, Service: addr.SvcCS, Path: &spath.Decoded{}}
+
+	db := openTrustDB(t, t.TempDir())
+	pathDB, err := pathdbbbolt.New(filepath.Join(t.TempDir(), "path.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pathDB.Close() })
+	provider := &trust.NetworkProvider{
+		DB:     db,
+		Remote: dbRemote{db: f.db},
+		Peer:   func(net.Addr) trust.Fetcher { return dbFetcher{db: f.db} },
+	}
+	core, err := NewBeaconer(BeaconerConfig{
+		IA:     coreIATest,
+		Engine: trust.NewEngine(coreIATest, f.engines[coreIATest].Key, provider, trusttest.Unchecked{}),
+		MACKey: []byte(testMACKey),
+		Store:  NewBeaconStore(),
+		DB:     pathDB,
+		Links:  tableTopic(map[uint16]addr.IA{1: nodeIATest}),
+		Core:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.HandleRegistration(ctx, registered.PB, registrant); err == nil {
+		t.Error("a core that has not pinned the TRC accepted a registration")
+	}
+	if trc, err := db.SignedTRC(ctx, trust.NewestTRCID(coreIATest.ISD())); err != nil || !trc.IsZero() {
+		t.Errorf("pinned %v (%v), want nothing pinned", trc.TRC.ID, err)
+	}
+	if downs, err := pathDB.Get(ctx, pathdb.Query{Type: pathdb.SegmentTypeDown}); err != nil ||
+		len(downs) != 0 {
+
+		t.Errorf("down segments = %d (%v), want none stored", len(downs), err)
+	}
+}
+
 // TestBeaconerPausesOnDownInterface checks the verdict's read: a down
 // interface originates and propagates nothing — the endpoint is identity
 // the map serves however stale, and the monitor's verdict is the pause.
