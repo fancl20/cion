@@ -997,8 +997,9 @@ func (s *selection) establish(ctx context.Context, e target, why string, mode li
 // probe measures one peer by the directory's own distinction: an established
 // neighbor's direct side by SCMP echoes over the one-hop path — the conn
 // resolving the egress interface from the link table as every one-hop write
-// does, the responder in the peer's core answering on the reversed arrival
-// path — a candidate's (a demoted neighbor included) by binding requests to
+// does, the responder in the peer's core answering on a fresh one-hop path
+// out of the arrival interface — a candidate's (a demoted neighbor included)
+// by binding requests to
 // its rendezvous socket, which reach where no path and no interface exist,
 // and a candidate whose published rendezvous address answers nothing by the
 // punch that opens both NATs between. A neighbor whose link the conn cannot

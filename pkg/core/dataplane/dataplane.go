@@ -48,9 +48,12 @@ var (
 	ErrNoSVCBackend                  = errors.New("cannot find internal IP for the SVC")
 
 	errInvalidSrcAddrForTransit      = errors.New("invalid source address for transit pkt")
+	errInvalidSrcAddr                = errors.New("invalid source address")
 	errInvalidDstAddr                = errors.New("invalid destination address")
 	errCannotRoute                   = errors.New("cannot route, dropping pkt")
 	errMalformedPath                 = errors.New("malformed path content")
+	errExpiredHop                    = errors.New("hop field expired")
+	errBadPacketSize                 = errors.New("bad packet size")
 	errUnsupportedPathType           = errors.New("unsupported path type")
 	errUnsupportedPathTypeNextHeader = errors.New("unsupported combination")
 	errNoBFDSessionFound             = errors.New("no BFD session was found")

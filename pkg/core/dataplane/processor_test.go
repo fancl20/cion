@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"log/slog"
 	"math/rand"
+	"net/netip"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/gopacket/gopacket"
+	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/private/util"
 	"github.com/scionproto/scion/pkg/slayers"
 	"github.com/scionproto/scion/pkg/slayers/path"
+	"github.com/scionproto/scion/pkg/slayers/path/onehop"
 	"github.com/scionproto/scion/pkg/slayers/path/scion"
 )
 
@@ -327,4 +331,374 @@ func TestErrorDiscardCapped(t *testing.T) {
 			t.Fatalf("the next second's first discard logged %d lines, want 1", got)
 		}
 	})
+}
+
+// ohpSpec describes a one-hop UDP packet driven through TestProcessOHP.
+type ohpSpec struct {
+	src, dst    addr.IA
+	srcHost     addr.Host
+	dstHost     addr.Host
+	consDir     bool
+	expired     bool
+	overlongHdr bool
+	badLen      bool
+	badMAC      bool
+	egress      uint16
+	ingressLink func(*benchNode) Link
+}
+
+// buildOHPPacket serializes one ohpSpec for the bench node.
+func buildOHPPacket(t *testing.T, n *benchNode, now time.Time, s ohpSpec) []byte {
+	t.Helper()
+	tsAt := now
+	if s.expired {
+		tsAt = now.Add(-benchExpiredAge)
+	}
+	info := path.InfoField{SegID: 0x333, ConsDir: s.consDir, Timestamp: util.TimeToSecs(tsAt)}
+	first := path.HopField{ConsEgress: s.egress, ExpTime: benchHopExpTime}
+	first.Mac = benchMAC(t, n.key, info, first)
+	if s.badMAC {
+		first.Mac[0] ^= 0xff
+	}
+	scn := &slayers.SCION{
+		FlowID:   benchFlow,
+		NextHdr:  slayers.L4UDP,
+		SrcIA:    s.src,
+		DstIA:    s.dst,
+		PathType: onehop.PathType,
+		Path:     &onehop.Path{Info: info, FirstHop: first},
+	}
+	srcHost := s.srcHost
+	if srcHost.Type() == addr.HostTypeNone {
+		srcHost = benchHost
+	}
+	dstHost := s.dstHost
+	if dstHost.Type() == addr.HostTypeNone {
+		dstHost = benchHost
+	}
+	if srcHost.Type() == addr.HostTypeIP && srcHost.IP().Is4In6() {
+		raw16 := srcHost.IP().As16()
+		scn.SrcAddrType = slayers.T16Ip
+		scn.RawSrcAddr = raw16[:]
+	} else if err := scn.SetSrcAddr(srcHost); err != nil {
+		t.Fatal(err)
+	}
+	if err := scn.SetDstAddr(dstHost); err != nil {
+		t.Fatal(err)
+	}
+	udp := &slayers.UDP{SrcPort: 40000, DstPort: 40001}
+	udp.SetNetworkLayerForChecksum(scn)
+	buf := gopacket.NewSerializeBuffer()
+	err := gopacket.SerializeLayers(buf,
+		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+		scn, udp, gopacket.Payload([]byte("one-hop payload")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append([]byte(nil), buf.Bytes()...)
+	if s.overlongHdr {
+		hdrLen := int(raw[5]) * slayers.LineLen
+		padded := make([]byte, 0, len(raw)+slayers.LineLen)
+		padded = append(padded, raw[:hdrLen]...)
+		padded = append(padded, 0, 0, 0, 0)
+		padded = append(padded, raw[hdrLen:]...)
+		padded[5]++
+		raw = padded
+	}
+	if s.badLen {
+		raw = append(raw, 0, 0, 0, 0)
+	}
+	return raw
+}
+
+// TestProcessOHP checks the one-hop processor's validation and forwarding:
+// valid outbound packets verify the first hop's MAC, update SegID, and forward
+// out the external egress interface as ttOut; valid inbound packets populate
+// and MAC the second hop, resolve the local destination, and forward locally
+// as ttIn; packets against construction direction, with an expired first hop,
+// overlong header length, mismatched payload length, invalid or v4-mapped
+// source host, wrong or self-looped SrcIA/DstIA, invalid MAC, non-external or
+// missing egress, or unresolved local destination are discarded.
+func TestProcessOHP(t *testing.T) {
+	v4In6 := addr.HostIP(netip.AddrFrom16([16]byte{10: 0xff, 11: 0xff, 12: 127, 15: 1}))
+	v6Host := addr.HostIP(netip.MustParseAddr("2001:db8::1"))
+	tests := []struct {
+		name    string
+		spec    ohpSpec
+		disp    disposition
+		egress  uint16
+		traffic trafficType
+	}{
+		{
+			name:    "outbound valid",
+			spec:    ohpSpec{src: benchLocal, dst: benchSrcAS, consDir: true, egress: 1, ingressLink: benchInternal},
+			disp:    pForward,
+			egress:  1,
+			traffic: ttOut,
+		},
+		{
+			name:    "inbound valid",
+			spec:    ohpSpec{src: benchSrcAS, dst: benchLocal, consDir: true, egress: 2, ingressLink: benchIf1},
+			disp:    pForward,
+			egress:  0,
+			traffic: ttIn,
+		},
+		{
+			name:    "inbound valid IPv6 source",
+			spec:    ohpSpec{src: benchSrcAS, dst: benchLocal, srcHost: v6Host, consDir: true, egress: 2, ingressLink: benchIf1},
+			disp:    pForward,
+			egress:  0,
+			traffic: ttIn,
+		},
+		{
+			name: "against construction direction",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, consDir: false, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "expired first hop",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, consDir: true, expired: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "overlong header length",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, consDir: true, overlongHdr: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "mismatched payload length",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, consDir: true, badLen: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "service source host",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, srcHost: addr.HostSVC(addr.SvcCS), consDir: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "v4-mapped source host",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, srcHost: v4In6, consDir: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "outbound foreign source IA",
+			spec: ohpSpec{src: benchSrcAS, dst: benchDstAS, consDir: true, egress: 1, ingressLink: benchInternal},
+			disp: pDiscard,
+		},
+		{
+			name: "outbound local destination IA",
+			spec: ohpSpec{src: benchLocal, dst: benchLocal, consDir: true, egress: 1, ingressLink: benchInternal},
+			disp: pDiscard,
+		},
+		{
+			name: "outbound invalid MAC",
+			spec: ohpSpec{src: benchLocal, dst: benchSrcAS, consDir: true, badMAC: true, egress: 1, ingressLink: benchInternal},
+			disp: pDiscard,
+		},
+		{
+			name: "outbound internal egress",
+			spec: ohpSpec{src: benchLocal, dst: benchSrcAS, consDir: true, egress: 0, ingressLink: benchInternal},
+			disp: pDiscard,
+		},
+		{
+			name: "outbound unknown egress",
+			spec: ohpSpec{src: benchLocal, dst: benchSrcAS, consDir: true, egress: 99, ingressLink: benchInternal},
+			disp: pDiscard,
+		},
+		{
+			name: "inbound foreign destination IA",
+			spec: ohpSpec{src: benchSrcAS, dst: benchDstAS, consDir: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "inbound local source IA",
+			spec: ohpSpec{src: benchLocal, dst: benchLocal, consDir: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+		{
+			name: "inbound unresolved destination",
+			spec: ohpSpec{src: benchSrcAS, dst: benchLocal, dstHost: addr.HostSVC(addr.SvcCS), consDir: true, egress: 2, ingressLink: benchIf1},
+			disp: pDiscard,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newBenchNode(t, benchRunConfig)
+			pool := newTestPool(1, minHeadroom)
+			proc := newPacketProcessor(n.d)
+			now := time.Unix(1_700_000_000, 0)
+			proc.now = now
+
+			p := fillBenchPacket(pool.Get(), buildOHPPacket(t, n, now, tc.spec), tc.spec.ingressLink(n))
+			defer pool.Put(p)
+
+			if got := proc.processPkt(p); got != tc.disp {
+				t.Fatalf("disposition = %v, want %v", got, tc.disp)
+			}
+			if tc.disp != pForward {
+				return
+			}
+			if p.egress != tc.egress {
+				t.Errorf("egress = %d, want %d", p.egress, tc.egress)
+			}
+			if p.trafficType != tc.traffic {
+				t.Errorf("trafficType = %v, want %v", p.trafficType, tc.traffic)
+			}
+			var decoded slayers.SCION
+			if err := decoded.DecodeFromBytes(p.RawPacket, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal(err)
+			}
+			ohp := decoded.Path.(*onehop.Path)
+			if tc.traffic == ttOut {
+				wantInfo := path.InfoField{SegID: 0x333}
+				wantInfo.UpdateSegID(ohp.FirstHop.Mac)
+				if wantInfo.SegID == 0x333 || ohp.Info.SegID != wantInfo.SegID {
+					t.Errorf("outbound SegID = %#x, want %#x (distinct from 0x333)", ohp.Info.SegID, wantInfo.SegID)
+				}
+			}
+			if tc.traffic == ttIn {
+				wantMAC := benchMAC(t, n.key, ohp.Info, path.HopField{
+					ConsIngress: 1,
+					ExpTime:     benchHopExpTime,
+				})
+				if ohp.SecondHop.ConsIngress != 1 || ohp.SecondHop.Mac != wantMAC {
+					t.Errorf("inbound SecondHop = %+v, want ConsIngress 1 and MAC %x", ohp.SecondHop, wantMAC)
+				}
+			}
+		})
+	}
+}
+
+// TestValidateSrcHostOnSCIONPath checks source-host and header-length
+// validation on SCION paths: a service or unassigned source address type is
+// discarded ahead of slow-path checks without panicking or addressing an SCMP
+// reply to a non-IP source, an overlong header length is discarded, a valid
+// IPv6 source forwards, and a v4-mapped IPv6 source raises
+// SCMPCodeInvalidSourceAddress on the slow path.
+func TestValidateSrcHostOnSCIONPath(t *testing.T) {
+	n := newBenchNode(t, benchRunConfig)
+	pool := newTestPool(1, minHeadroom)
+	proc := newPacketProcessor(n.d)
+	now := time.Unix(1_700_000_000, 0)
+	proc.now = now
+	ts := util.TimeToSecs(now)
+	expiredTS := util.TimeToSecs(now.Add(-benchExpiredAge))
+	v4In6 := addr.HostIP(netip.AddrFrom16([16]byte{10: 0xff, 11: 0xff, 12: 127, 15: 1}))
+	v6Host := addr.HostIP(netip.MustParseAddr("2001:db8::1"))
+
+	build := func(src, dst addr.IA, srcHost addr.Host, unassigned bool, overlongHdr bool, sp *scion.Decoded) []byte {
+		scn := &slayers.SCION{
+			FlowID:   benchFlow,
+			NextHdr:  slayers.L4UDP,
+			SrcIA:    src,
+			DstIA:    dst,
+			PathType: scion.PathType,
+			Path:     sp,
+		}
+		switch {
+		case unassigned:
+			scn.SrcAddrType = slayers.AddrType(0x08)
+			scn.RawSrcAddr = make([]byte, 4)
+		case srcHost.Type() == addr.HostTypeIP && srcHost.IP().Is4In6():
+			raw16 := srcHost.IP().As16()
+			scn.SrcAddrType = slayers.T16Ip
+			scn.RawSrcAddr = raw16[:]
+		default:
+			if err := scn.SetSrcAddr(srcHost); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := scn.SetDstAddr(benchHost); err != nil {
+			t.Fatal(err)
+		}
+		udp := &slayers.UDP{SrcPort: 40000, DstPort: 40001}
+		udp.SetNetworkLayerForChecksum(scn)
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf,
+			gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+			scn, udp, gopacket.Payload([]byte("scion payload"))); err != nil {
+			t.Fatal(err)
+		}
+		raw := append([]byte(nil), buf.Bytes()...)
+		if overlongHdr {
+			hdrLen := int(raw[5]) * slayers.LineLen
+			padded := make([]byte, 0, len(raw)+slayers.LineLen)
+			padded = append(padded, raw[:hdrLen]...)
+			padded = append(padded, 0, 0, 0, 0)
+			padded = append(padded, raw[hdrLen:]...)
+			padded[5]++
+			raw = padded
+		}
+		return raw
+	}
+
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		ingress Link
+		disp    disposition
+		code    slayers.SCMPCode
+	}{
+		{
+			name:    "local service source",
+			raw:     build(benchLocal, benchSrcAS, addr.HostSVC(addr.SvcCS), false, false, outboundPath(t, n.key, ts)),
+			ingress: n.internal,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound service source",
+			raw:     build(benchSrcAS, benchLocal, addr.HostSVC(addr.SvcCS), false, false, inboundPath(t, n.key, ts)),
+			ingress: n.if1,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound service source with expired hop",
+			raw:     build(benchSrcAS, benchLocal, addr.HostSVC(addr.SvcCS), false, false, inboundPath(t, n.key, expiredTS)),
+			ingress: n.if1,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound unassigned source addr type",
+			raw:     build(benchSrcAS, benchLocal, benchHost, true, false, inboundPath(t, n.key, ts)),
+			ingress: n.if1,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound unassigned source addr type with expired hop",
+			raw:     build(benchSrcAS, benchLocal, benchHost, true, false, inboundPath(t, n.key, expiredTS)),
+			ingress: n.if1,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound overlong header length",
+			raw:     build(benchSrcAS, benchLocal, benchHost, false, true, inboundPath(t, n.key, ts)),
+			ingress: n.if1,
+			disp:    pDiscard,
+		},
+		{
+			name:    "inbound valid IPv6 source",
+			raw:     build(benchSrcAS, benchLocal, v6Host, false, false, inboundPath(t, n.key, ts)),
+			ingress: n.if1,
+			disp:    pForward,
+		},
+		{
+			name:    "inbound v4-mapped source",
+			raw:     build(benchSrcAS, benchLocal, v4In6, false, false, inboundPath(t, n.key, ts)),
+			ingress: n.if1,
+			disp:    pSlowPath,
+			code:    slayers.SCMPCodeInvalidSourceAddress,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fillBenchPacket(pool.Get(), tc.raw, tc.ingress)
+			defer pool.Put(p)
+			if got := proc.processPkt(p); got != tc.disp {
+				t.Fatalf("disposition = %v, want %v", got, tc.disp)
+			}
+			if tc.disp == pSlowPath && p.slowPathRequest.code != tc.code {
+				t.Errorf("slowPathRequest.code = %v, want %v", p.slowPathRequest.code, tc.code)
+			}
+		})
+	}
 }

@@ -1,6 +1,6 @@
 // Package responder is the node's SCMP echo responder, part of its core: it
-// answers every echo request the node receives, each on its reversed arrival
-// path, and hands on each that crossed one link to the node.
+// answers every echo request the node receives back across its arrival route,
+// and hands on each that crossed one link to the node.
 package responder
 
 import (
@@ -13,8 +13,10 @@ import (
 	"github.com/fancl20/cion/pkg/libs/scion"
 )
 
-// Responder answers SCMP echo requests with echo replies, each on its
-// reversed arrival path: every peer's probe of a path through the node, and
+// Responder answers SCMP echo requests with echo replies back across each
+// request's arrival route (reversing SCION paths and answering one-hop
+// requests over a fresh one-hop path out of the arrival interface): every
+// peer's probe of a path through the node, and
 // every neighbor's echo across a link to it. It runs in every node: the
 // probes and the brake of each neighbor read echoes the node must answer, so
 // a node that declined the responder would leave both blind. A request that

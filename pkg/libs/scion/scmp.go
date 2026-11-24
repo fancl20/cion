@@ -41,7 +41,8 @@ func (c *Conn) WriteEchoRequestTo(peer *Addr, seq uint16, payload []byte) error 
 
 // WriteEchoReplyTo sends an SCMP echo reply repeating the request's
 // identifier and sequence, addressed to the request's arrival address — the
-// reversed arrival path returns it by the road the request came by.
+// reversed arrival path on a SCION path, or a fresh one-hop path out of the
+// arrival interface on a one-hop path.
 func (c *Conn) WriteEchoReplyTo(peer *Addr, id, seq uint16, payload []byte) error {
 	return c.writeEchoTo(peer, slayers.SCMPTypeEchoReply, id, seq, payload)
 }
@@ -87,7 +88,8 @@ func serializeEcho(
 }
 
 // ReadEchoFrom reads the next SCMP echo message, returning it with the
-// sender's address, whose path is the reversed arrival path. Packets that
+// sender's reply address (reversed arrival path on a SCION path, or arrival
+// interface on a one-hop path). Packets that
 // are not SCMP echo are dropped silently, as ReadFrom drops non-UDP ones —
 // unless they are the interface-down signal the cache recognizes.
 func (c *Conn) ReadEchoFrom() (Echo, *Addr, error) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/private/util"
 	"github.com/scionproto/scion/pkg/slayers"
@@ -53,22 +54,25 @@ type echoSpec struct {
 	path     func(testing.TB, []byte, uint32) *scion.Decoded
 	ingress  func(*benchNode) Link
 	oneHop   bool
+	bfd      bool
 }
 
-// The echoes the tests drive through the bench node: a reply in transit from
-// interface 2 to 1, one to the node over interface 1, one from the node over
-// interface 1, a request in transit from interface 1 to 2, and replies over
-// interface 1 on a one-hop path, as replies to echoes across a link come
-// back — one to the node, one naming another IA, and one naming a service the
-// node has no backend for.
+// The echoes and BFD frames the tests drive through the bench node: a reply in
+// transit from interface 2 to 1, one to the node over interface 1, one to an
+// unresolved service on the node (slow path), one from the node over interface
+// 1, a request in transit from interface 1 to 2, replies over interface 1 on a
+// one-hop path — one to the node, one naming another IA, and one naming an
+// unresolved service — and a one-hop BFD frame on interface 1.
 var (
 	replyTransit            = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchDstAS, dst: benchSrcAS, path: revDirPath, ingress: benchIf2}
 	replyToNode             = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchSrcAS, dst: benchLocal, path: inboundPath, ingress: benchIf1}
+	replyToNodeUnresolved   = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchSrcAS, dst: benchLocal, dstHost: addr.HostSVC(addr.SvcCS), path: inboundPath, ingress: benchIf1}
 	replyFromNode           = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchLocal, dst: benchSrcAS, path: outboundPath, ingress: benchInternal}
 	requestTransit          = echoSpec{typ: slayers.SCMPTypeEchoRequest, src: benchSrcAS, dst: benchDstAS, path: transitPath, ingress: benchIf1}
 	replyOverLink           = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchSrcAS, dst: benchLocal, ingress: benchIf1, oneHop: true}
 	replyOverLinkWrongDst   = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchSrcAS, dst: benchDstAS, ingress: benchIf1, oneHop: true}
 	replyOverLinkUnresolved = echoSpec{typ: slayers.SCMPTypeEchoReply, src: benchSrcAS, dst: benchLocal, dstHost: addr.HostSVC(addr.SvcCS), ingress: benchIf1, oneHop: true}
+	bfdOverLink             = echoSpec{src: benchSrcAS, dst: benchLocal, ingress: benchIf1, oneHop: true, bfd: true}
 )
 
 // benchInternal, benchIf1, and benchIf2 return the bench node's links.
@@ -108,9 +112,25 @@ func echoPacket(t *testing.T, n *benchNode, s echoSpec, tc uint8) []byte {
 	if err := scn.SetDstAddr(dstHost); err != nil {
 		t.Fatal(err)
 	}
+	buffer := gopacket.NewSerializeBuffer()
+	if s.bfd {
+		scn.NextHdr = slayers.L4BFD
+		bfd := &layers.BFD{
+			Version:               1,
+			DetectMultiplier:      3,
+			MyDiscriminator:       1,
+			DesiredMinTxInterval:  1_000_000,
+			RequiredMinRxInterval: 1_000_000,
+		}
+		if err := gopacket.SerializeLayers(buffer,
+			gopacket.SerializeOptions{FixLengths: true},
+			scn, bfd); err != nil {
+			t.Fatal(err)
+		}
+		return buffer.Bytes()
+	}
 	scmp := &slayers.SCMP{TypeCode: slayers.CreateSCMPTypeCode(s.typ, 0)}
 	scmp.SetNetworkLayerForChecksum(scn)
-	buffer := gopacket.NewSerializeBuffer()
 	err := gopacket.SerializeLayers(buffer,
 		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
 		scn, scmp, &slayers.SCMPEcho{Identifier: 40123, SeqNumber: 7})
@@ -121,13 +141,14 @@ func echoPacket(t *testing.T, n *benchNode, s echoSpec, tc uint8) []byte {
 }
 
 // TestArrivalsMarkedByTheirLinksQueue checks the marks: an ECN-capable
-// packet that came in over an external link and the node accepted — in
+// packet that came in over an external link and the node forwards — in
 // transit or to the node, on a one-hop path among them — asks the policy with
 // that link and its egress queue's fill while that queue holds data, and
 // carries CE when the policy marks it, the bits beside the ECN ones
-// untouched; a one-hop arrival the node discards, a packet the node sends,
-// one not ECN-capable or marked already, and one over a link whose queue is
-// empty ask nothing; without a policy nothing is marked.
+// untouched; an arrival routed to the slow path, consumed by BFD, or
+// discarded, a packet the node sends, one not ECN-capable or marked already,
+// and one over a link whose queue is empty ask nothing; without a policy
+// nothing is marked.
 func TestArrivalsMarkedByTheirLinksQueue(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -142,9 +163,11 @@ func TestArrivalsMarkedByTheirLinksQueue(t *testing.T) {
 		{"reply in transit, ECT(1)", replyTransit, &markingPolicy{mark: true}, false, ecnECT1, ecnCE, pForward, 2},
 		{"reply in transit, unmarked", replyTransit, &markingPolicy{}, false, ecnECT0, ecnECT0, pForward, 2},
 		{"reply to the node, marked", replyToNode, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, pForward, 1},
+		{"reply to an unresolved host, slow path", replyToNodeUnresolved, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, pSlowPath, 0},
 		{"one-hop reply to the node, marked", replyOverLink, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, pForward, 1},
 		{"one-hop reply to another IA", replyOverLinkWrongDst, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, pDiscard, 0},
 		{"one-hop reply to an unresolved host", replyOverLinkUnresolved, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, pDiscard, 0},
+		{"one-hop BFD arrival", bfdOverLink, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, pDone, 0},
 		{"request in transit, marked", requestTransit, &markingPolicy{mark: true}, false, ecnECT0, ecnCE, pForward, 1},
 		{"reply from the node", replyFromNode, &markingPolicy{mark: true}, false, ecnECT0, ecnECT0, pForward, 0},
 		{"reply not ECN-capable", replyTransit, &markingPolicy{mark: true}, false, 0, 0, pForward, 0},

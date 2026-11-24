@@ -474,11 +474,12 @@ func parseDatagramPacket(raw []byte) ([]byte, *Addr, error) {
 }
 
 // peerAddr derives the reply route from a received packet's SCION layer: the
-// source's IA and address, and the reversed arrival path.
+// source's IA and IP address, the reversed path on a SCION path, or the
+// arrival interface for a fresh one-hop reply on a one-hop path.
 func peerAddr(scn *slayers.SCION) (*Addr, error) {
 	src, err := scn.SrcAddr()
-	if err != nil {
-		return nil, err
+	if err != nil || src.Type() != addr.HostTypeIP {
+		return nil, errors.New("no source host a reply could address")
 	}
 	srcAddr := src.IP()
 	if !srcAddr.IsValid() || srcAddr.IsUnspecified() {
@@ -490,8 +491,12 @@ func peerAddr(scn *slayers.SCION) (*Addr, error) {
 	from := &Addr{IA: scn.SrcIA, Addr: netip.AddrPortFrom(srcAddr, 0)}
 	switch p := scn.Path.(type) {
 	case *onehop.Path:
-		// The router fills the second hop's ingress interface with the link
-		// the packet came in on; that is the interface replies leave on.
+		// Rather than reversing the completed OneHopPath into a two-hop
+		// SCIONPath (Sections 2.4.3–2.4.4), replies leave on a fresh
+		// OneHopPath out of SecondHop.ConsIngress: SCIONPath egress drops
+		// packets while BFD is down and targets the persisted locator, whereas
+		// OneHopPath serves candidate/confirmation RPCs and echoes while BFD
+		// is down and aims at the peer's observed source address.
 		from.IfID = p.SecondHop.ConsIngress
 	case *spath.Raw:
 		// Replies reverse the arrival path. The routers updated the path's

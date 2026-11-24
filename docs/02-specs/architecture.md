@@ -80,8 +80,8 @@ invoke the composed services without importing module `impl` packages directly.
 *   `liveness` — runs Bidirectional Forwarding Detection (BFD) sessions per
     serving link and publishes binary up/down link verdicts across data-plane
     generations.
-*   `responder` — answers incoming SCMP echo requests along their reversed
-    arrival path and reports inbound one-hop neighbor echo requests.
+*   `responder` — answers incoming SCMP echo requests back across their arrival
+    route and reports inbound one-hop neighbor echo requests.
 *   `trust` — verifies TRCs, issues and renews certificate chains, watches key
     rotations, and evaluates founding-core TRC update votes.
 *   `webpki` — manages ACME/WebPKI TLS certificates on the founding core and
@@ -213,11 +213,16 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
 *   `dataplane` MUST transmit BFD frames directly on link sockets ahead of
     forwarding queues, give control/SCMP traffic non-starving priority ahead of
     bulk data without waiting on bulk-data pacing timers, pace each link's bulk
-    data queue according to the `congestion` module contract, and set the SCION
-    Traffic Class `CE` codepoint (`0x3`) on validated inbound external `ECT`
-    packets when marked by `congestion`.
-*   `responder` MUST answer every incoming SCMP echo request along its reversed
-    arrival path and report inbound one-hop neighbor echo requests to
+    data queue according to the `congestion` module contract, and evaluate
+    `congestion` arrival marking ONLY on validated, forwarded inbound external
+    `ECT` packets — across both `scion.PathType` and locally delivered
+    `onehop.PathType` — setting the SCION Traffic Class ECN bits to `CE` (`0x3`)
+    (leaving other Traffic Class bits unchanged) if and only if marked by
+    `congestion` and leaving SCION Traffic Class unchanged on all other packets.
+*   `responder` MUST answer every incoming SCMP echo request back across its
+    arrival route (reversing `scion.PathType` paths and answering
+    `onehop.PathType` requests over `onehop.PathType` out of the arrival
+    interface) and report inbound one-hop neighbor echo requests to
     `congestion`; `liveness` MAY sustain an established `Up` BFD session in
     RFC 5880 demand mode while `congestion` reports recent bidirectional one-hop
     echo activity across that link (leaving interval thresholds to Layer 3).

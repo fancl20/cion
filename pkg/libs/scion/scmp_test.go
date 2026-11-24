@@ -94,8 +94,8 @@ func TestEchoWireRoundTrip(t *testing.T) {
 }
 
 // TestEchoExchange checks a request-reply exchange between two nodes: the
-// request rides a one-hop path, the reply rides the reversed arrival path,
-// and the reply's identifier is the pinger's port.
+// request rides a one-hop path, the reply returns on a fresh one-hop path out
+// of the arrival interface, and the reply's identifier is the pinger's port.
 func TestEchoExchange(t *testing.T) {
 	iaA := addr.MustIAFrom(20, 0xff0000000001)
 	iaB := addr.MustIAFrom(20, 0xff0000000002)
@@ -248,5 +248,16 @@ func TestReadEchoReply(t *testing.T) {
 	}
 	if !from.IA.Equal(iaMid) {
 		t.Errorf("reply source = %v, want %v", from.IA, iaMid)
+	}
+}
+
+func TestPeerAddrRejectsServiceSource(t *testing.T) {
+	var scn slayers.SCION
+	scn.SrcIA = addr.MustIAFrom(1, 0xff0000000010)
+	if err := scn.SetSrcAddr(addr.HostSVC(addr.SvcCS)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peerAddr(&scn); err == nil {
+		t.Fatal("peerAddr accepted a service source address")
 	}
 }

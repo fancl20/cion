@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -261,33 +262,44 @@ func (p *scionPacketProcessor) processPkt(pkt *Packet) disposition {
 	if err != nil {
 		return p.errorDiscard("error", err)
 	}
+	if len(p.scionLayer.Contents) != slayers.CmnHdrLen+p.scionLayer.AddrHdrLen()+p.scionLayer.Path.Len() {
+		return p.errorDiscard("error", errMalformedPath)
+	}
+	if p.scionLayer.SrcAddrType != slayers.T4Ip && p.scionLayer.SrcAddrType != slayers.T16Ip {
+		return p.errorDiscard("error", errInvalidSrcAddr)
+	}
 
 	pld := p.lastLayer.LayerPayload()
 
-	pathType := p.scionLayer.PathType
-	switch pathType {
+	var disp disposition
+	switch p.scionLayer.PathType {
 	case empty.PathType:
 		if p.lastLayer.NextLayerType() == layers.LayerTypeBFD {
-			return p.processBFD(pld)
+			disp = p.processBFD(pld)
+		} else {
+			disp = p.errorDiscard("error", errUnsupportedPathTypeNextHeader)
 		}
-		return p.errorDiscard("error", errUnsupportedPathTypeNextHeader)
-
 	case onehop.PathType:
 		if p.lastLayer.NextLayerType() == layers.LayerTypeBFD {
-			_, ok := p.scionLayer.Path.(*onehop.Path)
-			if !ok {
-				return p.errorDiscard("error", errMalformedPath)
+			if _, ok := p.scionLayer.Path.(*onehop.Path); !ok {
+				disp = p.errorDiscard("error", errMalformedPath)
+			} else {
+				disp = p.processBFD(pld)
 			}
-			return p.processBFD(pld)
+		} else {
+			disp = p.processOHP()
 		}
-		return p.processOHP()
 	case scion.PathType:
-		return p.processSCION()
+		disp = p.processSCION()
 	case epic.PathType:
-		return p.errorDiscard("error", errUnsupportedPathType)
+		disp = p.errorDiscard("error", errUnsupportedPathType)
 	default:
-		return p.errorDiscard("error", errUnsupportedPathType)
+		disp = p.errorDiscard("error", errUnsupportedPathType)
 	}
+	if disp == pForward {
+		p.markArrival()
+	}
+	return disp
 }
 
 func (p *scionPacketProcessor) processBFD(data []byte) disposition {
@@ -313,6 +325,16 @@ func (p *scionPacketProcessor) processSCION() disposition {
 	return p.process()
 }
 
+// processOHP validates and forwards a non-BFD one-hop packet. Where the SCION
+// data-plane draft (Sections 2.4.3 and 4.2.2) scopes OneHopPath to bootstrap
+// beaconing between statically configured neighbor IAs, CION also carries
+// passive- and candidate-link echoes, link confirmation, and bootstrap RPCs
+// over OneHopPath — including across unproven candidate links before a
+// neighbor's IA or BFD session is established. Because no static neighbor-IA
+// table gates the interface, processOHP enforces the same hop-expiry,
+// payload-length, IP source-host, and non-looped SrcIA/DstIA invariants as
+// process, verifies FirstHop's MAC and an external egress on outbound sends,
+// and populates SecondHop before local delivery on inbound arrivals.
 func (p *scionPacketProcessor) processOHP() disposition {
 	s := p.scionLayer
 	ohp, ok := s.Path.(*onehop.Path)
@@ -322,10 +344,19 @@ func (p *scionPacketProcessor) processOHP() disposition {
 	if !ohp.Info.ConsDir {
 		return p.errorDiscard("error", errMalformedPath)
 	}
+	if hopExpired(ohp.Info.Timestamp, ohp.FirstHop.ExpTime, p.now) {
+		return p.errorDiscard("error", errExpiredHop)
+	}
+	if int(s.PayloadLen) != len(s.Payload) {
+		return p.errorDiscard("error", errBadPacketSize)
+	}
+	if srcAddrIs4In6(&s) {
+		return p.errorDiscard("error", ErrUnsupportedV4MappedV6Address)
+	}
 
 	// OHP leaving our IA
 	if p.ingressFromLink == 0 {
-		if !p.d.localIA.Equal(s.SrcIA) {
+		if !p.d.localIA.Equal(s.SrcIA) || p.d.localIA.Equal(s.DstIA) {
 			return p.errorDiscard("error", errCannotRoute)
 		}
 		mac := path.MAC(p.mac, ohp.Info, ohp.FirstHop, p.macInputBuffer[:path.MACBufferSize])
@@ -333,17 +364,22 @@ func (p *scionPacketProcessor) processOHP() disposition {
 			// TODO parameter problem -> invalid MAC
 			return p.errorDiscard("error", errMacVerificationFailed)
 		}
+		egress := p.d.interfaces[ohp.FirstHop.ConsEgress]
+		if egress == nil || egress.Scope() != External {
+			return p.errorDiscard("error", errCannotRoute)
+		}
 		ohp.Info.UpdateSegID(ohp.FirstHop.Mac)
 
 		if err := updateSCIONLayer(p.pkt.RawPacket, s); err != nil {
 			return p.errorDiscard("error", err)
 		}
 		p.pkt.egress = ohp.FirstHop.ConsEgress
+		p.pkt.trafficType = ttOut
 		return pForward
 	}
 
 	// OHP entering our IA
-	if !p.d.localIA.Equal(s.DstIA) {
+	if !p.d.localIA.Equal(s.DstIA) || p.d.localIA.Equal(s.SrcIA) {
 		return p.errorDiscard("error", errCannotRoute)
 	}
 
@@ -364,7 +400,7 @@ func (p *scionPacketProcessor) processOHP() disposition {
 	if err != nil {
 		return p.errorDiscard("error", err)
 	}
-	p.markArrival()
+	p.pkt.trafficType = ttIn
 	return pForward
 }
 
@@ -427,11 +463,12 @@ func (p *scionPacketProcessor) determinePeer() disposition {
 	return pForward
 }
 
+func hopExpired(ts uint32, exp uint8, now time.Time) bool {
+	return time.Unix(int64(ts), 0).Add(path.ExpTimeToDuration(exp)).Before(now)
+}
+
 func (p *scionPacketProcessor) validateHopExpiry() disposition {
-	expiration := time.Unix(int64(p.infoField.Timestamp), 0).
-		Add(path.ExpTimeToDuration(p.hopField.ExpTime))
-	expired := expiration.Before(p.now)
-	if !expired {
+	if !hopExpired(p.infoField.Timestamp, p.hopField.ExpTime, p.now) {
 		return pForward
 	}
 	p.pkt.slowPathRequest = slowPathRequest{
@@ -821,19 +858,19 @@ func (p *scionPacketProcessor) validatePktLen() disposition {
 	return pSlowPath
 }
 
-func (p *scionPacketProcessor) validateSrcHost() disposition {
-	// We pay for this check only on the first hop.
-	if p.scionLayer.SrcIA != p.d.localIA {
-		return pForward
+func srcAddrIs4In6(s *slayers.SCION) bool {
+	if s.SrcAddrType != slayers.T16Ip {
+		return false
 	}
-	src, err := p.scionLayer.SrcAddr()
-	if err == nil && src.IP().Is4In6() {
-		err = ErrUnsupportedV4MappedV6Address
-	}
-	if err == nil {
-		return pForward
-	}
+	var raw16 [16]byte
+	copy(raw16[:], s.RawSrcAddr)
+	return netip.AddrFrom16(raw16).Is4In6()
+}
 
+func (p *scionPacketProcessor) validateSrcHost() disposition {
+	if !srcAddrIs4In6(&p.scionLayer) {
+		return pForward
+	}
 	p.pkt.slowPathRequest = slowPathRequest{
 		spType: slowPathType(slayers.SCMPTypeParameterProblem),
 		code:   slayers.SCMPCodeInvalidSourceAddress,
@@ -882,7 +919,6 @@ func (p *scionPacketProcessor) process() disposition {
 			return disp
 		}
 		p.pkt.trafficType = ttIn
-		p.markArrival()
 		return pForward
 	}
 
@@ -943,7 +979,6 @@ func (p *scionPacketProcessor) process() disposition {
 			tt = ttBrTransit
 		}
 		p.pkt.trafficType = tt
-		p.markArrival()
 		return pForward
 	}
 
