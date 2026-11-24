@@ -2,6 +2,7 @@ package trust_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -223,6 +224,73 @@ func TestEngineVerifyBound(t *testing.T) {
 	}
 	if _, err := f.engine.VerifyBound(ctx, iaCore, nil, signedMsg); err != nil {
 		t.Errorf("bound verification rejected the signer's own IA: %v", err)
+	}
+}
+
+// countingRemote serves a trust database's TRCs and chains as the founder's
+// channel would, counting the fetches it answers, and renews nothing.
+type countingRemote struct {
+	db      trustdb.DB
+	fetches atomic.Int64
+}
+
+func (r *countingRemote) TRC(ctx context.Context, id cppki.TRCID) (cppki.SignedTRC, error) {
+	r.fetches.Add(1)
+	return r.db.SignedTRC(ctx, id)
+}
+
+func (r *countingRemote) Chains(
+	ctx context.Context, q trustdb.ChainQuery) ([][]*x509.Certificate, error) {
+
+	r.fetches.Add(1)
+	return r.db.Chains(ctx, q)
+}
+
+func (r *countingRemote) RenewChain(context.Context, *x509.CertificateRequest,
+	crypto.Signer, []*x509.Certificate) ([]*x509.Certificate, error) {
+
+	return nil, errors.New("the remote renews nothing")
+}
+
+// TestEngineVerifyRefusesAnotherISD checks the engine's ISD bound: a message
+// signed in another ISD, the signer's chain anchored in that ISD's own base
+// TRC and both served by the node's remote, is refused by every form of
+// verification before anything is fetched.
+func TestEngineVerifyRefusesAnotherISD(t *testing.T) {
+	f := newEngineFixture(t)
+	ctx := context.Background()
+	foreignDB := openTrustDB(t, t.TempDir())
+	foreignIA := addr.MustIAFrom(21, 0xff0000000002)
+	signer := trusttest.NewFounder(t, foreignDB, addr.MustIAFrom(21, 0xff0000000001)).
+		Engine(t, foreignIA)
+	signedMsg, err := signer.Sign(ctx, []byte("foreign"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &countingRemote{db: foreignDB}
+	engine := trust.NewEngine(iaNode, f.asKey, &trust.NetworkProvider{DB: f.db, Remote: remote},
+		trusttest.Unchecked{})
+
+	for name, verify := range map[string]func() error{
+		"Verify": func() error {
+			_, err := engine.Verify(ctx, signedMsg)
+			return err
+		},
+		"VerifyBound": func() error {
+			_, err := engine.VerifyBound(ctx, foreignIA, nil, signedMsg)
+			return err
+		},
+		"VerifyBoundAt": func() error {
+			_, err := engine.VerifyBoundAt(ctx, foreignIA, nil, signedMsg, time.Now())
+			return err
+		},
+	} {
+		if err := verify(); err == nil {
+			t.Errorf("%s accepted a signature of another ISD", name)
+		}
+	}
+	if n := remote.fetches.Load(); n != 0 {
+		t.Errorf("the remote answered %d fetches, want none", n)
 	}
 }
 

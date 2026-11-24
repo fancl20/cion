@@ -47,6 +47,9 @@ type Verifier struct {
 	// BoundIA when non-zero makes sure that only a signature originated from that IA
 	// can be valid.
 	BoundIA addr.IA
+	// BoundISD when non-zero makes sure that only a signature originated within
+	// that ISD can be valid, refusing any other before its TRC is reported.
+	BoundISD addr.ISD
 	// BoundServer binds a remote server to ask for missing crypto material.
 	BoundServer net.Addr
 	// Engine provides verified certificate chains.
@@ -92,6 +95,9 @@ func (v Verifier) Verify(ctx context.Context, signedMsg *cryptopb.SignedMessage,
 	}
 	if ia.IsWildcard() {
 		return nil, serrors.New("ISD-AS must not contain wildcard", "isd_as", ia)
+	}
+	if v.BoundISD != 0 && ia.ISD() != v.BoundISD {
+		return nil, serrors.New("signer outside the bound ISD", "expected", v.BoundISD, "actual", ia)
 	}
 	id := cppki.TRCID{ISD: ia.ISD(),
 		Base:   scrypto.Version(keyID.TrcBase),   // nolint - name from published protobuf

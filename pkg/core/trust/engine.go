@@ -36,7 +36,10 @@ const RotationThreshold = 30 * 24 * time.Hour
 // Engine composes the signer, verifier, and provider into the node's trust
 // interface: it signs control-plane messages with a signer backed by the
 // node's own chains, and verifies signatures against TRC-anchored chains
-// resolved through the provider.
+// resolved through the provider. Its verifications admit signers of the
+// node's own ISD alone: no chain of another ISD anchors in the TRC the node
+// pinned, so a signer claiming one is refused before the provider fetches
+// that ISD's TRC.
 type Engine struct {
 	// IA is the node's ISD-AS.
 	IA addr.IA
@@ -152,7 +155,8 @@ func (e *Engine) Verify(
 	associatedData ...[]byte,
 ) (*signed.Message, error) {
 
-	v := Verifier{Engine: e.Provider, chains: e.chains, notifies: e.notifies}
+	v := Verifier{Engine: e.Provider, chains: e.chains, notifies: e.notifies,
+		BoundISD: e.IA.ISD()}
 	return v.Verify(ctx, signedMsg, associatedData...)
 }
 
@@ -172,7 +176,7 @@ func (e *Engine) VerifyBound(
 ) (*signed.Message, error) {
 
 	v := Verifier{Engine: e.Provider, chains: e.chains, notifies: e.notifies,
-		BoundIA: ia, BoundServer: server}
+		BoundIA: ia, BoundISD: e.IA.ISD(), BoundServer: server}
 	return v.Verify(ctx, signedMsg, associatedData...)
 }
 
@@ -190,7 +194,7 @@ func (e *Engine) VerifyBoundAt(
 ) (*signed.Message, error) {
 
 	v := Verifier{Engine: e.Provider, notifies: e.notifies,
-		BoundIA: ia, BoundServer: server, At: at}
+		BoundIA: ia, BoundISD: e.IA.ISD(), BoundServer: server, At: at}
 	return v.Verify(ctx, signedMsg, associatedData...)
 }
 
