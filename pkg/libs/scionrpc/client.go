@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -95,52 +96,59 @@ func NewSCIONClient(
 	// packet, and a path the authority names, which keys the connection, need
 	// neither. (A request that times out on a dark connection leaves it
 	// pooled: only the connection's own silence closes it.) A connection
-	// dialed before the node held a chain retires once it holds one.
+	// dialed before the node held a chain retires once it holds one. The pool
+	// forgets an authority once its connection closed and no request rides
+	// it.
 	unchained := &unchainedConns{creds: cfg.Credentials}
 	leased := &leasedConns{lease: cfg.Lease, conns: make(map[string]leasedConn)}
-	quicConf := &quic.Config{
-		InitialPacketSize: 1200,
-		MaxIdleTimeout:    5 * time.Second,
-		KeepAlivePeriod:   2 * time.Second,
-	}
-	h3t := &http3.Transport{
-		QUICConfig: quicConf,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true, // per-dial verification against the TRC
-		},
-		Dial: func(ctx context.Context, authority string, tlsCfg *tls.Config,
-			quicCfg *quic.Config) (*quic.Conn, error) {
+	dial := func(ctx context.Context, authority string, quicCfg *quic.Config,
+		pooled func(pooledConn) bool) (*quic.Conn, error) {
 
-			peer, err := peerFromAuthority(authority)
-			if err != nil {
-				return nil, err
+		peer, err := peerFromAuthority(authority)
+		if err != nil {
+			return nil, err
+		}
+		var path scion.Leased
+		overLease := peer.Path == nil && cfg.Lease != nil
+		if overLease {
+			if path, err = cfg.Lease(peer.IA).Path(); err != nil {
+				overLease = false
 			}
-			var path scion.Leased
-			overLease := peer.Path == nil && cfg.Lease != nil
-			if overLease {
-				if path, err = cfg.Lease(peer.IA).Path(); err != nil {
-					overLease = false
-				}
-				peer.Path = path.Path
-			}
-			ephemeral := !holdsChain(ctx, cfg.Credentials)
-			conn, err := qclt.Dial(ctx, peer,
-				nativeClientTLS(peer.IA, cfg.Credentials, cfg.Key, verifyServer), quicCfg)
-			if err == nil && ephemeral {
-				unchained.track(conn)
-			}
-			if err == nil && cfg.Receivers != nil {
-				cfg.Receivers.record(peer.IA, chainAnchored(cfg.Credentials, peer.IA,
-					conn.ConnectionState().TLS.PeerCertificates))
-			}
-			if overLease {
-				leased.dialed(authorityKey(authority), peer.IA, path, conn, err)
-			}
-			return conn, err
-		},
+			peer.Path = path.Path
+		}
+		ephemeral := !holdsChain(ctx, cfg.Credentials)
+		conn, err := qclt.Dial(ctx, peer,
+			nativeClientTLS(peer.IA, cfg.Credentials, cfg.Key, verifyServer), quicCfg)
+		if err == nil && !pooled(conn) {
+			return nil, errUnpooled
+		}
+		if err == nil && ephemeral {
+			unchained.track(conn)
+		}
+		if err == nil && cfg.Receivers != nil {
+			cfg.Receivers.record(peer.IA, chainAnchored(cfg.Credentials, peer.IA,
+				conn.ConnectionState().TLS.PeerCertificates))
+		}
+		if overLease {
+			leased.dialed(authorityKey(authority), peer.IA, path, conn, err)
+		}
+		return conn, err
 	}
-	return &http.Client{Transport: &chainTransport{pool: h3t, unchained: unchained, leased: leased}}
+	pools := newAuthorityPools(func(dialed func(pooledConn) bool) connPool {
+		return &http3.Transport{
+			QUICConfig: &quic.Config{
+				InitialPacketSize: 1200,
+				MaxIdleTimeout:    5 * time.Second,
+				KeepAlivePeriod:   2 * time.Second,
+			},
+			Dial: func(ctx context.Context, authority string, _ *tls.Config,
+				quicCfg *quic.Config) (*quic.Conn, error) {
+
+				return dial(ctx, authority, quicCfg, dialed)
+			},
+		}
+	})
+	return &http.Client{Transport: &chainTransport{pool: pools, unchained: unchained, leased: leased}}
 }
 
 // unchainedConns holds the connections a client dialed while the node held
@@ -215,10 +223,125 @@ func (t *chainTransport) CloseIdleConnections() {
 	t.pool.CloseIdleConnections()
 }
 
-// connPool is a transport pooling connections: HTTP/3's, or a test's double.
+// connPool is a transport pooling connections: the authorities' pools, an
+// authority's HTTP/3 transport, or a test's double.
 type connPool interface {
 	http.RoundTripper
 	CloseIdleConnections()
+}
+
+// errUnpooled fails a dial whose transport the pools dropped while it ran,
+// its connection closed: no request rides it.
+var errUnpooled = errors.New("no request rides the dialed connection")
+
+// pooledConn is a connection a transport dialed: QUIC's, or a test's double.
+type pooledConn interface {
+	Context() context.Context
+	CloseWithError(code quic.ApplicationErrorCode, reason string) error
+}
+
+// authorityPools pools each authority's connection in a transport of its
+// own, and drops the transport once its connection closed and no request
+// rides it. A transport keeps a closed connection, with its TLS and stream
+// state, until a request to its authority fails over it, and an authority
+// names a one-hop dial's link or a route's path: a single transport shared
+// by every authority would keep a connection for each link and route the
+// client ever rode.
+type authorityPools struct {
+	// transport returns an authority's transport, which hands each
+	// connection its dials return to dialed before anything records it, and
+	// fails a dial whose connection dialed refuses.
+	transport func(dialed func(pooledConn) bool) connPool
+
+	mtx   sync.Mutex
+	pools map[string]*authorityPool
+}
+
+// authorityPool is an authority's transport, the connection its latest dial
+// returned — nil until one did — and the count of the requests riding it.
+type authorityPool struct {
+	connPool
+	conn   pooledConn
+	riders int
+}
+
+// newAuthorityPools returns pools holding no authority, which make each
+// authority's transport with transport.
+func newAuthorityPools(transport func(dialed func(pooledConn) bool) connPool) *authorityPools {
+	return &authorityPools{transport: transport, pools: make(map[string]*authorityPool)}
+}
+
+// RoundTrip rides the transport of the request's authority.
+func (a *authorityPools) RoundTrip(req *http.Request) (*http.Response, error) {
+	key := authorityKey(req.URL.Host)
+	p := a.ride(key)
+	defer a.leave(key, p)
+	return p.RoundTrip(req)
+}
+
+// ride returns the authority's transport, made where the pools hold none,
+// counting a request riding it.
+func (a *authorityPools) ride(key string) *authorityPool {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+	p := a.pools[key]
+	if p == nil {
+		p = &authorityPool{}
+		p.connPool = a.transport(func(conn pooledConn) bool { return a.dialed(key, p, conn) })
+		a.pools[key] = p
+	}
+	p.riders++
+	return p
+}
+
+// leave counts a request off the authority's transport, dropping the
+// transport once no request rides it and it holds no open connection.
+func (a *authorityPools) leave(key string, p *authorityPool) {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+	p.riders--
+	a.dropIdle(key, p)
+}
+
+// dialed takes conn as the connection of the authority's transport, whose
+// close drops the transport where no request rides it, and reports whether
+// it took it. A transport the pools dropped, its dial outliving the request
+// that gave up on it, closes conn and takes nothing: no request rides it.
+func (a *authorityPools) dialed(key string, p *authorityPool, conn pooledConn) bool {
+	a.mtx.Lock()
+	if a.pools[key] != p {
+		a.mtx.Unlock()
+		_ = conn.CloseWithError(0, "no request rides the connection")
+		return false
+	}
+	p.conn = conn
+	a.mtx.Unlock()
+	context.AfterFunc(conn.Context(), func() {
+		a.mtx.Lock()
+		defer a.mtx.Unlock()
+		a.dropIdle(key, p)
+	})
+	return true
+}
+
+// dropIdle drops the authority's transport where the pools hold it, no
+// request rides it, and its connection closed or never came; the mutex must
+// be held.
+func (a *authorityPools) dropIdle(key string, p *authorityPool) {
+	if a.pools[key] == p && p.riders == 0 && (p.conn == nil || p.conn.Context().Err() != nil) {
+		delete(a.pools, key)
+	}
+}
+
+// CloseIdleConnections closes every transport's connections no request
+// rides, each closed connection dropping its transport.
+func (a *authorityPools) CloseIdleConnections() {
+	a.mtx.Lock()
+	pools := slices.Collect(maps.Values(a.pools))
+	a.mtx.Unlock()
+	for _, p := range pools {
+		p.CloseIdleConnections()
+	}
 }
 
 // leasedConns holds the connections a client dialed over leases' paths, each
