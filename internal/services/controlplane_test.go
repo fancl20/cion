@@ -19,9 +19,16 @@ import (
 	"go.etcd.io/bbolt"
 
 	"github.com/fancl20/cion/internal/supervise"
+	"github.com/fancl20/cion/pkg/core/trust"
+	"github.com/fancl20/cion/pkg/core/trust/trusttest"
+	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/scion"
 	"github.com/fancl20/cion/pkg/libs/segment"
+	"github.com/fancl20/cion/pkg/modules/links"
+	linkbbolt "github.com/fancl20/cion/pkg/modules/links/impl/bbolt"
 	"github.com/fancl20/cion/pkg/modules/pathdb"
+	"github.com/fancl20/cion/pkg/modules/trustdb"
+	trustbbolt "github.com/fancl20/cion/pkg/modules/trustdb/impl/bbolt"
 )
 
 // TestOpenStateRefusesHeldDatabase checks a database another process holds
@@ -149,5 +156,160 @@ func TestFreshestUpCoresReadsTheSegmentsEndingAtTheNode(t *testing.T) {
 	got := n.freshestUpCores(map[addr.IA]bool{local: true, older: true, newer: true})
 	if diff := cmp.Diff([]addr.IA{newer, older}, got); diff != "" {
 		t.Errorf("the cores behind the node's segments (-want +got):\n%s", diff)
+	}
+}
+
+// TestIAPinningTrustDBRetriesAndClearsCrashLinks checks TRC-gated ISD-AS
+// persistence:
+//  1. Before any TRC for the ISD enters trust.db, InsertChain does not persist
+//     IAFile.
+//  2. If persisting IAFile fails transiently on InsertTRC, subsequent
+//     InsertChain refuses to store the chain while IAFile remains unwritten,
+//     and SignedTRC / InsertChain retry and succeed once persistence recovers.
+//  3. If a prior boot crashed after InsertTRC wrote trust.db and before
+//     PersistIA wrote IAFile, openState refuses to commit IAFile while links.db
+//     is held by another process, and once all locks succeed commits IAFile and
+//     clears stale links.db entries from the discarded boot.
+func TestIAPinningTrustDBRetriesAndClearsCrashLinks(t *testing.T) {
+	ctx := t.Context()
+	founderDB, err := trustbbolt.New(filepath.Join(t.TempDir(), "founder-trust.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = founderDB.Close() }()
+	founderIA := addr.MustIAFrom(20, 0xfd0000000001)
+	localIA := addr.MustIAFrom(20, 0xfd0000000077)
+	founder := trusttest.NewFounder(t, founderDB, founderIA)
+	_, chain := founder.Enroll(t, localIA)
+
+	rawDB, err := trustbbolt.New(filepath.Join(t.TempDir(), "trust.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	failPersist := false
+	persisted := false
+	wrapped := &iaPinningTrustDB{
+		DB:  rawDB,
+		isd: localIA.ISD(),
+		persist: func() error {
+			if failPersist {
+				return errors.New("disk full")
+			}
+			persisted = true
+			return nil
+		},
+	}
+	if _, err := wrapped.InsertChain(ctx, chain); err != nil {
+		t.Fatalf("InsertChain before TRC pin: %v", err)
+	}
+	if persisted {
+		t.Fatal("InsertChain persisted IAFile before any TRC for the ISD entered trust.db")
+	}
+
+	rawDB2, err := trustbbolt.New(filepath.Join(t.TempDir(), "trust2.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB2.Close() }()
+	wrapped.DB = rawDB2
+	failPersist = true
+	if _, err := wrapped.InsertTRC(ctx, founder.TRC); err == nil {
+		t.Fatal("InsertTRC succeeded despite failing persist")
+	}
+	if _, err := wrapped.InsertChain(ctx, chain); err == nil {
+		t.Fatal("InsertChain succeeded while IAFile persistence was failing")
+	}
+	if stored, err := rawDB2.Chains(ctx, trustdb.ChainQuery{IA: localIA}); err != nil || len(stored) != 0 {
+		t.Fatalf("InsertChain wrote chain before IAFile persisted: %v (%v)", stored, err)
+	}
+	if _, err := wrapped.SignedTRC(ctx, trust.NewestTRCID(localIA.ISD())); err == nil {
+		t.Fatal("SignedTRC succeeded while IAFile persistence was failing")
+	}
+	failPersist = false
+	if got, err := wrapped.SignedTRC(ctx, trust.NewestTRCID(localIA.ISD())); err != nil || got.IsZero() {
+		t.Fatalf("SignedTRC after persist recovery = %v (%v), want pinned TRC", got, err)
+	}
+	if !persisted {
+		t.Fatal("SignedTRC did not retry and commit pending IAFile")
+	}
+	if _, err := wrapped.InsertChain(ctx, chain); err != nil {
+		t.Fatalf("InsertChain after persist recovery: %v", err)
+	}
+
+	// Crash window between InsertTRC and PersistIA: trust.db already holds the
+	// TRC and links.db holds a stale candidate from the aborted boot while
+	// IAFile is absent on disk.
+	crashState := t.TempDir()
+	preTrust, err := trustbbolt.New(filepath.Join(crashState, "trust.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preTrust.InsertTRC(ctx, founder.TRC); err != nil {
+		t.Fatal(err)
+	}
+	_ = preTrust.Close()
+
+	preLinks, err := linkbbolt.New(filepath.Join(crashState, "links.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preLinks.Insert(ctx, &links.Link{
+		NeighborIA: founderIA,
+		Local:      netip.MustParseAddrPort("127.0.0.1:31001"),
+		Remote:     netip.MustParseAddrPort("127.0.0.1:31002"),
+		State:      links.StateCandidate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = preLinks.Close()
+
+	// If another process holds links.db, openState must fail before committing
+	// IAFile over the still-locked stale links.
+	heldLinks, err := bbolt.Open(filepath.Join(crashState, "links.db"), 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		heldGroup, _ := supervise.New(t.Context())
+		defer func() { _ = heldGroup.Stop() }()
+		nHeld := &node{
+			cfg:        resolvedConfig{NodeConfig: NodeConfig{State: crashState}},
+			ident:      identity{ia: localIA},
+			bus:        bus.New(),
+			linkNudges: make(chan struct{}, 1),
+			group:      heldGroup,
+		}
+		nHeld.iaPending.Store(true)
+		err := nHeld.openState(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "another process holds links.db") {
+			t.Fatalf("openState with held links.db = %v, want lock refusal", err)
+		}
+		if onDisk, err := trust.LoadIA(crashState); err != nil || !onDisk.IsZero() {
+			t.Fatalf("IAFile after failed openState = %v (%v), want uncommitted zero", onDisk, err)
+		}
+	})
+	_ = heldLinks.Close()
+
+	group, _ := supervise.New(ctx)
+	defer func() { _ = group.Stop() }()
+	n := &node{
+		cfg:        resolvedConfig{NodeConfig: NodeConfig{State: crashState}},
+		ident:      identity{ia: localIA},
+		bus:        bus.New(),
+		linkNudges: make(chan struct{}, 1),
+		group:      group,
+	}
+	n.iaPending.Store(true)
+	if err := n.openState(ctx); err != nil {
+		t.Fatalf("openState after crash window: %v", err)
+	}
+	if onDisk, err := trust.LoadIA(crashState); err != nil || onDisk != localIA {
+		t.Fatalf("IAFile after crash-window openState = %v (%v), want %v", onDisk, err, localIA)
+	}
+	if entries, err := n.linkStore.All(ctx); err != nil {
+		t.Fatal(err)
+	} else if len(entries) != 0 {
+		t.Fatalf("links.db after crash-window openState = %v, want stale entries cleared", entries)
 	}
 }

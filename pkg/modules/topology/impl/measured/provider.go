@@ -112,8 +112,12 @@ type Provider struct {
 	selfMtx sync.Mutex
 
 	// bootstrap is the first start's completed rendezvous, the seed it
-	// taught both sides landing complete.
+	// taught both sides landing complete; burned holds link addresses whose
+	// rendezvous echo answered on a rejected neighbor during CompleteIdentity
+	// so neither later candidates nor Seed reuse a port an unaccepted peer
+	// already targets.
 	bootstrap *bootstrapped
+	burned    []*links.Link
 
 	// stranded records the selection loop's finding that no directory
 	// candidate answered the window's probe: the joiner's dial loop then
@@ -393,41 +397,73 @@ func (z *Provider) CompleteIdentity(ctx context.Context, ia addr.IA) (addr.IA, e
 		return ia, fmt.Errorf("a non-core's first start needs at least one --topology.neighbor")
 	}
 	// The store opens after the completed identity persists, and a first
-	// start's table holds nothing: no entry holds a port yet.
-	local, err := AllocateLinkAddr(z.cfg.Sockets, z.cfg.ControlHost, nil)
-	if err != nil {
-		return ia, err
-	}
+	// start's table holds nothing: no entry holds a port yet. A local port
+	// whose first echo received a reply from a neighbor that is then rejected
+	// is burned so its acceptor and NAT pinhole cannot steer traffic into a
+	// later neighbor's link socket.
+	z.burned = nil
+	var local netip.AddrPort
+	needLocal := true
 	for _, s := range z.cfg.Neighbors {
 		target, err := ParseRendezvousAddr(s)
 		if err != nil {
 			return ia, fmt.Errorf("parsing --topology.neighbor %q: %w", s, err)
+		}
+		if needLocal {
+			local, err = AllocateLinkAddr(z.cfg.Sockets, z.cfg.ControlHost, z.burned)
+			if err != nil {
+				return ia, err
+			}
+			needLocal = false
 		}
 		// Both dials bind the link address the seed will claim — the socket
 		// that will serve — so the mapping the acceptor observes is the one
 		// the link keeps; the socket is held for each round trip alone.
 		reply, _, _, err := RendezvousEcho(ctx, z.cfg.Sockets, local, target, addr.IA(0), local)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ia, ctxErr
+			}
 			slog.Warn("The bootstrap neighbor's rendezvous did not answer",
 				"rendezvous", target, "err", err)
 			continue
 		}
-		if reply.IA.ISD() != ia.ISD() {
-			if completed, err := addr.IAFrom(reply.IA.ISD(), ia.AS()); err != nil {
-				return ia, err
-			} else {
-				slog.Info("Completed the identity with the network's ISD",
-					"isd_as", completed, "provisional", ia)
-				ia = completed
-			}
+		if reply.IA.IsWildcard() {
+			z.burned = append(z.burned, &links.Link{Local: local, State: links.StateCandidate})
+			needLocal = true
+			slog.Warn("Rejecting bootstrap neighbor reply with wildcard ISD-AS",
+				"rendezvous", target, "neighbor", reply.IA)
+			continue
+		}
+		candidate := ia
+		if reply.IA.ISD() != candidate.ISD() {
+			candidate = addr.MustIAFrom(reply.IA.ISD(), candidate.AS())
 		}
 		// The named dial again, so the acceptor's entry carries the identity
 		// the first claimed zero: a link whose entry names no neighbor
 		// serves no beacons, and the exchange is the one place left to name
 		// it. The reply re-answers the same entry's addresses.
-		reply, observed, _, err := RendezvousEcho(ctx, z.cfg.Sockets, local, target, ia, local)
+		reply, observed, _, err := RendezvousEcho(ctx, z.cfg.Sockets, local, target, candidate, local)
 		if err != nil {
-			return ia, fmt.Errorf("naming the bootstrap neighbor's entry: %w", err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ia, ctxErr
+			}
+			z.burned = append(z.burned, &links.Link{Local: local, State: links.StateCandidate})
+			needLocal = true
+			slog.Warn("Naming the bootstrap neighbor's entry did not complete",
+				"rendezvous", target, "err", err)
+			continue
+		}
+		if reply.IA.IsWildcard() || reply.IA.ISD() != candidate.ISD() {
+			z.burned = append(z.burned, &links.Link{Local: local, State: links.StateCandidate})
+			needLocal = true
+			slog.Warn("Rejecting bootstrap neighbor naming reply with invalid or mismatched ISD",
+				"rendezvous", target, "neighbor", reply.IA, "expected_isd", candidate.ISD())
+			continue
+		}
+		if candidate != ia {
+			slog.Info("Completed the identity with the network's ISD",
+				"isd_as", candidate, "provisional", ia)
 		}
 		z.bootstrap = &bootstrapped{
 			target: target,
@@ -435,7 +471,7 @@ func (z *Provider) CompleteIdentity(ctx context.Context, ia addr.IA) (addr.IA, e
 			local:  local,
 			remote: recordedLinkAddr(reply.LinkAddr, observed),
 		}
-		return ia, nil
+		return candidate, nil
 	}
 	return ia, fmt.Errorf("no bootstrap neighbor answered its rendezvous; " +
 		"retry once one does")
@@ -469,6 +505,14 @@ func (z *Provider) Seed(ctx context.Context) error {
 	if len(z.cfg.Neighbors) == 0 {
 		return nil
 	}
+	held := slices.Clone(entries)
+	held = append(held, z.burned...)
+	if z.bootstrap != nil {
+		held = append(held, &links.Link{
+			Local: z.bootstrap.local,
+			State: links.StateCandidate,
+		})
+	}
 	for _, s := range z.cfg.Neighbors {
 		rendezvous, err := ParseRendezvousAddr(s)
 		if err != nil {
@@ -495,12 +539,11 @@ func (z *Provider) Seed(ctx context.Context) error {
 			if err := z.env.Store.Insert(ctx, seed); err != nil {
 				return err
 			}
-			entries = append(entries, seed)
 			slog.Info("Seeded the bootstrapped neighbor", "neighbor", b.reply.IA,
 				"rendezvous", rendezvous)
 			continue
 		}
-		local, err := AllocateLinkAddr(z.cfg.Sockets, z.cfg.ControlHost, entries)
+		local, err := AllocateLinkAddr(z.cfg.Sockets, z.cfg.ControlHost, held)
 		if err != nil {
 			return err
 		}
@@ -512,7 +555,7 @@ func (z *Provider) Seed(ctx context.Context) error {
 		if err := z.env.Store.Insert(ctx, seed); err != nil {
 			return err
 		}
-		entries = append(entries, seed)
+		held = append(held, seed)
 		slog.Info("Seeded a bootstrap neighbor", "rendezvous", rendezvous)
 	}
 	return nil
@@ -975,6 +1018,12 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 		reply, observed, _, err := RendezvousEcho(ctx, z.cfg.Sockets, local, target, z.env.IA, local)
 		if err != nil {
 			slog.Debug("Rendezvous dial", "rendezvous", target, "err", err)
+			z.joinDials.Tried(l.IfID, now)
+			continue
+		}
+		if reply.IA.IsWildcard() || (!z.env.IA.IsZero() && reply.IA.ISD() != z.env.IA.ISD()) {
+			slog.Warn("Rejecting rendezvous reply with invalid or mismatched ISD",
+				"rendezvous", target, "neighbor", reply.IA, "expected_isd", z.env.IA.ISD())
 			z.joinDials.Tried(l.IfID, now)
 			continue
 		}

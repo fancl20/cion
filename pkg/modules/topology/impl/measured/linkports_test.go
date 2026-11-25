@@ -79,6 +79,19 @@ func TestLinkBandBelowEphemeralRange(t *testing.T) {
 	}
 }
 
+// stubDualStackConn simulates a dual-stack wildcard UDP bind returning
+// [::]:port without touching host kernel sockets.
+type stubDualStackConn struct {
+	underlay.UDPConn
+	port int
+}
+
+func (c stubDualStackConn) LocalAddr() *net.UDPAddr {
+	return &net.UDPAddr{IP: net.IPv6zero, Port: c.port}
+}
+
+func (c stubDualStackConn) Close() error { return nil }
+
 // TestAllocateLinkAddrSkipsHeldPorts checks what an allocation skips: with
 // the live entries holding every port of the band but two and a socket
 // holding one of the two, every draw takes the other, whatever its offset;
@@ -109,6 +122,35 @@ func TestAllocateLinkAddrSkipsHeldPorts(t *testing.T) {
 	live := &links.Link{Local: want, State: links.StateEstablished}
 	if got, err := AllocateLinkAddr(underlay.Kernel, bandHost, append(entries, live)); err == nil {
 		t.Errorf("an allocation over a band held whole returned %v", got)
+	}
+
+	// On wildcard 0.0.0.0, dual-stack UDP binds record [::]:port; holding
+	// [::]:port across all ports but one leaves only that one free on 0.0.0.0.
+	wildFree := uint16(LinkPortBase + 777)
+	var wildHeld []*links.Link
+	for port := uint16(LinkPortBase); port < LinkPortBase+LinkPortSpan; port++ {
+		if port == wildFree {
+			continue
+		}
+		wildHeld = append(wildHeld, &links.Link{
+			Local: netip.AddrPortFrom(netip.IPv6Unspecified(), port),
+			State: links.StateCandidate,
+		})
+	}
+	wildSockets := underlay.Sockets{
+		ListenUDP: func(listen *net.UDPAddr, _ netip.AddrPort) (underlay.UDPConn, error) {
+			return stubDualStackConn{port: listen.Port}, nil
+		},
+	}
+	wantWild := netip.AddrPortFrom(netip.IPv6Unspecified(), wildFree)
+	for range 10 {
+		got, err := AllocateLinkAddr(wildSockets, netip.IPv4Unspecified(), wildHeld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != wantWild {
+			t.Fatalf("wildcard allocation = %v, want %v", got, wantWild)
+		}
 	}
 }
 

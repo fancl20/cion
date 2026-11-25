@@ -48,7 +48,9 @@ type Provider interface {
 	// measured provider's from a bootstrap neighbor's rendezvous reply, the
 	// file provider's from the link-set's first entry — returning the
 	// completed ISD-AS. The founding core's draw is its network's name
-	// already; it returns unchanged. The assembly persists what returns.
+	// already; it returns unchanged. Founding cores, joining cores, and static
+	// link-set nodes persist the returned identity at once, while measured
+	// local joiners persist it once TRC verification confirms the ISD.
 	CompleteIdentity(ctx context.Context, ia addr.IA) (addr.IA, error)
 	// Wire delivers the environment the node's phases built, after identity
 	// completed and before Seed, Mounts, and Run.

@@ -36,10 +36,16 @@ func AllocateLinkAddr(
 	sockets underlay.Sockets, host netip.Addr, entries []*links.Link,
 ) (netip.AddrPort, error) {
 
+	host = host.Unmap()
 	held := make(map[netip.AddrPort]bool, len(entries))
 	for _, l := range entries {
-		if l.Live() {
-			held[l.Local] = true
+		if !l.Live() {
+			continue
+		}
+		held[l.Local] = true
+		localHost := l.Local.Addr().Unmap()
+		if localHost == host || (host.IsUnspecified() && localHost.IsUnspecified()) {
+			held[netip.AddrPortFrom(host, l.Local.Port())] = true
 		}
 	}
 	start := rand.IntN(LinkPortSpan)

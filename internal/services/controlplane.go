@@ -3,11 +3,13 @@ package services
 import (
 	"cmp"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"github.com/fancl20/cion/pkg/modules/pathdb"
 	pathdbbbolt "github.com/fancl20/cion/pkg/modules/pathdb/impl/bbolt"
 	"github.com/fancl20/cion/pkg/modules/topology"
+	"github.com/fancl20/cion/pkg/modules/trustdb"
 	trustbbolt "github.com/fancl20/cion/pkg/modules/trustdb/impl/bbolt"
 )
 
@@ -86,12 +89,13 @@ const storeLockTimeout = time.Second
 // provider seeds it — the first-start neighbor requirement being the
 // provider's to satisfy, by a --topology.neighbor or a non-empty link-set.
 func (n *node) openState(ctx context.Context) error {
-	trustDB, err := openStore(n.cfg.State, "trust.db", trustbbolt.New)
+	uncommitted := n.iaPending.Load()
+	rawTrustDB, err := openStore(n.cfg.State, "trust.db", trustbbolt.New)
 	if err != nil {
 		return fmt.Errorf("opening trust DB: %w", err)
 	}
-	n.group.Own("trust database", trustDB.Close)
-	n.trustDB = trustDB
+	n.group.Own("trust database", rawTrustDB.Close)
+	n.trustDB = rawTrustDB
 	memberStore, err := openStore(n.cfg.State, "membership.db", membership.OpenStore)
 	if err != nil {
 		return fmt.Errorf("opening membership store: %w", err)
@@ -113,11 +117,105 @@ func (n *node) openState(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("opening link DB: %w", err)
 	}
+	if uncommitted {
+		// Any stored link entries belong to a prior boot that never committed
+		// IAFile (whose drawn AS was discarded on this boot); clear them after
+		// acquiring the file lock so held-database detection stays intact while
+		// Seed starts clean.
+		entries, err := linkStore.All(ctx)
+		if err != nil {
+			_ = linkStore.Close()
+			return fmt.Errorf("reading uncommitted link DB: %w", err)
+		}
+		if len(entries) > 0 {
+			_ = linkStore.Close()
+			if err := os.Remove(filepath.Join(n.cfg.State, "links.db")); err != nil {
+				return fmt.Errorf("clearing uncommitted link DB: %w", err)
+			}
+			linkStore, err = openStore(n.cfg.State, "links.db", linkbbolt.New)
+			if err != nil {
+				return fmt.Errorf("reopening link DB: %w", err)
+			}
+		}
+	}
 	n.group.Own("link database", linkStore.Close)
 	// Every write to the store, whoever makes it, signals the generation
 	// swap and the link state's next publish.
 	n.linkStore = links.Notifying(linkStore, n.notifyLinkChange)
+	if uncommitted {
+		// Commit or arm TRC-gated IAFile persistence only after every store
+		// lock succeeds and stale uncommitted links are cleared, so a held or
+		// unwritable links.db cannot leave IAFile persisted over stale links.
+		newest, err := rawTrustDB.SignedTRC(ctx, trust.NewestTRCID(n.ident.ia.ISD()))
+		if err != nil {
+			return fmt.Errorf("reading pinned TRC: %w", err)
+		}
+		if !newest.IsZero() {
+			if err := n.commitPendingIA(); err != nil {
+				return fmt.Errorf("persisting verified ISD-AS: %w", err)
+			}
+		} else {
+			n.trustDB = &iaPinningTrustDB{
+				DB:      rawTrustDB,
+				isd:     n.ident.ia.ISD(),
+				persist: n.commitPendingIA,
+			}
+		}
+	}
 	return nil
+}
+
+// iaPinningTrustDB commits a first-start local joiner's adopted ISD-AS to
+// IAFile once a verified TRC for that ISD is present in the trust database,
+// retrying on subsequent TRC reads or chain writes if a transient filesystem
+// error prevented the initial write.
+type iaPinningTrustDB struct {
+	trustdb.DB
+	isd     addr.ISD
+	persist func() error
+}
+
+func (d *iaPinningTrustDB) InsertTRC(ctx context.Context, trc cppki.SignedTRC) (bool, error) {
+	inserted, err := d.DB.InsertTRC(ctx, trc)
+	if err != nil {
+		return false, err
+	}
+	if trc.TRC.ID.ISD == d.isd {
+		if err := d.persist(); err != nil {
+			return inserted, fmt.Errorf("persisting verified ISD-AS: %w", err)
+		}
+	}
+	return inserted, nil
+}
+
+func (d *iaPinningTrustDB) SignedTRC(ctx context.Context, id cppki.TRCID) (cppki.SignedTRC, error) {
+	trc, err := d.DB.SignedTRC(ctx, id)
+	if err != nil || trc.IsZero() {
+		return trc, err
+	}
+	if trc.TRC.ID.ISD == d.isd {
+		if err := d.persist(); err != nil {
+			return cppki.SignedTRC{}, fmt.Errorf("persisting verified ISD-AS: %w", err)
+		}
+	}
+	return trc, nil
+}
+
+func (d *iaPinningTrustDB) InsertChain(ctx context.Context, chain []*x509.Certificate) (bool, error) {
+	if len(chain) > 0 {
+		if ia, err := cppki.ExtractIA(chain[0].Subject); err == nil && ia.ISD() == d.isd {
+			trc, err := d.DB.SignedTRC(ctx, trust.NewestTRCID(d.isd))
+			if err != nil {
+				return false, err
+			}
+			if !trc.IsZero() {
+				if err := d.persist(); err != nil {
+					return false, fmt.Errorf("persisting verified ISD-AS: %w", err)
+				}
+			}
+		}
+	}
+	return d.DB.InsertChain(ctx, chain)
 }
 
 // openStore opens the named database under the state directory, a lock

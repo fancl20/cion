@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1701,4 +1702,101 @@ func wiredProvider(t *testing.T, ia addr.IA, entries ...*links.Link) (*Provider,
 		}
 	}
 	return z, store
+}
+
+func TestDialJoinsRejectsWildcardAndCrossISD(t *testing.T) {
+	wildcardAcceptor := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = addr.MustIAFrom(20, 0) // wildcard AS
+		cfg.MinInterval = time.Nanosecond
+	})
+	foreignAcceptor := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = addr.MustIAFrom(21, 0xfd0000000039) // mismatched ISD
+		cfg.MinInterval = time.Nanosecond
+	})
+	validISD := addr.MustIAFrom(22, 0xfd0000000038)
+	validAcceptor := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = validISD
+		cfg.MinInterval = time.Nanosecond
+	})
+
+	// CompleteIdentity skips a neighbor returning a wildcard IA, rotates off
+	// the local port burned on that neighbor's reply, succeeds on the
+	// following valid neighbor, and Seed reserves both the burned port and
+	// z.bootstrap.local when allocating preceding neighbors' seed ports.
+	p1, p2, p3 := uint16(LinkPortBase+201), uint16(LinkPortBase+202), uint16(LinkPortBase+203)
+	narrowSockets := underlay.Sockets{
+		ListenUDP: func(local *net.UDPAddr, remoteHint netip.AddrPort) (underlay.UDPConn, error) {
+			if local != nil && local.Port >= LinkPortBase && local.Port < LinkPortBase+LinkPortSpan {
+				p := uint16(local.Port)
+				if p != p1 && p != p2 && p != p3 {
+					return nil, syscall.EADDRINUSE
+				}
+			}
+			return underlay.Kernel.NewUDP(local, remoteHint)
+		},
+	}
+	for range 10 {
+		zComplete, err := New(Config{
+			Neighbors:   []string{wildcardAcceptor.addr.String(), validAcceptor.addr.String()},
+			ControlHost: bandHost,
+			Sockets:     narrowSockets,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completed, err := zComplete.CompleteIdentity(context.Background(), zeroconfDraw)
+		if err != nil {
+			t.Fatalf("CompleteIdentity past wildcard neighbor: %v", err)
+		}
+		if completed.ISD() != validISD.ISD() {
+			t.Fatalf("completed ISD = %d, want %d", completed.ISD(), validISD.ISD())
+		}
+		if len(zComplete.burned) != 1 || zComplete.burned[0].Local == zComplete.bootstrap.local {
+			t.Fatalf("CompleteIdentity reused burned port: burned=%v bootstrap=%v",
+				zComplete.burned, zComplete.bootstrap.local)
+		}
+		seedStore := memory.New()
+		zComplete.Wire(topology.Environment{IA: completed, Store: seedStore, Bus: bus.New()})
+		if err := zComplete.Seed(context.Background()); err != nil {
+			t.Fatalf("Seed after skipped first neighbor: %v", err)
+		}
+		seeded, err := seedStore.All(context.Background())
+		if err != nil || len(seeded) != 2 {
+			t.Fatalf("seeded entries = %v (%v), want 2", seeded, err)
+		}
+		for _, e := range seeded {
+			if e.Local == zComplete.burned[0].Local {
+				t.Fatalf("Seed reused burned local port %v on %+v", e.Local, e)
+			}
+		}
+	}
+
+	// dialJoins rejects both wildcard and cross-ISD replies without mutating
+	// candidate entries.
+	localIA := addr.MustIAFrom(20, 0xfd0000000055)
+	z, store := wiredProvider(t, localIA,
+		&links.Link{
+			Local:      linkAddr(t),
+			Rendezvous: wildcardAcceptor.addr,
+			State:      links.StateCandidate,
+		},
+		&links.Link{
+			Local:      linkAddr(t),
+			Rendezvous: foreignAcceptor.addr,
+			State:      links.StateCandidate,
+		},
+	)
+	landed := z.dialJoins(context.Background())
+	if len(landed) != 0 {
+		t.Fatalf("dialJoins landed %v, want wildcard and cross-ISD replies rejected", landed)
+	}
+	entries, err := store.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.NeighborIA.IsZero() || e.Remote.IsValid() {
+			t.Errorf("rejected rendezvous reply mutated candidate entry: %+v", e)
+		}
+	}
 }

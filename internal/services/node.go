@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/scionproto/scion/pkg/addr"
 
@@ -47,6 +48,11 @@ type node struct {
 	ident   identity
 	opts    DataplaneOptions
 	sockets underlay.Sockets
+	// iaPending marks a first-start measured local joiner whose adopted ISD-AS
+	// awaits TRC verification before persisting to IAFile; iaPersistMtx
+	// serializes its one-time commit.
+	iaPending    atomic.Bool
+	iaPersistMtx sync.Mutex
 
 	// topology is the loaded source module: the measured provider by
 	// default, the file provider when --topology.link-set names a link-set. It
@@ -299,14 +305,20 @@ func setupNode(
 		// The one moment before the phases: the provider completes the
 		// provisional ISD draw — the measured provider's from a bootstrap
 		// neighbor's reply, the file provider's from the link-set's first
-		// entry — and the founding core's draw is final already; either
-		// way the completed identity persists before anything assembles.
+		// entry — and the founding core's draw is final already. Founding
+		// cores, joining cores (whose voting and root certificates bind the
+		// completed ISD-AS at assembly), and static link-set nodes persist at
+		// once; a measured local joiner defers writing IAFile until a verified
+		// TRC of the adopted ISD enters trust.db, so an unauthenticated UDP
+		// reply cannot permanently lock the state directory to a spoofed ISD.
 		ia, err := n.topology.CompleteIdentity(ctx, n.ident.ia)
 		if err != nil {
 			return nil, err
 		}
 		n.ident.ia = ia
-		if err := trust.PersistIA(n.cfg.State, ia); err != nil {
+		if n.cfg.role == trust.ASTypeNormal && n.cfg.LinkSet == "" {
+			n.iaPending.Store(true)
+		} else if err := trust.PersistIA(n.cfg.State, ia); err != nil {
 			return nil, err
 		}
 	}
@@ -326,6 +338,23 @@ func setupNode(
 		return nil, err
 	}
 	return n, nil
+}
+
+func (n *node) commitPendingIA() error {
+	if !n.iaPending.Load() {
+		return nil
+	}
+	n.iaPersistMtx.Lock()
+	defer n.iaPersistMtx.Unlock()
+	if !n.iaPending.Load() {
+		return nil
+	}
+	if err := trust.PersistIA(n.cfg.State, n.ident.ia); err != nil {
+		return err
+	}
+	n.iaPending.Store(false)
+	slog.Info("Persisted verified ISD-AS after TRC pinning", "isd_as", n.ident.ia)
+	return nil
 }
 
 // start launches the node's loops on its group, each under its policy: the
