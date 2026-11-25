@@ -222,6 +222,7 @@ func (n *node) selectProvider() error {
 	cfg := measured.Config{
 		Core:        founding,
 		Neighbors:   n.cfg.Neighbors,
+		Domain:      n.cfg.Domain,
 		ControlHost: n.cfg.controlAddr.Addr(),
 		NewConn: func() (*scion.Conn, error) {
 			return n.controlConn(0)
@@ -234,12 +235,6 @@ func (n *node) selectProvider() error {
 			Selection:        n.cfg.Pacing.Selection,
 			CandidateWindow:  n.cfg.Pacing.CandidateWindow,
 		},
-	}
-	if founding {
-		// The founding core's host derives from its own domain; a joiner's —
-		// the joining core included — is the host its directories' peers see
-		// it at.
-		cfg.Domain = n.cfg.Domain
 	}
 	provider, err := measured.New(cfg)
 	if err != nil {
@@ -296,32 +291,11 @@ func setupNode(
 		hostConn:    hostConn,
 		group:       group,
 	}
-	if err := n.selectProvider(); err != nil {
+	if err := n.prepareTopology(ctx, created); err != nil {
 		return nil, err
 	}
 	n.wildcardHost = newWildcardHost(n.bus.Self(), n.bus.Links(), n.sockets)
 	n.ecn = scion.NewECN()
-	if created {
-		// The one moment before the phases: the provider completes the
-		// provisional ISD draw — the measured provider's from a bootstrap
-		// neighbor's reply, the file provider's from the link-set's first
-		// entry — and the founding core's draw is final already. Founding
-		// cores, joining cores (whose voting and root certificates bind the
-		// completed ISD-AS at assembly), and static link-set nodes persist at
-		// once; a measured local joiner defers writing IAFile until a verified
-		// TRC of the adopted ISD enters trust.db, so an unauthenticated UDP
-		// reply cannot permanently lock the state directory to a spoofed ISD.
-		ia, err := n.topology.CompleteIdentity(ctx, n.ident.ia)
-		if err != nil {
-			return nil, err
-		}
-		n.ident.ia = ia
-		if n.cfg.role == trust.ASTypeNormal && n.cfg.LinkSet == "" {
-			n.iaPending.Store(true)
-		} else if err := trust.PersistIA(n.cfg.State, ia); err != nil {
-			return nil, err
-		}
-	}
 	if err := n.setupMetrics(); err != nil {
 		return nil, err
 	}

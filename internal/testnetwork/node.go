@@ -31,6 +31,7 @@ var fastPacing = services.NodePacing{
 	Directory:        100 * time.Millisecond,
 	DirectorySummary: 2 * time.Second,
 	RendezvousRate:   10 * time.Millisecond,
+	BroadcastWait:    50 * time.Millisecond,
 	LinkSetPoll:      100 * time.Millisecond,
 	BFD:              liveness.BFDTransmissionInterval,
 }

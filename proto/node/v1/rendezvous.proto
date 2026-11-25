@@ -24,6 +24,12 @@ message RendezvousRequest {
   // padding fills a binding request past the longest binding reply, so the
   // reply it buys is never larger than itself.
   bytes padding = 5;
+  // domain_tag is the 32-byte SHA-256 digest of the network's trust domain on
+  // a broadcast discovery binding probe; empty otherwise. An acceptor answers
+  // a tagged binding probe only when its own trust domain matches and its
+  // trust engine holds a locally valid TRC-anchored operational certificate
+  // chain.
+  bytes domain_tag = 6;
 }
 
 // RendezvousReply answers a request: the nonce, the acceptor's ISD-AS, and

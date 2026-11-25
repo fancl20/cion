@@ -451,3 +451,98 @@ func TestBindRefusesAHostTheStackLacks(t *testing.T) {
 		t.Errorf("a bind on a held port = %v, want EADDRINUSE", err)
 	}
 }
+
+func TestBroadcastStaysWithinL2Domain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := New(t, UDPOnly())
+		insideSibling := netip.MustParseAddr("127.0.1.19")
+		otherSubnet := netip.MustParseAddr("127.0.2.11")
+		nat := f.NAT(PortRestricted, gatewayAddr, insideAddr, insideSibling, routerInside)
+		router := nat.Router(routerInside)
+
+		inA := f.Node(insideAddr)
+		inB := f.Node(insideSibling)
+		outA := f.Node(upstreamAddr)
+		outB := f.Node(strangerAddr)
+		far := f.Node(otherSubnet)
+
+		bcasts, err := inA.Sockets().Broadcasts()
+		if err != nil || len(bcasts) != 1 || bcasts[0] != netip.MustParseAddr("255.255.255.255") {
+			t.Fatalf("Broadcasts() = %v (%v), want [255.255.255.255]", bcasts, err)
+		}
+
+		const port = 30043
+		bindFixed := func(n *Node, ip netip.Addr) underlay.UDPConn {
+			t.Helper()
+			c, err := n.Sockets().NewUDP(
+				net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port)), netip.AddrPort{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			return c
+		}
+		cInA := bindFixed(inA, insideAddr)
+		cInB := bindFixed(inB, insideSibling)
+		cRouter := bindFixed(router, netip.IPv4Unspecified())
+		cOutA := bindFixed(outA, upstreamAddr)
+		cOutB := bindFixed(outB, strangerAddr)
+		cFar := bindFixed(far, otherSubnet)
+
+		bcastDst := netip.AddrPortFrom(bcasts[0], port)
+		send(t, cInA, bcastDst, "inside-lan")
+		if got, from := recv(t, cInB, testWait); got != "inside-lan" || from.Addr() != insideAddr {
+			t.Fatalf("inside sibling received %q from %v, want inside-lan from %v", got, from, insideAddr)
+		}
+		if got, from := recv(t, cRouter, testWait); got != "inside-lan" || from.Addr() != insideAddr {
+			t.Fatalf("router received %q from %v, want inside-lan from %v", got, from, insideAddr)
+		}
+		for name, c := range map[string]underlay.UDPConn{
+			"sender itself": cInA,
+			"outside NAT":   cOutA,
+			"other /24":     cFar,
+		} {
+			if got, _ := recv(t, c, 20*time.Millisecond); got != "" {
+				t.Errorf("%s received %q across an L2 boundary", name, got)
+			}
+		}
+
+		lift := f.Cut(insideAddr, insideSibling)
+		send(t, cInA, bcastDst, "cut-lan")
+		if got, _ := recv(t, cInB, 20*time.Millisecond); got != "" {
+			t.Fatalf("cut sibling received %q", got)
+		}
+		if got, _ := recv(t, cRouter, testWait); got != "cut-lan" {
+			t.Fatalf("uncut router received %q, want cut-lan", got)
+		}
+		lift()
+
+		send(t, cRouter, bcastDst, "router-bcast")
+		if got, from := recv(t, cInA, testWait); got != "router-bcast" || from.Addr() != routerInside {
+			t.Fatalf("inside host received %q from %v, want router-bcast from %v", got, from, routerInside)
+		}
+		if got, from := recv(t, cInB, testWait); got != "router-bcast" || from.Addr() != routerInside {
+			t.Fatalf("inside sibling received %q from %v, want router-bcast from %v", got, from, routerInside)
+		}
+		if got, from := recv(t, cOutA, testWait); got != "router-bcast" || from.Addr() != gatewayAddr {
+			t.Fatalf("outside host received %q from %v, want router-bcast from %v", got, from, gatewayAddr)
+		}
+		_, _ = recv(t, cOutB, testWait)
+
+		send(t, cOutA, bcastDst, "outside-lan")
+		if got, from := recv(t, cOutB, testWait); got != "outside-lan" || from.Addr() != upstreamAddr {
+			t.Fatalf("outside peer received %q from %v, want outside-lan from %v", got, from, upstreamAddr)
+		}
+		_, _ = recv(t, cRouter, testWait)
+		for name, c := range map[string]underlay.UDPConn{
+			"sender itself": cOutA,
+			"inside NAT":    cInA,
+			"inside B":      cInB,
+			"other /24":     cFar,
+		} {
+			if got, _ := recv(t, c, 20*time.Millisecond); got != "" {
+				t.Errorf("%s received %q across an L2 boundary", name, got)
+			}
+		}
+	})
+}

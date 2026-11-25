@@ -55,6 +55,9 @@ func (n *node) setupControlPlane(ctx context.Context) error {
 	if err := n.openState(ctx); err != nil {
 		return err
 	}
+	if err := n.autoFillEmptyLinks(ctx); err != nil {
+		return err
+	}
 	if err := n.setupTrustRole(ctx); err != nil {
 		return err
 	}
@@ -84,10 +87,11 @@ func (n *node) setupControlPlane(ctx context.Context) error {
 const storeLockTimeout = time.Second
 
 // openState opens the trust, membership, path, and link databases and the AS
-// key under the state directory. A node may start with zero links: the store is empty
-// until a neighbor joins, the selection loop promotes one, or the loaded
-// provider seeds it — the first-start neighbor requirement being the
-// provider's to satisfy, by a --topology.neighbor or a non-empty link-set.
+// key under the state directory. A node may start with zero links: the store
+// is empty until a neighbor joins, the selection loop promotes one, or the
+// loaded provider seeds it — the first-start neighbor requirement being
+// satisfied by an explicit or auto-filled --topology.neighbor or a non-empty
+// link-set.
 func (n *node) openState(ctx context.Context) error {
 	uncommitted := n.iaPending.Load()
 	rawTrustDB, err := openStore(n.cfg.State, "trust.db", trustbbolt.New)

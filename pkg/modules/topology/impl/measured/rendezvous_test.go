@@ -895,3 +895,257 @@ func TestRendezvousRunReleasesOnCancel(t *testing.T) {
 	}
 	_ = rebound.Close()
 }
+
+func TestRendezvousDomainTaggedBinding(t *testing.T) {
+	tag := DomainTagOf("core.example.org")
+	if tag == ([DomainTagSize]byte{}) {
+		t.Fatal("DomainTagOf non-empty domain returned zero")
+	}
+	if got := DomainTagOf(""); got != ([DomainTagSize]byte{}) {
+		t.Fatalf("DomainTagOf empty domain = %x, want zero", got)
+	}
+
+	req := RendezvousRequest{
+		Nonce:     [16]byte{9, 8, 7},
+		Binding:   true,
+		DomainTag: tag,
+	}
+	raw := marshaled(t, req)
+	if got, err := ParseRendezvousRequest(raw); err != nil || got != req {
+		t.Fatalf("tagged binding round trip = %+v (%v), want %+v", got, err, req)
+	}
+
+	if _, err := (RendezvousRequest{
+		Nonce: req.Nonce, IA: rendezvousIA,
+		LinkAddr: netip.MustParseAddrPort("192.0.2.7:4242"), DomainTag: tag,
+	}).Marshal(); err == nil {
+		t.Error("Marshal accepted a link request carrying a domain tag")
+	}
+	for name, pb := range map[string]*nodev1.RendezvousRequest{
+		"link request with domain tag": {
+			Nonce: req.Nonce[:], LinkAddr: "192.0.2.7:4242", DomainTag: tag[:],
+		},
+		"short domain tag": {
+			Nonce: req.Nonce[:], Binding: true, Padding: make([]byte, bindingPadding),
+			DomainTag: tag[:16],
+		},
+		"long domain tag": {
+			Nonce: req.Nonce[:], Binding: true, Padding: make([]byte, bindingPadding),
+			DomainTag: append(slices.Clone(tag[:]), 1),
+		},
+		"all-zero domain tag": {
+			Nonce: req.Nonce[:], Binding: true, Padding: make([]byte, bindingPadding),
+			DomainTag: make([]byte, DomainTagSize),
+		},
+	} {
+		if _, err := ParseRendezvousRequest(marshaledProto(t, pb)); err == nil {
+			t.Errorf("ParseRendezvousRequest accepted %s", name)
+		}
+	}
+
+	// With Enrolled unset (nil), domain-tagged broadcast probes fail closed.
+	fNilGate := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+		cfg.DomainTag = tag
+	})
+	if _, err := fNilGate.handle(
+		context.Background(), raw, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5100},
+	); err == nil {
+		t.Error("acceptor with nil Enrolled gate answered a domain-tagged broadcast probe")
+	}
+
+	enrolled := false
+	enrolledCalls := 0
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+		cfg.MinInterval = time.Hour
+		cfg.DomainTag = tag
+		cfg.Enrolled = func() bool {
+			enrolledCalls++
+			return enrolled
+		}
+	})
+
+	// While unenrolled, a domain-tagged broadcast probe is refused, while an
+	// untagged binding request from another port still answers.
+	srcUnenrolled := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5101}
+	if _, err := f.handle(context.Background(), raw, srcUnenrolled); err == nil {
+		t.Error("unenrolled acceptor answered a domain-tagged broadcast probe")
+	}
+	srcUntagged := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5104}
+	untagged := marshaled(t, RendezvousRequest{Nonce: req.Nonce, Binding: true})
+	if _, err := f.handle(context.Background(), untagged, srcUntagged); err != nil {
+		t.Errorf("unenrolled acceptor refused an untagged binding probe: %v", err)
+	}
+
+	enrolled = true
+	srcMatch := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5102}
+	replyRaw, err := f.handle(context.Background(), raw, srcMatch)
+	if err != nil {
+		t.Fatalf("enrolled acceptor refused matching domain-tagged probe: %v", err)
+	}
+	reply, err := ParseRendezvousReply(replyRaw)
+	if err != nil || reply.IA != rendezvousIA || reply.Nonce != req.Nonce {
+		t.Fatalf("tagged binding reply = %+v (%v), want IA %v", reply, err, rendezvousIA)
+	}
+	if entries, err := f.store.All(context.Background()); err != nil || len(entries) != 0 {
+		t.Errorf("tagged binding probe allocated store entries: %v (%v)", entries, err)
+	}
+	callsAfterAdmitted := enrolledCalls
+	if _, err := f.handle(context.Background(), raw, srcMatch); err == nil {
+		t.Error("second tagged binding probe within rate cap was answered")
+	}
+	if enrolledCalls != callsAfterAdmitted {
+		t.Error("rate-capped tagged binding probe invoked Enrolled()")
+	}
+
+	otherTag := DomainTagOf("other.example.org")
+	wrongRaw := marshaled(t, RendezvousRequest{Nonce: req.Nonce, Binding: true, DomainTag: otherTag})
+	srcWrong := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5103}
+	if _, err := f.handle(context.Background(), wrongRaw, srcWrong); err == nil {
+		t.Error("acceptor answered a mismatched domain tag")
+	}
+	unpadded := marshaledProto(t, &nodev1.RendezvousRequest{
+		Nonce: req.Nonce[:], Binding: true, DomainTag: tag[:],
+	})
+	srcWrongV6 := &net.UDPAddr{
+		IP:   net.ParseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+		Port: 65535,
+	}
+	if _, err := f.handle(context.Background(), unpadded, srcWrongV6); err == nil {
+		t.Error("acceptor answered a domain-tagged probe shorter than its reply")
+	}
+	if enrolledCalls != callsAfterAdmitted {
+		t.Error("mismatched or unpadded tagged binding probe invoked Enrolled()")
+	}
+}
+
+func TestDiscoverBroadcastFiltersByDomainAndPin(t *testing.T) {
+	// Loopback hosts unused by any other package or test in 127.0.0.0/24.
+	clientHost := netip.MustParseAddr("127.0.0.147")
+	wrongHost := netip.MustParseAddr("127.0.0.148")
+	unpinnedHost := netip.MustParseAddr("127.0.0.149")
+	goodHost := netip.MustParseAddr("127.0.0.150")
+
+	startAcceptor := func(host netip.Addr, domain string, enrolled bool) {
+		t.Helper()
+		newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+			cfg.Bind = netip.AddrPortFrom(host, RendezvousPort).String()
+			cfg.LinkHost = host
+			cfg.IA = rendezvousIA
+			cfg.MinInterval = time.Millisecond
+			cfg.DomainTag = DomainTagOf(domain)
+			cfg.Enrolled = func() bool { return enrolled }
+		})
+	}
+	startAcceptor(wrongHost, "other.example.org", true)
+	startAcceptor(unpinnedHost, "core.example.org", false)
+	startAcceptor(goodHost, "core.example.org", true)
+
+	var bcastCalls int
+	sockets := underlay.Sockets{
+		BroadcastAddrs: func() ([]netip.Addr, error) {
+			bcastCalls++
+			return []netip.Addr{clientHost, wrongHost, unpinnedHost, goodHost}, nil
+		},
+	}
+	peers, err := DiscoverBroadcast(
+		context.Background(), sockets, clientHost, "core.example.org", 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.AddrPort{netip.AddrPortFrom(goodHost, RendezvousPort)}
+	if !slices.Equal(peers, want) {
+		t.Fatalf("DiscoverBroadcast = %v, want %v", peers, want)
+	}
+
+	beforeCalls := bcastCalls
+	if got, err := DiscoverBroadcast(context.Background(), sockets, clientHost, "", 20*time.Millisecond); err != nil || len(got) != 0 {
+		t.Errorf("empty domain DiscoverBroadcast = %v (%v), want empty", got, err)
+	}
+	if got, err := DiscoverBroadcast(context.Background(), sockets, netip.MustParseAddr("::1"), "core.example.org", 20*time.Millisecond); err != nil || len(got) != 0 {
+		t.Errorf("IPv6 DiscoverBroadcast = %v (%v), want empty", got, err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := DiscoverBroadcast(canceled, sockets, clientHost, "core.example.org", 20*time.Millisecond); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled DiscoverBroadcast err = %v, want context.Canceled", err)
+	}
+	if bcastCalls != beforeCalls {
+		t.Errorf("short-circuited DiscoverBroadcast called BroadcastAddrs %d times, want 0",
+			bcastCalls-beforeCalls)
+	}
+	errSockets := underlay.Sockets{
+		BroadcastAddrs: func() ([]netip.Addr, error) {
+			return nil, errors.New("netlink unavailable")
+		},
+	}
+	if got, err := DiscoverBroadcast(context.Background(), errSockets, clientHost, "core.example.org", 20*time.Millisecond); err != nil || len(got) != 0 {
+		t.Errorf("Broadcasts-error DiscoverBroadcast = %v (%v), want empty, nil", got, err)
+	}
+
+	// Cancellation during the post-reply settle window returns context.Canceled
+	// rather than masking cancellation behind partial results.
+	settleCtx, settleCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer settleCancel()
+	if _, err := DiscoverBroadcast(
+		settleCtx, sockets, clientHost, "core.example.org", 2*time.Second,
+	); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("settle-window canceled DiscoverBroadcast err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// DiscoverBroadcast caps collected peers at MaxNeighbors even when more
+	// unique IPv4 sources reply within the settle window.
+	floodConn := &floodBroadcastUDPConn{}
+	floodSockets := underlay.Sockets{
+		BroadcastAddrs: func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.AddrFrom4([4]byte{192, 0, 2, 255})}, nil
+		},
+		ListenUDP: func(*net.UDPAddr, netip.AddrPort) (underlay.UDPConn, error) {
+			return floodConn, nil
+		},
+	}
+	capped, err := DiscoverBroadcast(
+		context.Background(), floodSockets, netip.MustParseAddr("192.0.2.1"),
+		"core.example.org", 2*time.Second)
+	if err != nil {
+		t.Fatalf("flood DiscoverBroadcast: %v", err)
+	}
+	if len(capped) != MaxNeighbors {
+		t.Errorf("flood DiscoverBroadcast len = %d, want %d", len(capped), MaxNeighbors)
+	}
+}
+
+type floodBroadcastUDPConn struct {
+	underlay.UDPConn
+	nonce [16]byte
+	next  byte
+}
+
+func (c *floodBroadcastUDPConn) LocalAddr() *net.UDPAddr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 45000}
+}
+func (c *floodBroadcastUDPConn) SetReadDeadline(time.Time) error { return nil }
+func (c *floodBroadcastUDPConn) Close() error                    { return nil }
+func (c *floodBroadcastUDPConn) WriteToUDP(b []byte, _ *net.UDPAddr) (int, error) {
+	req, err := ParseRendezvousRequest(b)
+	if err != nil {
+		return 0, err
+	}
+	c.nonce = req.Nonce
+	return len(b), nil
+}
+func (c *floodBroadcastUDPConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
+	c.next++
+	if int(c.next) > MaxNeighbors+5 {
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+	raw, err := (RendezvousReply{Nonce: c.nonce, IA: rendezvousIA}).Marshal()
+	if err != nil {
+		return 0, nil, err
+	}
+	return copy(b, raw), &net.UDPAddr{
+		IP:   net.IPv4(192, 0, 2, 10+c.next),
+		Port: RendezvousPort,
+	}, nil
+}

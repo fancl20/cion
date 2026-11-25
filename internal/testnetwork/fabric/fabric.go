@@ -299,11 +299,18 @@ func (n *Node) DrawPort() uint16 {
 // drew on the fabric.
 func (n *Node) Sockets() underlay.Sockets {
 	return underlay.Sockets{
-		ListenUDP:   n.listenUDP,
-		ListenTCP:   n.listenTCP,
-		LookupNetIP: n.f.lookup,
-		RouteSource: n.routeSource,
+		ListenUDP:      n.listenUDP,
+		ListenTCP:      n.listenTCP,
+		LookupNetIP:    n.f.lookup,
+		RouteSource:    n.routeSource,
+		BroadcastAddrs: n.broadcastAddrs,
 	}
+}
+
+var limitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func (n *Node) broadcastAddrs() ([]netip.Addr, error) {
+	return []netip.Addr{limitedBroadcast}, nil
 }
 
 // routeSource returns the host the stack's routes send from toward dst — a
@@ -342,6 +349,7 @@ func (n *Node) listenUDP(
 	if tcpErr != nil {
 		return nil, fmt.Errorf("creating the UDP endpoint: %v", tcpErr)
 	}
+	ep.SocketOptions().SetBroadcast(true)
 	bind := tcpip.FullAddress{Port: ap.Port()}
 	if !ap.Addr().IsUnspecified() {
 		bind.Addr = tcpip.AddrFrom4(ap.Addr().As4())
@@ -430,12 +438,16 @@ func (f *Fabric) carry(pkt []byte) {
 	if len(pkt) < header.IPv4MinimumSize || pkt[0]>>4 != 4 {
 		return
 	}
-	src := header.IPv4(pkt).SourceAddress()
-	dst := header.IPv4(pkt).DestinationAddress()
-	if f.filtered(toNetip(src), toNetip(dst), pkt) {
+	src := toNetip(header.IPv4(pkt).SourceAddress())
+	dst := toNetip(header.IPv4(pkt).DestinationAddress())
+	if dst == limitedBroadcast {
+		f.deliverBroadcast(src, pkt)
 		return
 	}
-	drop, delay := f.shape(toNetip(src), toNetip(dst), len(pkt))
+	if f.filtered(src, dst, pkt) {
+		return
+	}
+	drop, delay := f.shape(src, dst, len(pkt))
 	if drop {
 		return
 	}
@@ -445,6 +457,129 @@ func (f *Fabric) carry(pkt []byte) {
 		return
 	}
 	f.crossNATs(pkt)
+}
+
+type broadcastCopy struct {
+	src, dst netip.Addr
+}
+
+// deliverBroadcast fans an IPv4 limited-broadcast UDP datagram out to every
+// other stack on the sender's L2 broadcast domain, never crossing a NAT or a
+// /24 subnet boundary. Each recipient stack receives a copy addressed from the
+// sender's LAN-facing host to the recipient's concrete host, shaped and
+// filtered per (peerSrc, peer) pair so site uplinks are not charged for
+// intra-LAN broadcasts while per-pair taps (Cut, Blackhole, Delay, Loss,
+// DropWhere) apply cleanly.
+func (f *Fabric) deliverBroadcast(src netip.Addr, pkt []byte) {
+	if f.filtered(src, limitedBroadcast, pkt) {
+		return
+	}
+	ip := header.IPv4(pkt)
+	if ip.TransportProtocol() != header.UDPProtocolNumber {
+		return
+	}
+	if int(ip.HeaderLength())+header.UDPMinimumSize > len(pkt) {
+		return
+	}
+	u := header.UDP(pkt[ip.HeaderLength():])
+	srcPort, dstPort := u.SourcePort(), u.DestinationPort()
+	for _, bc := range f.broadcastPeers(src) {
+		copyPkt := slices.Clone(pkt)
+		rewriteDatagram(copyPkt, bc.src, srcPort, bc.dst, dstPort)
+		if f.filtered(bc.src, bc.dst, copyPkt) {
+			continue
+		}
+		drop, delay := f.shape(bc.src, bc.dst, len(copyPkt))
+		if drop {
+			continue
+		}
+		dst := bc.dst
+		if delay > 0 {
+			f.clock.AfterFunc(delay, func() { f.deliver(dst, copyPkt) })
+			continue
+		}
+		f.deliver(dst, copyPkt)
+	}
+}
+
+func (f *Fabric) broadcastPeers(src netip.Addr) []broadcastCopy {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	sender := f.hosts[src]
+	var insideNAT *NAT
+	for _, b := range f.nats {
+		if b.inside[src] {
+			insideNAT = b
+			break
+		}
+	}
+	seenStacks := map[*Node]bool{sender: true}
+	var peers []broadcastCopy
+	addPeer := func(peerSrc, h netip.Addr) {
+		st := f.hosts[h]
+		if st == nil || h == peerSrc || seenStacks[st] {
+			return
+		}
+		seenStacks[st] = true
+		peers = append(peers, broadcastCopy{src: peerSrc, dst: h})
+	}
+	sortedKeys := func(m map[netip.Addr]bool) []netip.Addr {
+		keys := make([]netip.Addr, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, netip.Addr.Compare)
+		return keys
+	}
+	if insideNAT != nil {
+		for _, h := range sortedKeys(insideNAT.inside) {
+			addPeer(src, h)
+		}
+		addPeer(src, insideNAT.gateway)
+		return peers
+	}
+	var outer []netip.Addr
+	for h := range f.hosts {
+		if !f.inAnyNATInsideLocked(h) && sameSubnet24(src, h) {
+			outer = append(outer, h)
+		}
+	}
+	slices.SortFunc(outer, netip.Addr.Compare)
+	for _, h := range outer {
+		addPeer(src, h)
+	}
+	for _, b := range f.nats {
+		if b.gateway == src {
+			insideSrc := src
+			for _, h := range sortedKeys(b.inside) {
+				if f.hosts[h] == sender {
+					insideSrc = h
+					break
+				}
+			}
+			for _, h := range sortedKeys(b.inside) {
+				addPeer(insideSrc, h)
+			}
+		}
+	}
+	return peers
+}
+
+func (f *Fabric) inAnyNATInsideLocked(h netip.Addr) bool {
+	for _, b := range f.nats {
+		if b.inside[h] {
+			return true
+		}
+	}
+	return false
+}
+
+func sameSubnet24(a, b netip.Addr) bool {
+	if !a.Is4() || !b.Is4() {
+		return false
+	}
+	a4, b4 := a.As4(), b.As4()
+	return a4[0] == b4[0] && a4[1] == b4[1] && a4[2] == b4[2]
 }
 
 // crossNATs passes the packet out of the NAT holding its source, then

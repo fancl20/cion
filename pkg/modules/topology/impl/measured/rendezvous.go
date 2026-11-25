@@ -3,11 +3,13 @@ package measured
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,19 +55,38 @@ const (
 	// RendezvousMinInterval is the acceptor's rate cap: the least pause
 	// between admissions of one source.
 	RendezvousMinInterval = time.Second
+	// BroadcastDiscoveryWait is the default wait window for local-network
+	// broadcast discovery replies before falling back to --trust.domain.
+	BroadcastDiscoveryWait = 250 * time.Millisecond
+	// DomainTagSize is the byte length of the SHA-256 domain tag carried by
+	// broadcast discovery binding probes.
+	DomainTagSize = sha256.Size
 )
+
+// DomainTagOf returns the 32-byte SHA-256 tag identifying domain in broadcast
+// discovery binding probes, or the zero array when domain is empty.
+func DomainTagOf(domain string) [DomainTagSize]byte {
+	if domain == "" {
+		return [DomainTagSize]byte{}
+	}
+	return sha256.Sum256([]byte(domain))
+}
 
 // RendezvousRequest is the joiner's first contact: a nonce, its ISD-AS, and
 // the link address it will receive on. The nonce is random per attempt; the
 // reply echoing it proves it reached the acceptor and came back — a spoofed
 // source never receives its reply. A binding request claims no link
 // address and names no ISD-AS: the acceptor answers it with the
-// requester's reflexive address alone and records nothing.
+// requester's reflexive address alone and records nothing. When DomainTag is
+// set on a binding request, only an acceptor configured for the matching trust
+// domain whose trust engine holds a locally valid TRC-anchored operational
+// certificate chain answers it.
 type RendezvousRequest struct {
-	Nonce    [16]byte
-	IA       addr.IA
-	LinkAddr netip.AddrPort
-	Binding  bool
+	Nonce     [16]byte
+	IA        addr.IA
+	LinkAddr  netip.AddrPort
+	Binding   bool
+	DomainTag [DomainTagSize]byte
 }
 
 // bindingPadding is the padding a binding request carries: past the longest
@@ -77,10 +98,17 @@ const bindingPadding = 64
 // Marshal writes the request's datagram.
 func (r RendezvousRequest) Marshal() ([]byte, error) {
 	pb := &nodev1.RendezvousRequest{Nonce: r.Nonce[:], IsdAs: uint64(r.IA)}
+	hasTag := r.DomainTag != ([DomainTagSize]byte{})
 	if r.Binding {
 		pb.Binding = true
 		pb.Padding = make([]byte, bindingPadding)
+		if hasTag {
+			pb.DomainTag = r.DomainTag[:]
+		}
 	} else {
+		if hasTag {
+			return nil, errors.New("a link rendezvous request carries a domain tag")
+		}
 		pb.LinkAddr = r.LinkAddr.String()
 	}
 	return proto.Marshal(pb)
@@ -95,6 +123,19 @@ func ParseRendezvousRequest(b []byte) (RendezvousRequest, error) {
 	req := RendezvousRequest{IA: addr.IA(pb.IsdAs), Binding: pb.Binding}
 	if err := readNonce(&req.Nonce, pb.Nonce); err != nil {
 		return RendezvousRequest{}, err
+	}
+	if len(pb.DomainTag) > 0 {
+		if !req.Binding {
+			return RendezvousRequest{}, errors.New("a link rendezvous request carries a domain tag")
+		}
+		if len(pb.DomainTag) != DomainTagSize {
+			return RendezvousRequest{}, fmt.Errorf("rendezvous domain tag of %d bytes, want %d",
+				len(pb.DomainTag), DomainTagSize)
+		}
+		copy(req.DomainTag[:], pb.DomainTag)
+		if req.DomainTag == ([DomainTagSize]byte{}) {
+			return RendezvousRequest{}, errors.New("rendezvous domain tag is zero")
+		}
 	}
 	if req.Binding {
 		if pb.LinkAddr != "" {
@@ -224,6 +265,14 @@ type RendezvousConfig struct {
 	// Sockets is the socket source the acceptor's bind and the dials
 	// construct through; the zero value is the kernel's.
 	Sockets underlay.Sockets
+	// DomainTag is the SHA-256 digest of the network's trust domain; zero
+	// refuses domain-tagged broadcast discovery probes.
+	DomainTag [DomainTagSize]byte
+	// Enrolled reports whether the node holds a locally valid TRC-anchored
+	// operational certificate chain. Domain-tagged broadcast discovery probes
+	// fail closed unless Enrolled is non-nil and returns true, so unpinned or
+	// unenrolled nodes never advertise on local-network broadcast.
+	Enrolled func() bool
 }
 
 // NewRendezvous binds the rendezvous address.
@@ -370,11 +419,24 @@ func (r *Rendezvous) handle(ctx context.Context, raw []byte, src *net.UDPAddr) (
 }
 
 // answerBinding answers a binding request with the requester's reflexive
-// address, recording nothing. A request naming an ISD-AS is refused, and so
-// is one shorter than its reply: the acceptor amplifies nothing.
+// address, recording nothing. A request naming an ISD-AS is refused, a
+// domain-tagged broadcast probe is refused unless the acceptor's domain tag
+// matches and Enrolled confirms a locally valid TRC-anchored operational
+// chain, and any request shorter than its reply is refused: the acceptor
+// amplifies nothing.
 func (r *Rendezvous) answerBinding(req RendezvousRequest, size int, src *net.UDPAddr) ([]byte, error) {
 	if !req.IA.IsZero() {
 		return nil, fmt.Errorf("a binding request names the ISD-AS %s", req.IA)
+	}
+	tagged := req.DomainTag != ([DomainTagSize]byte{})
+	if tagged {
+		if r.cfg.DomainTag == ([DomainTagSize]byte{}) || req.DomainTag != r.cfg.DomainTag {
+			return nil, errors.New("rendezvous domain tag does not match")
+		}
+		if r.cfg.Enrolled == nil {
+			return nil, errors.New(
+				"rendezvous acceptor holds no valid TRC-anchored chain for broadcast discovery")
+		}
 	}
 	observed := observedAddr(src)
 	reply, err := RendezvousReply{Nonce: req.Nonce, IA: r.cfg.IA, Reflexive: observed}.Marshal()
@@ -387,6 +449,10 @@ func (r *Rendezvous) answerBinding(req RendezvousRequest, size int, src *net.UDP
 	}
 	if !r.bySource.Admit(observed) {
 		return nil, fmt.Errorf("source %s exceeds the admission rate", observed)
+	}
+	if tagged && !r.cfg.Enrolled() {
+		return nil, errors.New(
+			"rendezvous acceptor holds no valid TRC-anchored chain for broadcast discovery")
 	}
 	return reply, nil
 }
@@ -628,4 +694,128 @@ func echoOn(
 
 func udpAddr(ap netip.AddrPort) *net.UDPAddr {
 	return net.UDPAddrFromAddrPort(ap)
+}
+
+// DiscoverBroadcast probes the local network's IPv4 broadcast addresses on the
+// rendezvous port with a stateless domain-tagged binding request and returns
+// the rendezvous addresses of enrolled, TRC-anchored peers of that trust
+// domain that answer within wait, in arrival order. IPv6-only control hosts,
+// empty domains, and interfaces whose broadcast addresses cannot be enumerated
+// or routed return nil without error so the caller falls through to resolving
+// --trust.domain.
+func DiscoverBroadcast(
+	ctx context.Context,
+	sockets underlay.Sockets,
+	controlHost netip.Addr,
+	domain string,
+	wait time.Duration,
+) ([]netip.AddrPort, error) {
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if domain == "" {
+		return nil, nil
+	}
+	if !controlHost.IsUnspecified() && !controlHost.Unmap().Is4() {
+		return nil, nil
+	}
+	bcasts, err := sockets.Broadcasts()
+	if err != nil || len(bcasts) == 0 {
+		return nil, nil
+	}
+	if wait <= 0 {
+		wait = BroadcastDiscoveryWait
+	}
+	bindHost := netip.IPv4Unspecified()
+	if !controlHost.IsUnspecified() {
+		bindHost = controlHost.Unmap()
+	}
+	hint := netip.AddrPortFrom(bcasts[0], RendezvousPort)
+	conn, err := sockets.NewUDP(net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindHost, 0)), hint)
+	if err != nil {
+		return nil, nil
+	}
+	defer func() { _ = conn.Close() }()
+
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	raw, err := (RendezvousRequest{
+		Nonce:     nonce,
+		Binding:   true,
+		DomainTag: DomainTagOf(domain),
+	}).Marshal()
+	if err != nil {
+		return nil, err
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stop()
+
+	deadline := time.Now().Add(wait)
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	sentAny := false
+	for _, bcast := range bcasts {
+		if !bcast.Unmap().Is4() {
+			continue
+		}
+		target := netip.AddrPortFrom(bcast.Unmap(), RendezvousPort)
+		if _, err := conn.WriteToUDP(raw, udpAddr(target)); err == nil {
+			sentAny = true
+		}
+	}
+	if !sentAny {
+		return nil, nil
+	}
+
+	settle := min(max(wait/5, 5*time.Millisecond), 50*time.Millisecond)
+	var peers []netip.AddrPort
+	buf := make([]byte, 192)
+	for {
+		n, src, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return peers, nil
+		}
+		reply, err := ParseRendezvousReply(buf[:n])
+		if err != nil || reply.Nonce != nonce || reply.IA.IsWildcard() {
+			continue
+		}
+		obs := observedAddr(src)
+		if !obs.IsValid() {
+			continue
+		}
+		if !bindHost.IsUnspecified() && obs.Addr() == bindHost {
+			continue
+		}
+		peer := netip.AddrPortFrom(obs.Addr(), RendezvousPort)
+		if !slices.Contains(peers, peer) {
+			if len(peers) == 0 {
+				if grace := time.Now().Add(settle); grace.Before(deadline) {
+					deadline = grace
+					_ = conn.SetReadDeadline(deadline)
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			peers = append(peers, peer)
+			if len(peers) >= MaxNeighbors {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return peers, nil
+			}
+		}
+	}
 }

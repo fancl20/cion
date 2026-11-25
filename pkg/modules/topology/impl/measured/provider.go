@@ -21,6 +21,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/scionproto/scion/pkg/addr"
 
+	"github.com/fancl20/cion/pkg/core/trust"
 	"github.com/fancl20/cion/pkg/libs/bus"
 	"github.com/fancl20/cion/pkg/libs/loops"
 	"github.com/fancl20/cion/pkg/libs/scion"
@@ -64,9 +65,10 @@ type Config struct {
 	// non-core's first start needs at least one, later starts seed
 	// additional entries, idempotent by remote address.
 	Neighbors []string
-	// Domain is the founding core's own identity — a domain its host
-	// resolves from, or an address its host is; the non-cores take theirs
-	// from their directories instead.
+	// Domain is the network's core identity: on the founding core, the name
+	// its own published host resolves from (or an address literal); on every
+	// node, the network domain tag its rendezvous acceptor matches on
+	// local-network broadcast discovery probes.
 	Domain string
 	// ControlHost is the control address's host: every socket binds it,
 	// the rendezvous port and the probes' among them.
@@ -399,9 +401,8 @@ func (z *Provider) CompleteIdentity(ctx context.Context, ia addr.IA) (addr.IA, e
 	// The store opens after the completed identity persists, and a first
 	// start's table holds nothing: no entry holds a port yet. A local port
 	// whose first echo received a reply from a neighbor that is then rejected
-	// is burned so its acceptor and NAT pinhole cannot steer traffic into a
-	// later neighbor's link socket.
-	z.burned = nil
+	// is burned across CompleteIdentity calls on this provider so its acceptor
+	// and NAT pinhole cannot steer traffic into a later neighbor's link socket.
 	var local netip.AddrPort
 	needLocal := true
 	for _, s := range z.cfg.Neighbors {
@@ -475,6 +476,13 @@ func (z *Provider) CompleteIdentity(ctx context.Context, ia addr.IA) (addr.IA, e
 	}
 	return ia, fmt.Errorf("no bootstrap neighbor answered its rendezvous; " +
 		"retry once one does")
+}
+
+// SetNeighbors replaces the configured bootstrap rendezvous targets before
+// Wire or Seed runs while preserving any link addresses burned by an earlier
+// CompleteIdentity attempt on this provider.
+func (z *Provider) SetNeighbors(neighbors []string) {
+	z.cfg.Neighbors = neighbors
 }
 
 // Wire stores the phases' products for the machinery's assembly, and
@@ -570,6 +578,16 @@ func (z *Provider) assemble() error {
 	if z.assembled {
 		return nil
 	}
+	var enrolled func() bool
+	if z.env.Engine != nil {
+		enrolled = func() bool {
+			if _, ok := z.env.Engine.Provider.(trust.DBProvider); !ok {
+				return false
+			}
+			chain, err := z.env.Engine.Chain(context.Background())
+			return err == nil && len(chain) > 0
+		}
+	}
 	rendezvous, err := NewRendezvous(RendezvousConfig{
 		Bind:        netip.AddrPortFrom(z.cfg.ControlHost, RendezvousPort).String(),
 		IA:          z.env.IA,
@@ -578,6 +596,8 @@ func (z *Provider) assemble() error {
 		MaxPassive:  PassiveBound,
 		LinkHost:    z.cfg.ControlHost,
 		Sockets:     z.cfg.Sockets,
+		DomainTag:   DomainTagOf(z.cfg.Domain),
+		Enrolled:    enrolled,
 	})
 	if err != nil {
 		return err

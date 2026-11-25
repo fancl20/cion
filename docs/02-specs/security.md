@@ -37,8 +37,12 @@ A CION node enforces five distinct external boundaries:
 3.  **Node to node (unauthenticated first contact):** Unauthenticated underlay
     `Rendezvous` messages MUST NOT transition or re-aim `established` links;
     binding replies MUST NOT mutate link state or exceed the request datagram's
-    byte length; and unauthenticated rendezvous and enrollment endpoints MUST
-    enforce per-source or per-claim rate and candidate bounds.
+    byte length; domain-tagged broadcast discovery binding probes MUST be
+    rejected unless carried on a binding request with a non-zero 32-byte
+    SHA-256 digest matching the acceptor's configured `--trust.domain` while the
+    acceptor holds a locally valid TRC-anchored operational certificate chain;
+    and unauthenticated rendezvous and enrollment endpoints MUST enforce
+    per-source or per-claim rate and candidate bounds.
 4.  **Node to node (control and forwarding):** Every SCION-borne HTTP/3 RPC
     endpoint (`scionrpc`) MUST partition request routing by TLS handshake
     regime and fail closed whenever an unauthenticated or unverified connection

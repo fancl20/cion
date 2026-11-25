@@ -12,7 +12,8 @@ import (
 // configuration's zero value.
 func addLocalNodeFlags(flags *pflag.FlagSet, opts *services.NodeConfig) {
 	flags.StringSliceVar(&opts.Neighbors, "topology.neighbor", nil,
-		"an existing node's rendezvous underlay address, host or host:30043; repeatable")
+		"an existing node's rendezvous underlay address, host or host:30043; repeatable "+
+			"(when omitted on first start, auto-filled via LAN broadcast or --trust.domain)")
 	flags.StringVar(&opts.Domain, "trust.domain", "",
 		"the network's core identity, the WebPKI identity of the enrollment and TRC fetch "+
 			"(required)")
@@ -28,9 +29,10 @@ func newRunLocalCommand() *cobra.Command {
 		Short: "Run a local node, joining an existing network through its core",
 		Long: "Run a local node, joining an existing network through its core: enrollment " +
 			"and the measured join. Identity and links come from the state directory; " +
-			"a first start needs a bootstrap --topology.neighbor — or a " +
-			"--topology.link-set file under the static provider — and the network's " +
-			"core --trust.domain.",
+			"a first start needs the network's core --trust.domain and auto-fills a " +
+			"bootstrap --topology.neighbor via local-network broadcast or " +
+			"--trust.domain resolution when omitted (or uses a --topology.link-set " +
+			"file under the static provider).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDaemon(cmd.Context(), *opts, *tuning)

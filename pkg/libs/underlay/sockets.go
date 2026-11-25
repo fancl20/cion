@@ -65,6 +65,10 @@ type Sockets struct {
 	// destination, as RouteSource does on the kernel's table: the host a
 	// wildcard-bound socket's packets toward it leave from.
 	RouteSource func(dst netip.Addr) (netip.Addr, error)
+	// BroadcastAddrs returns the IPv4 broadcast addresses a local-network
+	// discovery probe sends to; nil reads the kernel's active broadcast
+	// interfaces.
+	BroadcastAddrs func() ([]netip.Addr, error)
 }
 
 // Kernel is the kernel socket source: the sockets, the resolver, and the

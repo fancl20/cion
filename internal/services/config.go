@@ -53,12 +53,14 @@ type NodeConfig struct {
 	AcmeEmail string
 	CertFile  string
 	KeyFile   string
-	// Neighbors are existing nodes' rendezvous underlay addresses; the first
-	// start of a non-core requires at least one, later starts seed
-	// additional entries, idempotent by remote address. They select the
-	// measured topology provider, which loads by default. On the core role
-	// they decide the tier: a core with a neighbor joins the neighbor's ISD
-	// as an authoritative core instead of founding its own.
+	// Neighbors are existing nodes' rendezvous underlay addresses. On a local
+	// node's first start, omitting them auto-fills bootstrap neighbors by
+	// probing local-network broadcast for Domain and falling back to resolving
+	// Domain; later starts seed any explicitly configured entries, idempotent
+	// by remote address. They select the measured topology provider, which
+	// loads by default. On the core role they decide the tier explicitly: a
+	// core with a neighbor joins the neighbor's ISD as an authoritative core
+	// instead of founding its own.
 	Neighbors []string
 	// LinkSet points at the file provider's link-set: neighbor ISD-ASes with the
 	// links' two underlay addresses, reconciled into the store as the operator's
@@ -171,6 +173,7 @@ type NodePacing struct {
 	Directory         time.Duration // directory retries, bounds, and cadences
 	DirectorySummary  time.Duration // node directory summary period
 	RendezvousRate    time.Duration // admission rate caps (rendezvous, link, and enrollment doors)
+	BroadcastWait     time.Duration // local-network broadcast discovery wait
 	LinkSetPoll       time.Duration // the file provider's link-set poll
 	BFD               time.Duration // BFD transmission interval
 	RotationThreshold time.Duration // remaining validity below which the rotation watch rolls

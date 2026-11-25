@@ -1800,3 +1800,85 @@ func TestDialJoinsRejectsWildcardAndCrossISD(t *testing.T) {
 		}
 	}
 }
+
+// TestAssembleGatesBroadcastRepliesOnEnrolledChain checks that Provider.Mounts
+// wires the rendezvous acceptor's Enrolled gate to require a locally valid,
+// TRC-anchored operational chain in the trust engine, and leaves Enrolled nil
+// when no trust engine is wired so broadcast probes fail closed.
+func TestAssembleGatesBroadcastRepliesOnEnrolledChain(t *testing.T) {
+	founder := newFounded(t)
+	hostNil := netip.MustParseAddr("127.0.0.140")
+	hostUnenrolled := netip.MustParseAddr("127.0.0.145")
+	hostEnrolled := netip.MustParseAddr("127.0.0.146")
+
+	zNil, err := New(Config{
+		Domain:      "core.example.org",
+		ControlHost: hostNil,
+		NewConn:     func() (*scion.Conn, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zNil.Wire(topology.Environment{IA: strangerKeyIA, Store: memory.New(), Bus: bus.New()})
+	t.Cleanup(func() { _ = zNil.Close() })
+	if _, err := zNil.Mounts(); err != nil {
+		t.Fatal(err)
+	}
+	if zNil.rendezvous.cfg.Enrolled != nil {
+		t.Error("engine-less provider wired non-nil Enrolled gate")
+	}
+
+	unKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unenrolledEngine := trust.NewEngine(strangerKeyIA, unKey,
+		&trust.NetworkProvider{DB: founder.DB}, trusttest.Unchecked{})
+	zUnenrolled, err := New(Config{
+		Domain:      "core.example.org",
+		ControlHost: hostUnenrolled,
+		NewConn:     func() (*scion.Conn, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zUnenrolled.Wire(topology.Environment{
+		IA:     strangerKeyIA,
+		Store:  memory.New(),
+		Engine: unenrolledEngine,
+		Bus:    bus.New(),
+	})
+	t.Cleanup(func() { _ = zUnenrolled.Close() })
+	if _, err := zUnenrolled.Mounts(); err != nil {
+		t.Fatal(err)
+	}
+	if zUnenrolled.rendezvous.cfg.Enrolled == nil || zUnenrolled.rendezvous.cfg.Enrolled() {
+		t.Error("unenrolled engine reported Enrolled() = true, want false")
+	}
+
+	enrolledIA := addr.MustIAFrom(20, 0xfd0000000049)
+	enrolledKey, _ := founder.Enroll(t, enrolledIA)
+	enrolledEngine := trust.NewEngine(enrolledIA, enrolledKey,
+		&trust.NetworkProvider{DB: founder.DB}, trusttest.Unchecked{})
+	zEnrolled, err := New(Config{
+		Domain:      "core.example.org",
+		ControlHost: hostEnrolled,
+		NewConn:     func() (*scion.Conn, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zEnrolled.Wire(topology.Environment{
+		IA:     enrolledIA,
+		Store:  memory.New(),
+		Engine: enrolledEngine,
+		Bus:    bus.New(),
+	})
+	t.Cleanup(func() { _ = zEnrolled.Close() })
+	if _, err := zEnrolled.Mounts(); err != nil {
+		t.Fatal(err)
+	}
+	if zEnrolled.rendezvous.cfg.Enrolled == nil || !zEnrolled.rendezvous.cfg.Enrolled() {
+		t.Error("enrolled engine reported Enrolled() = false, want true")
+	}
+}
