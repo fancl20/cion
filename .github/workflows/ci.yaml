@@ -25,7 +25,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # The docs test resolves links into the styleguide submodule.
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
