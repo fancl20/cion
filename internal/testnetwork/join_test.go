@@ -437,15 +437,18 @@ func TestLineCutHeals(t *testing.T) {
 
 	// The changes leave their records: one end's promotion of the link
 	// between A and C at the floor — each end below it, either may dial
-	// first — and C's retirement of the dead link on its verdict.
+	// first — and C's retirement of the dead link on its verdict. The
+	// retirement's record is waited for apart from the state it
+	// describes: a node appends it only once the store holds the change,
+	// so a reader may meet the retired entry first.
 	floor := "the redundancy floor"
 	if !journaled(c, measured.LinkPromoted, a.app.IA(), floor) &&
 		!journaled(a, measured.LinkPromoted, c.app.IA(), floor) {
 		t.Error("neither end recorded promoting the link between A and C at the floor")
 	}
-	if !journaled(c, measured.LinkRetired, b.app.IA(), "its verdict stayed down") {
-		t.Error("C recorded no retirement of the dead link on its verdict")
-	}
+	Poll(t, "C's record of the dead link's retirement", func() bool {
+		return journaled(c, measured.LinkRetired, b.app.IA(), "its verdict stayed down")
+	})
 }
 
 // journaled reports whether the node's journal of changes holds a record of
