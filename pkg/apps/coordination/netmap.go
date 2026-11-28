@@ -411,7 +411,7 @@ func (a *App) derpMap() *tailcfg.DERPMap {
 		node.CertName = a.cfg.DERP.CertName
 	}
 	return &tailcfg.DERPMap{
-		Regions: map[int]*tailcfg.DERPRegion{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 			derpRegionID: {
 				RegionID:   derpRegionID,
 				RegionCode: derpRegionCode,
