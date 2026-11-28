@@ -66,7 +66,16 @@ func newRendezvousFixture(t *testing.T, mutate func(*RendezvousConfig)) *rendezv
 // the probe-and-release shape the band allocation performs.
 func linkAddr(t *testing.T) netip.AddrPort {
 	t.Helper()
-	local, err := AllocateLinkAddr(underlay.Kernel, netip.MustParseAddr("127.0.0.1"), nil)
+	return linkAddrBeside(t)
+}
+
+// linkAddrBeside draws a link address as linkAddr does, passing over the
+// addresses the given live entries hold: two draws of the band can land on
+// one port, and the store refuses a second entry a live entry's local
+// address.
+func linkAddrBeside(t *testing.T, entries ...*links.Link) netip.AddrPort {
+	t.Helper()
+	local, err := AllocateLinkAddr(underlay.Kernel, netip.MustParseAddr("127.0.0.1"), entries)
 	if err != nil {
 		t.Fatal(err)
 	}
