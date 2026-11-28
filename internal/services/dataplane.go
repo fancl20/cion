@@ -168,8 +168,8 @@ func (n *node) setupMetrics() error {
 // generation it replaces; a nil prev hands on none. Its interfaces are the
 // ones the metrics serve: each keeps the counters an earlier generation
 // counted in, and a retired interface's series end. An external link whose
-// address another socket holds is left unbound, the generation recording it;
-// any other failure fails the generation.
+// address another socket holds is left unbound, the generation recording it
+// and the metrics serving without it; any other failure fails the generation.
 func (n *node) startGeneration(ctx context.Context, prev *generation) (*generation, error) {
 	entries, err := n.servingLinks(ctx)
 	if err != nil {
@@ -217,6 +217,17 @@ func (n *node) startGeneration(ctx context.Context, prev *generation) (*generati
 			return nil, fmt.Errorf("creating interface %d: %w", l.IfID, err)
 		}
 		dlinks = append(dlinks, link)
+	}
+	// A link the generation left unbound serves nothing, so the metrics serve
+	// the interfaces of the links it built alone: the unbound link's series
+	// end with the generation that served it last, and its counters start
+	// from zero once a later generation binds it.
+	if len(unbound) > 0 {
+		bound := make([]uint16, 0, len(dlinks))
+		for _, l := range dlinks {
+			bound = append(bound, l.IfID())
+		}
+		n.metrics.Serve(bound...)
 	}
 	// The control service maps to the control endpoint's socket — the
 	// registered service the drafts' service routing delivers to, so every

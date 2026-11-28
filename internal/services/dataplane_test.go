@@ -138,6 +138,58 @@ func servedInputs(t *testing.T, n *node) map[string]int64 {
 	return inputs
 }
 
+// insertLink inserts one established entry of the node's ISD on the given
+// addresses and returns it.
+func insertLink(t *testing.T, n *node, neighbor uint64, local, remote string) *links.Link {
+	t.Helper()
+	l := &links.Link{
+		NeighborIA: addr.MustIAFrom(n.ident.ia.ISD(), addr.AS(neighbor)),
+		Local:      netip.MustParseAddrPort(local),
+		Remote:     netip.MustParseAddrPort(remote),
+		State:      links.StateEstablished,
+	}
+	if err := n.linkStore.Insert(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// sendInputs writes count datagrams of the peer's to the link's local
+// address, each an arrival the serving generation counts.
+func sendInputs(t *testing.T, peer *net.UDPConn, l *links.Link, datagrams int) {
+	t.Helper()
+	for range datagrams {
+		if _, err := peer.WriteToUDP([]byte("from the peer"), net.UDPAddrFromAddrPort(l.Local)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// awaitInputs scrapes the metrics mount until each named interface serves its
+// input count, a negative count standing for no series at all.
+func awaitInputs(t *testing.T, n *node, want map[string]int64) {
+	t.Helper()
+	served := func() bool {
+		inputs := servedInputs(t, n)
+		for ifc, w := range want {
+			got, ok := inputs[ifc]
+			if w < 0 && ok || w >= 0 && (!ok || got != w) {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.After(10 * time.Second)
+	for !served() {
+		select {
+		case <-n.linkNudges:
+		case <-time.After(10 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("served inputs %v, want %v", servedInputs(t, n), want)
+		}
+	}
+}
+
 // TestGenerationSwapCarriesCounters checks the counters across the swap,
 // through the metrics mount: a link that keeps serving counts on from what
 // the previous generation counted, and a retired link's series leave the
@@ -147,62 +199,22 @@ func TestGenerationSwapCarriesCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := setupFounderNode(t, func(*NodeConfig) {})
-	insert := func(neighbor uint64, local, remote string) *links.Link {
-		l := &links.Link{
-			NeighborIA: addr.MustIAFrom(n.ident.ia.ISD(), addr.AS(neighbor)),
-			Local:      netip.MustParseAddrPort(local),
-			Remote:     netip.MustParseAddrPort(remote),
-			State:      links.StateEstablished,
-		}
-		if err := n.linkStore.Insert(t.Context(), l); err != nil {
-			t.Fatal(err)
-		}
-		return l
-	}
-	kept := insert(0xfd00000000b1, "127.0.0.124:30070", "127.0.0.124:30071")
-	retired := insert(0xfd00000000b2, "127.0.0.124:30072", "127.0.0.124:30073")
+	kept := insertLink(t, n, 0xfd00000000b1, "127.0.0.124:30070", "127.0.0.124:30071")
+	retired := insertLink(t, n, 0xfd00000000b2, "127.0.0.124:30072", "127.0.0.124:30073")
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 124)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = peer.Close() })
-	send := func(l *links.Link, datagrams int) {
-		t.Helper()
-		for range datagrams {
-			if _, err := peer.WriteToUDP([]byte("from the peer"), net.UDPAddrFromAddrPort(l.Local)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
 	keptID, retiredID := strconv.Itoa(int(kept.IfID)), strconv.Itoa(int(retired.IfID))
-	// await scrapes until the kept and the retired link serve the given
-	// input counts, a negative count standing for no series at all.
-	await := func(keptWant, retiredWant int64) {
-		t.Helper()
-		deadline := time.After(10 * time.Second)
-		for {
-			inputs := servedInputs(t, n)
-			retiredGot, served := inputs[retiredID]
-			if inputs[keptID] == keptWant && (served && retiredGot == retiredWant || !served && retiredWant < 0) {
-				return
-			}
-			select {
-			case <-n.linkNudges:
-			case <-time.After(10 * time.Millisecond):
-			case <-deadline:
-				t.Fatalf("served inputs %v, want %d on interface %s and %d on %s",
-					inputs, keptWant, keptID, retiredWant, retiredID)
-			}
-		}
-	}
 
 	gen, err := n.startGeneration(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	send(kept, 2)
-	send(retired, 3)
-	await(2, 3)
+	sendInputs(t, peer, kept, 2)
+	sendInputs(t, peer, retired, 3)
+	awaitInputs(t, n, map[string]int64{keptID: 2, retiredID: 3})
 
 	retired.State = links.StateRetired
 	retired.Retired = time.Now()
@@ -215,8 +227,8 @@ func TestGenerationSwapCarriesCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.stop()
-	send(kept, 1)
-	await(3, -1)
+	sendInputs(t, peer, kept, 1)
+	awaitInputs(t, n, map[string]int64{keptID: 3, retiredID: -1})
 
 	if err := n.group.Stop(); err != nil {
 		t.Fatal(err)
@@ -226,25 +238,81 @@ func TestGenerationSwapCarriesCounters(t *testing.T) {
 	}
 }
 
+// TestGenerationEndsAnUnboundLinksSeries checks the counters across a swap
+// that leaves a link unbound, through the metrics mount: the link counted in
+// the generation before, and the generation built while another socket holds
+// its address serves without it — the scrape without its series — while the
+// link that bound counts on; once a later generation binds the link again, it
+// counts from zero.
+func TestGenerationEndsAnUnboundLinksSeries(t *testing.T) {
+	if err := installMeterProvider(); err != nil {
+		t.Fatal(err)
+	}
+	n := setupFounderNode(t, func(*NodeConfig) {})
+	kept := insertLink(t, n, 0xfd00000000c1, "127.0.0.124:30080", "127.0.0.124:30081")
+	unbound := insertLink(t, n, 0xfd00000000c2, "127.0.0.124:30082", "127.0.0.124:30083")
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 124)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	keptID, unboundID := strconv.Itoa(int(kept.IfID)), strconv.Itoa(int(unbound.IfID))
+
+	gen, err := n.startGeneration(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendInputs(t, peer, kept, 2)
+	sendInputs(t, peer, unbound, 3)
+	awaitInputs(t, n, map[string]int64{keptID: 2, unboundID: 3})
+
+	gen.stop()
+	holder, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(unbound.Local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+	next, err := n.startGeneration(t.Context(), gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.stop()
+	if diff := cmp.Diff([]uint16{unbound.IfID}, next.unbound); diff != "" {
+		t.Errorf("unbound interfaces (-want +got):\n%s", diff)
+	}
+	if got, served := servedInputs(t, n)[unboundID]; served {
+		t.Errorf("interface %s left unbound still serves %d inputs", unboundID, got)
+	}
+	sendInputs(t, peer, kept, 1)
+	awaitInputs(t, n, map[string]int64{keptID: 3, unboundID: -1})
+
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next.stop()
+	last, err := n.startGeneration(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer last.stop()
+	if len(last.unbound) != 0 {
+		t.Errorf("unbound interfaces once the socket let go = %v, want none", last.unbound)
+	}
+	// The link serves again with no count: its series wait for a first arrival.
+	if got, served := servedInputs(t, n)[unboundID]; served {
+		t.Errorf("interface %s bound again serves %d inputs, want no series yet", unboundID, got)
+	}
+	sendInputs(t, peer, unbound, 1)
+	awaitInputs(t, n, map[string]int64{keptID: 3, unboundID: 1})
+}
+
 // holdLinkAddrs inserts two established entries, holds the second one's link
 // address with a socket of the test's own, and returns the entries and the
 // release of the held socket.
 func holdLinkAddrs(t *testing.T, n *node) (free, held *links.Link, release func()) {
 	t.Helper()
-	insert := func(neighbor uint64, local, remote string) *links.Link {
-		l := &links.Link{
-			NeighborIA: addr.MustIAFrom(n.ident.ia.ISD(), addr.AS(neighbor)),
-			Local:      netip.MustParseAddrPort(local),
-			Remote:     netip.MustParseAddrPort(remote),
-			State:      links.StateEstablished,
-		}
-		if err := n.linkStore.Insert(t.Context(), l); err != nil {
-			t.Fatal(err)
-		}
-		return l
-	}
-	free = insert(0xfd00000000a1, "127.0.0.124:30060", "127.0.0.124:30061")
-	held = insert(0xfd00000000a2, "127.0.0.124:30062", "127.0.0.124:30063")
+	free = insertLink(t, n, 0xfd00000000a1, "127.0.0.124:30060", "127.0.0.124:30061")
+	held = insertLink(t, n, 0xfd00000000a2, "127.0.0.124:30062", "127.0.0.124:30063")
 	holder, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(held.Local))
 	if err != nil {
 		t.Fatal(err)
