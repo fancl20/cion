@@ -76,7 +76,8 @@ func TestUplinkPacesAtItsRate(t *testing.T) {
 				t.Errorf("datagram %d arrived after %v, want exactly %v", k, held, want)
 			}
 		}
-		want := LineWindow{Sent: 5, Bytes: 5 * wireSize, Waited: 10 * slot, MaxWait: 4 * slot}
+		want := LineWindow{Sent: 5, Bytes: 5 * wireSize, Waited: 10 * slot, MaxWait: 4 * slot,
+			MaxHeld: slot}
 		if got := u.Window(); got != want {
 			t.Errorf("the window counted %+v, want %+v", got, want)
 		}
@@ -247,7 +248,8 @@ func TestDownlinkPacesAtItsRate(t *testing.T) {
 				t.Errorf("datagram %d arrived after %v, want exactly %v", k, held, want)
 			}
 		}
-		want := LineWindow{Sent: 5, Bytes: 5 * wireSize, Waited: 10 * slot, MaxWait: 4 * slot}
+		want := LineWindow{Sent: 5, Bytes: 5 * wireSize, Waited: 10 * slot, MaxWait: 4 * slot,
+			MaxHeld: slot}
 		if got := d.Window(); got != want {
 			t.Errorf("the window counted %+v, want %+v", got, want)
 		}

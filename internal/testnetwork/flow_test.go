@@ -121,12 +121,17 @@ func TestFlowCrossesAThinUplink(t *testing.T) {
 	})
 }
 
-// TestLoadedLinkDeclaresItsUnloadedDelay checks that a link whose rate holds
-// data back keeps declaring its unloaded delay on the flow lab. Once the
-// joiner's link has carried the flow that fits for two reading spans, a flow
-// twice the line brakes it and the joiner's bus reads it throttled, and
-// through a reading span and a half the delay the joiner declares for the
-// link stays within the band of what it declared before.
+// TestLoadedLinkDeclaresItsUnloadedDelay checks that a braked link keeps
+// declaring its unloaded delay on the flow lab. Beside the flow that fits, the
+// joiner declares its link's unloaded delay — the line's own, within a quarter
+// of the band — where the reading alone stands higher on the queue the fitting
+// flow's packets raise, the trough holding it down. Once the joiner's link has
+// declared it for two reading spans, a flow twice the line brakes it and the
+// joiner's bus reads it throttled, and through a reading span and a half the
+// delay the joiner declares for the link stays within the band of what it
+// declared before, or one packet of the line beyond it where that is longer:
+// an echo that reaches the line as a packet leaves waits that packet out, and
+// a second queued behind it is a queue the brake was to drain.
 func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 	InBubble(t, func(t *testing.T, fab *fabric.Fabric, wpki *webpkitest.CA) {
 		lab := startThinUplink(t, fab, wpki)
@@ -145,6 +150,12 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 		if unloaded == 0 {
 			t.Fatal("the joiner declares no delay for its link to the core")
 		}
+		if unloaded < flowLabOneWay ||
+			unloaded > flowLabOneWay+scion.Band(flowLabOneWay, unloaded)/4 {
+			t.Errorf("beside the flow that fits the joiner declared %v for its link, "+
+				"want the line's %v and no more than a quarter of the band over it",
+				unloaded, flowLabOneWay)
+		}
 		StartFlow(t, lab.joiner, lab.core, flowLabPort+1, 2*flowLabRate, flowLabSize)
 		if !pollUntil(flowLabSettle, func() bool { return braked(lab.joiner) }) {
 			t.Fatalf("the joiner's link never braked within %v of a flow twice its line", flowLabSettle)
@@ -158,8 +169,10 @@ func TestLoadedLinkDeclaresItsUnloadedDelay(t *testing.T) {
 			time.Sleep(measured.SelectionInterval)
 			worst = max(worst, declared())
 		}
-		if worst > unloaded+scion.Band(unloaded, worst) {
-			t.Errorf("the joiner declared up to %v for its braked link, against %v unloaded", worst, unloaded)
+		onePacket := lab.up.Window().MaxHeld / 2
+		if most := unloaded + max(scion.Band(unloaded, worst), onePacket); worst > most {
+			t.Errorf("the joiner declared up to %v for its braked link, against %v unloaded "+
+				"and at most %v", worst, unloaded, most)
 		}
 	})
 }

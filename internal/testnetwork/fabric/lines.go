@@ -44,11 +44,15 @@ type PathLine struct {
 
 // LineWindow is what a line carried over a window: the packets and bytes it
 // sent, the packets it dropped, and the total and the longest wait of the
-// packets it sent.
+// packets it sent, and the longest any one of them held the line for its size.
 type LineWindow struct {
 	Sent, Dropped   int
 	Bytes           int64
 	Waited, MaxWait time.Duration
+	// MaxHeld is the longest time a packet the window sent held the line: a
+	// packet reaching the line while that one leaves waits no longer than
+	// this beside it.
+	MaxHeld time.Duration
 }
 
 // MeanWait returns the mean wait of the packets the window sent; zero for
@@ -184,6 +188,7 @@ func (l *line) depart(at tcpip.MonotonicTime, size int) (time.Duration, bool) {
 	l.win.Bytes += int64(size)
 	l.win.Waited += wait
 	l.win.MaxWait = max(l.win.MaxWait, wait)
+	l.win.MaxHeld = max(l.win.MaxHeld, held)
 	return l.free.Sub(at), true
 }
 
