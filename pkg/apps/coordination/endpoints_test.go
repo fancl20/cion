@@ -52,8 +52,9 @@ func TestKeysPersist(t *testing.T) {
 }
 
 // TestCapabilityPin is the compatibility commitment's guard: the service
-// advertises exactly the vendored client protocol's current capability
-// version, and a vendored upgrade that moves it moves this pin or fails here.
+// advertises exactly the pinned capability version, which the vendored client
+// protocol's current version must equal — a vendored upgrade that moves the
+// vendored constant fails here until the pin is moved to it by hand.
 func TestCapabilityPin(t *testing.T) {
 	if servedCapabilityVersion != tailcfg.CurrentCapabilityVersion {
 		t.Fatalf("the served capability %d is not the vendored %d",

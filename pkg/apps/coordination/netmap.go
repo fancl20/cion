@@ -64,11 +64,12 @@ const (
 )
 
 // servedCapabilityVersion is the one capability version the service serves and
-// advertises — the vendored client protocol's own current version, the pin of
-// the standing compatibility commitment: the vendor's and mihomo's client
-// lines are verified against it, and a vendored upgrade that moves it moves
-// this with it or fails the pin's test.
-const servedCapabilityVersion = tailcfg.CurrentCapabilityVersion
+// advertises — a number pinned by hand, the standing compatibility commitment:
+// the vendor's and mihomo's client lines are verified against it. It is the
+// vendored client protocol's current version as of the pin, and a vendored
+// upgrade that moves that constant fails the pin's test until this number is
+// moved to it by hand and the client lines are verified again.
+const servedCapabilityVersion tailcfg.CapabilityVersion = 152
 
 // handleMap answers one netmap request. Each host's map names every node as
 // a peer and an exit, each under its own WireGuard key — the host's own node
