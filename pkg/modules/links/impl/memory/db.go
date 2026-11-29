@@ -74,6 +74,31 @@ func (d *DB) Insert(ctx context.Context, l *links.Link) error {
 func (d *DB) Update(ctx context.Context, l *links.Link) error {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
+	return d.replace(l)
+}
+
+// UpdateIf replaces the stored entry with l only while that entry is still
+// read, refused with ErrChanged once another writer changed it since, and
+// refused as Update is otherwise.
+func (d *DB) UpdateIf(ctx context.Context, read, l *links.Link) error {
+	if l.IfID != read.IfID {
+		return fmt.Errorf("the replacement names interface ID %d, the read entry %d",
+			l.IfID, read.IfID)
+	}
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+	for _, e := range d.entries {
+		if e.IfID == read.IfID && !e.Unchanged(read) {
+			return fmt.Errorf("interface ID %d: %w", read.IfID, links.ErrChanged)
+		}
+	}
+	return d.replace(l)
+}
+
+// replace stores l in place of the entry of its interface ID, stamping
+// Updated, refused when links.Check refuses the replacement. The caller
+// holds the table's lock.
+func (d *DB) replace(l *links.Link) error {
 	for i, e := range d.entries {
 		if e.IfID == l.IfID {
 			if err := links.Check(d.entries, l); err != nil {

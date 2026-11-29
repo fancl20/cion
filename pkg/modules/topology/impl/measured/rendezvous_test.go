@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -374,6 +375,197 @@ func TestRendezvousLosesPortRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	lostPortRace(t, store, rendezvousIA, reply.LinkAddr)
+}
+
+// changedStore is a memory link store where, armed, another writer changes
+// an entry right after a lookup of it hands out its copy: the acceptor's view
+// when the entry changes between its read and its write.
+type changedStore struct {
+	*memory.DB
+	afterNeighbor, afterRemote func(context.Context) error
+	neighbor, remote           atomic.Bool
+}
+
+// ByNeighbor answers the lookup and, armed, runs the other writer's change
+// once the copy left the table.
+func (s *changedStore) ByNeighbor(ctx context.Context, ia addr.IA) (*links.Link, error) {
+	entry, err := s.DB.ByNeighbor(ctx, ia)
+	if err == nil && entry != nil && s.neighbor.CompareAndSwap(true, false) {
+		err = s.afterNeighbor(ctx)
+	}
+	return entry, err
+}
+
+// ByRemote answers the lookup and, armed, runs the other writer's change
+// once the copy left the table.
+func (s *changedStore) ByRemote(ctx context.Context, remote netip.AddrPort) (*links.Link, error) {
+	entry, err := s.DB.ByRemote(ctx, remote)
+	if err == nil && entry != nil && s.remote.CompareAndSwap(true, false) {
+		err = s.afterRemote(ctx)
+	}
+	return entry, err
+}
+
+// TestRendezvousSparesAnEntryConfirmedUnderIt checks a claim's move onto an
+// entry that another writer confirms between the acceptor's read and its
+// write: the store refuses the write over the changed entry, the claim looks
+// again, and it answers with the confirmed entry's recorded side — never with
+// a candidate at the claim's address.
+func TestRendezvousSparesAnEntryConfirmedUnderIt(t *testing.T) {
+	var store *changedStore
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		store = &changedStore{DB: cfg.Store.(*memory.DB)}
+		cfg.Store = store
+	})
+	joiner := addr.MustIAFrom(20, 0xfd0000000061)
+	ctx := context.Background()
+	candidate := liveLink(joiner, 29011)
+	candidate.State = links.StateCandidate
+	if err := store.Insert(ctx, candidate); err != nil {
+		t.Fatal(err)
+	}
+
+	// The in-band link service confirms the link once the acceptor read the
+	// candidate, and the claim arrives from another socket.
+	store.afterNeighbor = func(ctx context.Context) error {
+		confirmed := *candidate
+		confirmed.State = links.StateEstablished
+		confirmed.RemoteIfID = 9
+		return store.Update(ctx, &confirmed)
+	}
+	store.neighbor.Store(true)
+	claimAt := netip.MustParseAddrPort("127.0.0.1:31011")
+	raw, err := f.handle(ctx, marshaled(t, RendezvousRequest{IA: joiner, LinkAddr: claimAt}),
+		net.UDPAddrFromAddrPort(claimAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := ParseRendezvousReply(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.IfID != candidate.IfID || reply.LinkAddr != candidate.Local {
+		t.Errorf("the claim answered %v on interface %d, want the confirmed entry's %v on %d",
+			reply.LinkAddr, reply.IfID, candidate.Local, candidate.IfID)
+	}
+	entry, err := store.ByNeighbor(ctx, joiner)
+	if err != nil || entry == nil {
+		t.Fatalf("no entry names %v (%v)", joiner, err)
+	}
+	if entry.State != links.StateEstablished || entry.RemoteIfID != 9 || entry.Remote != candidate.Remote {
+		t.Errorf("the claim's move overwrote the confirmed entry: %+v, want the established one "+
+			"with the remote ID 9 at %v", entry, candidate.Remote)
+	}
+}
+
+// TestRendezvousNamesNoRetiredCandidate checks the named dial of a joiner
+// whose unnamed candidate another writer retires between the acceptor's read
+// and its write: the store refuses the write, the claim looks again, and,
+// the entry gone from the lookups, mints a fresh one — the retired entry is
+// not brought back under a name.
+func TestRendezvousNamesNoRetiredCandidate(t *testing.T) {
+	var store *changedStore
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		store = &changedStore{DB: cfg.Store.(*memory.DB)}
+		cfg.Store = store
+	})
+	joiner := addr.MustIAFrom(20, 0xfd0000000061)
+	ctx := context.Background()
+	unnamed := liveLink(0, 29021)
+	unnamed.State = links.StateCandidate
+	if err := store.Insert(ctx, unnamed); err != nil {
+		t.Fatal(err)
+	}
+
+	// The candidate window retires the entry once the acceptor read it.
+	store.afterRemote = func(ctx context.Context) error {
+		retired := *unnamed
+		retired.State = links.StateRetired
+		retired.Retired = time.Now()
+		return store.Update(ctx, &retired)
+	}
+	store.remote.Store(true)
+	raw, err := f.handle(ctx, marshaled(t, RendezvousRequest{IA: joiner, LinkAddr: unnamed.Remote}),
+		net.UDPAddrFromAddrPort(unnamed.Remote))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := ParseRendezvousReply(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.IfID == unnamed.IfID {
+		t.Error("the named dial answered with the retired entry, want a fresh one")
+	}
+	entries, err := store.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := 0
+	for _, e := range entries {
+		if e.IfID == unnamed.IfID && (e.State != links.StateRetired || !e.NeighborIA.IsZero()) {
+			t.Errorf("the retired entry = %+v, want retired and unnamed", e)
+		}
+		if e.Live() {
+			live++
+			if !e.NeighborIA.Equal(joiner) || e.Remote != unnamed.Remote {
+				t.Errorf("a live entry = %+v, want the joiner's at %v", e, unnamed.Remote)
+			}
+		}
+	}
+	if live != 1 {
+		t.Errorf("live entries = %d, want the one the named dial minted", live)
+	}
+}
+
+// TestRendezvousSparesACandidateNamedUnderIt checks a joiner's named dial from
+// another socket when the unnamed entry at that socket gains a name between
+// the acceptor's read and its write: the store refuses to retire the entry,
+// the claim looks again, and, the socket's address now another name's, is
+// refused — the named entry stands, and the joiner's keeps its address.
+func TestRendezvousSparesACandidateNamedUnderIt(t *testing.T) {
+	var store *changedStore
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		store = &changedStore{DB: cfg.Store.(*memory.DB)}
+		cfg.Store = store
+	})
+	joiner := addr.MustIAFrom(20, 0xfd0000000061)
+	other := addr.MustIAFrom(20, 0xfd0000000062)
+	ctx := context.Background()
+	// The joiner's named candidate at its first socket, and the entry its
+	// unnamed dial minted at the new one.
+	named := liveLink(joiner, 29031)
+	named.State = links.StateCandidate
+	unnamed := liveLink(0, 29041)
+	unnamed.State = links.StateCandidate
+	for _, l := range []*links.Link{named, unnamed} {
+		if err := store.Insert(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The entry at the new socket gains a name once the acceptor read it
+	// there, ahead of retiring it.
+	store.afterRemote = func(ctx context.Context) error {
+		claimed := *unnamed
+		claimed.NeighborIA = other
+		return store.Update(ctx, &claimed)
+	}
+	store.remote.Store(true)
+	_, err := f.handle(ctx, marshaled(t, RendezvousRequest{IA: joiner, LinkAddr: unnamed.Remote}),
+		net.UDPAddrFromAddrPort(unnamed.Remote))
+	if !errors.Is(err, links.ErrDuplicateRemote) {
+		t.Errorf("the joiner's named dial from the socket of an entry named under it returned %v, "+
+			"want ErrDuplicateRemote", err)
+	}
+	if entry, err := store.ByNeighbor(ctx, other); err != nil || entry == nil ||
+		entry.State != links.StateCandidate || entry.Remote != unnamed.Remote {
+		t.Errorf("the other's entry = %+v (%v), want the candidate at %v", entry, err, unnamed.Remote)
+	}
+	if entry, err := store.ByNeighbor(ctx, joiner); err != nil || entry == nil ||
+		entry.Remote != named.Remote {
+		t.Errorf("the joiner's entry = %+v (%v), want the candidate at %v", entry, err, named.Remote)
+	}
 }
 
 // TestRendezvousRefusesTakenRemote checks a claim at another neighbor's

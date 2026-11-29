@@ -34,7 +34,8 @@ func TestNotifyingContract(t *testing.T) {
 }
 
 // TestNotifyingSignalsWrites checks the signal: once for each successful
-// insert and update, and never for a refused write or a read.
+// insert, update, and conditional update, and never for a refused write or a
+// read.
 func TestNotifyingSignalsWrites(t *testing.T) {
 	ctx := context.Background()
 	signals := 0
@@ -59,6 +60,18 @@ func TestNotifyingSignalsWrites(t *testing.T) {
 	if signals != 2 {
 		t.Errorf("signals after an update = %d, want 2", signals)
 	}
+	read, err := db.ByNeighbor(ctx, ia)
+	if err != nil || read == nil {
+		t.Fatalf("ByNeighbor = %+v (%v), want the entry", read, err)
+	}
+	activated := *read
+	activated.Mode = links.ModeActive
+	if err := db.UpdateIf(ctx, read, &activated); err != nil {
+		t.Fatal(err)
+	}
+	if signals != 3 {
+		t.Errorf("signals after a conditional update = %d, want 3", signals)
+	}
 
 	twin := &links.Link{
 		NeighborIA: ia,
@@ -72,6 +85,10 @@ func TestNotifyingSignalsWrites(t *testing.T) {
 	if err := db.Update(ctx, stranger); err == nil {
 		t.Fatal("updating an unstored interface ID succeeded")
 	}
+	if err := db.UpdateIf(ctx, read, &activated); !errors.Is(err, links.ErrChanged) {
+		t.Fatalf("a conditional update over an entry changed since the read returned %v, want ErrChanged",
+			err)
+	}
 	if _, err := db.All(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +98,7 @@ func TestNotifyingSignalsWrites(t *testing.T) {
 	if _, err := db.ByRemote(ctx, l.Remote); err != nil {
 		t.Fatal(err)
 	}
-	if signals != 2 {
-		t.Errorf("signals after refused writes and reads = %d, want the 2 of the writes", signals)
+	if signals != 3 {
+		t.Errorf("signals after refused writes and reads = %d, want the 3 of the writes", signals)
 	}
 }

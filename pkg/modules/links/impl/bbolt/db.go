@@ -167,20 +167,51 @@ func (b *bboltDB) Insert(ctx context.Context, l *links.Link) error {
 func (b *bboltDB) Update(ctx context.Context, l *links.Link) error {
 	return b.db.Update(func(tx *bbolt.Tx) error {
 		linksB := tx.Bucket([]byte(linksBucket))
-		key := beUint16(l.IfID)
-		if linksB.Get(key) == nil {
+		if linksB.Get(beUint16(l.IfID)) == nil {
 			return fmt.Errorf("no stored link with interface ID %d", l.IfID)
 		}
-		if err := check(linksB, l); err != nil {
-			return err
+		return replace(linksB, l)
+	})
+}
+
+// UpdateIf replaces the stored entry with l only while that entry is still
+// read, stamping Updated; refused with ErrChanged once another writer changed
+// it since, and refused as Update is otherwise.
+func (b *bboltDB) UpdateIf(ctx context.Context, read, l *links.Link) error {
+	if l.IfID != read.IfID {
+		return fmt.Errorf("the replacement names interface ID %d, the read entry %d",
+			l.IfID, read.IfID)
+	}
+	return b.db.Update(func(tx *bbolt.Tx) error {
+		linksB := tx.Bucket([]byte(linksBucket))
+		raw := linksB.Get(beUint16(read.IfID))
+		if raw == nil {
+			return fmt.Errorf("no stored link with interface ID %d", read.IfID)
 		}
-		l.Updated = time.Now()
-		value, err := marshalStored(l)
+		stored, err := unmarshalStored(raw, read.IfID)
 		if err != nil {
 			return err
 		}
-		return linksB.Put(key, value)
+		if !stored.Unchanged(read) {
+			return fmt.Errorf("interface ID %d: %w", read.IfID, links.ErrChanged)
+		}
+		return replace(linksB, l)
 	})
+}
+
+// replace stores l in place of the entry of its interface ID, stamping
+// Updated, refused when links.Check refuses the replacement. The write's
+// transaction is open.
+func replace(linksB *bbolt.Bucket, l *links.Link) error {
+	if err := check(linksB, l); err != nil {
+		return err
+	}
+	l.Updated = time.Now()
+	value, err := marshalStored(l)
+	if err != nil {
+		return err
+	}
+	return linksB.Put(beUint16(l.IfID), value)
 }
 
 // All returns every stored entry, retired ones included.

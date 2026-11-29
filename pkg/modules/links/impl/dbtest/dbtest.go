@@ -32,6 +32,7 @@ func Run(t *testing.T, db TestableDB) {
 	tests := map[string]func(*testing.T, TestableDB){
 		"insert and read":        testInsertRead,
 		"update":                 testUpdate,
+		"update if unchanged":    testUpdateIf,
 		"lookups":                testLookups,
 		"allocate skips live":    testAllocateSkipsLive,
 		"preset interface id":    testPresetIfID,
@@ -127,6 +128,93 @@ func testUpdate(t *testing.T, db TestableDB) {
 	stranger.IfID = 999
 	if err := db.Update(ctx, stranger); err == nil {
 		t.Error("updating an unstored interface ID succeeded, want error")
+	}
+}
+
+// testUpdateIf checks the conditional write: it replaces the entry while the
+// stored one is still as read — a write that stamped the entry and changed
+// nothing else is no change — and is refused with ErrChanged, the entry left
+// as the other writer made it, once the entry changed between the read and
+// the write. The table's rules refuse it as they refuse Update, an unstored
+// interface ID is an error, and the replacement must name the entry read.
+func testUpdateIf(t *testing.T, db TestableDB) {
+	ctx := context.Background()
+	l := link(iaA, links.StateCandidate)
+	if err := db.Insert(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	read, err := db.ByNeighbor(ctx, iaA)
+	if err != nil || read == nil {
+		t.Fatalf("ByNeighbor = %+v (%v), want the entry", read, err)
+	}
+
+	// Another writer establishes the entry after this one read it.
+	established := *read
+	established.State = links.StateEstablished
+	established.RemoteIfID = 7
+	if err := db.Update(ctx, &established); err != nil {
+		t.Fatal(err)
+	}
+	moved := *read
+	moved.Remote = link(iaC, links.StateCandidate).Remote
+	if err := db.UpdateIf(ctx, read, &moved); !errors.Is(err, links.ErrChanged) {
+		t.Errorf("a conditional write over the changed entry returned %v, want ErrChanged", err)
+	}
+	got, err := db.ByNeighbor(ctx, iaA)
+	if err != nil || got == nil || got.State != links.StateEstablished ||
+		got.RemoteIfID != 7 || got.Remote != read.Remote {
+		t.Errorf("the entry after the refused write = %+v (%v), "+
+			"want the other writer's established one at %v", got, err, read.Remote)
+	}
+
+	// A write that stamped the entry and changed nothing else is no change.
+	fresh, err := db.ByNeighbor(ctx, iaA)
+	if err != nil || fresh == nil {
+		t.Fatalf("ByNeighbor = %+v (%v), want the entry", fresh, err)
+	}
+	if err := db.Update(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	activated := *fresh
+	activated.Mode = links.ModeActive
+	if err := db.UpdateIf(ctx, fresh, &activated); err != nil {
+		t.Errorf("a conditional write over an entry only restamped since the read: %v", err)
+	}
+	if got, err := db.ByNeighbor(ctx, iaA); err != nil || got == nil || !got.Active() ||
+		got.RemoteIfID != 7 {
+		t.Errorf("the entry after the conditional write = %+v (%v), want the active one with the remote ID",
+			got, err)
+	}
+
+	// The table's rules refuse the conditional write as they refuse Update.
+	b := link(iaB, links.StateEstablished)
+	if err := db.Insert(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	onto, err := db.ByNeighbor(ctx, iaA)
+	if err != nil || onto == nil {
+		t.Fatalf("ByNeighbor = %+v (%v), want the entry", onto, err)
+	}
+	ontoHeld := *onto
+	ontoHeld.Remote = b.Remote
+	if err := db.UpdateIf(ctx, onto, &ontoHeld); !errors.Is(err, links.ErrDuplicateRemote) {
+		t.Errorf("a conditional write onto a held address returned %v, want ErrDuplicateRemote", err)
+	}
+
+	// An unstored interface ID is an error, and the replacement names the
+	// entry read.
+	stranger := link(iaC, links.StateCandidate)
+	stranger.IfID = 999
+	if err := db.UpdateIf(ctx, stranger, stranger); err == nil {
+		t.Error("a conditional write of an unstored interface ID succeeded, want error")
+	}
+	other := *onto
+	other.IfID = b.IfID
+	if err := db.UpdateIf(ctx, onto, &other); err == nil {
+		t.Error("a conditional write replacing another interface ID than the one read succeeded, want error")
+	}
+	if got, err := db.ByNeighbor(ctx, iaB); err != nil || got == nil || got.IfID != b.IfID {
+		t.Errorf("the other entry after the refused writes = %+v (%v), want the %s one", got, err, iaB)
 	}
 }
 
