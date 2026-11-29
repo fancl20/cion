@@ -209,6 +209,111 @@ func TestRendezvousNamesCandidate(t *testing.T) {
 	}
 }
 
+// TestRendezvousRedialFromAnotherSocket checks a joiner that dials a neighbor
+// again from another socket before its link stood behind: its unnamed dial
+// mints an entry at the new source, and its named dial moves its named
+// candidate there — the entry the unnamed dial minted standing aside as
+// retired, the reply re-answering the named entry's side. An address another
+// name holds stands: the named dial from there is refused, and both named
+// entries keep their addresses.
+func TestRendezvousRedialFromAnotherSocket(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) { cfg.MinInterval = time.Nanosecond })
+	joiner := addr.MustIAFrom(20, 0xfd0000000061)
+	other := addr.MustIAFrom(20, 0xfd0000000062)
+	ctx := context.Background()
+	dial := func(ctx context.Context, local netip.AddrPort, ia addr.IA) (RendezvousReply, error) {
+		reply, _, _, err := RendezvousEcho(ctx, underlay.Kernel, local, f.addr, ia, local)
+		return reply, err
+	}
+	named := func(ia addr.IA) *links.Link {
+		t.Helper()
+		entry, err := f.store.ByNeighbor(ctx, ia)
+		if err != nil || entry == nil {
+			t.Fatalf("no entry names %v (%v)", ia, err)
+		}
+		return entry
+	}
+	candidate := func(local netip.AddrPort) *links.Link {
+		return &links.Link{Local: local, State: links.StateCandidate}
+	}
+
+	// The joiner's first dial names an entry for it at its first socket.
+	first := linkAddr(t)
+	if _, err := dial(ctx, first, addr.IA(0)); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := dial(ctx, first, joiner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// It dials again from another socket: the unnamed dial mints an entry
+	// there, and the named dial moves the named one onto it.
+	again := linkAddrBeside(t, candidate(first))
+	if _, err := dial(ctx, again, addr.IA(0)); err != nil {
+		t.Fatal(err)
+	}
+	minted, err := f.store.ByRemote(ctx, again)
+	if err != nil || minted == nil || !minted.NeighborIA.IsZero() {
+		t.Fatalf("no unnamed candidate at the joiner's new socket: %+v (%v)", minted, err)
+	}
+	moved, err := dial(ctx, again, joiner)
+	if err != nil {
+		t.Fatalf("the named dial from the joiner's new socket: %v", err)
+	}
+	if moved.IfID != reply.IfID || moved.LinkAddr != reply.LinkAddr {
+		t.Errorf("the named dial from the new socket answered %v on interface %d, "+
+			"want the named entry's %v on %d",
+			moved.LinkAddr, moved.IfID, reply.LinkAddr, reply.IfID)
+	}
+	if entry := named(joiner); entry.Remote != again || entry.State != links.StateCandidate {
+		t.Errorf("the joiner's entry = remote %v in state %v, want remote %v in state %v",
+			entry.Remote, entry.State, again, links.StateCandidate)
+	}
+	entries, err := f.store.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := 0
+	for _, e := range entries {
+		if e.Live() {
+			live++
+		}
+		if e.IfID == minted.IfID && (e.State != links.StateRetired || e.Retired.IsZero()) {
+			t.Errorf("the entry the unnamed dial minted = state %v retired at %v, want retired",
+				e.State, e.Retired)
+		}
+		if e.Live() && e.NeighborIA.IsZero() {
+			t.Errorf("interface %d is live and unnamed past the exchange", e.IfID)
+		}
+	}
+	if live != 1 {
+		t.Errorf("live entries = %d, want the joiner's one", live)
+	}
+
+	// An address another name holds stands: the joiner's named claim from
+	// there is refused, and both named entries keep their addresses.
+	theirs := linkAddrBeside(t, candidate(first), candidate(again))
+	if _, err := dial(ctx, theirs, addr.IA(0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(ctx, theirs, other); err != nil {
+		t.Fatal(err)
+	}
+	req := RendezvousRequest{IA: joiner, LinkAddr: theirs}
+	if _, err := f.handle(ctx, marshaled(t, req), net.UDPAddrFromAddrPort(theirs)); !errors.Is(err, links.ErrDuplicateRemote) {
+		t.Errorf("the joiner's named claim from another name's socket returned %v, "+
+			"want ErrDuplicateRemote", err)
+	}
+	if entry := named(joiner); entry.Remote != again {
+		t.Errorf("a refused named claim moved the joiner's entry to %v", entry.Remote)
+	}
+	if entry := named(other); entry.Remote != theirs || entry.State != links.StateCandidate {
+		t.Errorf("the other's entry = remote %v in state %v, want remote %v in state %v",
+			entry.Remote, entry.State, theirs, links.StateCandidate)
+	}
+}
+
 // TestRendezvousLosesRecordRace checks a claim that loses the race to
 // record its peer: the in-band link service records the peer between the
 // acceptor's lookup and its insert, the store refuses the second live

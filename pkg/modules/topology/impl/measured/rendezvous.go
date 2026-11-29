@@ -367,9 +367,11 @@ func observedAddr(src *net.UDPAddr) netip.AddrPort {
 // refusing the second. A claim — a joiner's dial from the socket that will
 // serve, unnamed before its identity completes — records the request's
 // observed source whole, host and port both: the observation names the
-// dialing socket's mapping, whatever the middle made of it. A binding
-// request claims nothing and records nothing. The store calls run under
-// ctx, the loop's.
+// dialing socket's mapping, whatever the middle made of it. A joiner dialing
+// again from another socket moves its named entry onto the new address, the
+// unnamed entry its first dial minted there standing aside, retired. A
+// binding request claims nothing and records nothing. The store calls run
+// under ctx, the loop's.
 func (r *Rendezvous) handle(ctx context.Context, raw []byte, src *net.UDPAddr) ([]byte, error) {
 	req, err := ParseRendezvousRequest(raw)
 	if err != nil {
@@ -522,11 +524,43 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 		// The claim retargets an unnamed or unproven entry only; an
 		// established link keeps the address its peer's request recorded.
 		entry.Remote = req.LinkAddr
-		if err := r.cfg.Store.Update(ctx, entry); err != nil {
+		err = r.cfg.Store.Update(ctx, entry)
+		if errors.Is(err, links.ErrDuplicateRemote) {
+			aside, asideErr := r.standAside(ctx, req.LinkAddr)
+			if asideErr != nil {
+				return nil, asideErr
+			}
+			if aside {
+				err = r.cfg.Store.Update(ctx, entry)
+			}
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
 	return entry, nil
+}
+
+// standAside retires the unnamed candidate at the remote address and reports
+// whether one stood aside. It is the entry the requester's own unnamed dial
+// minted there ahead of this named one: a joiner dialing a neighbor again from
+// another socket moves its named entry onto its new address, and the entry
+// the first of the two dials left there cannot keep it. An entry a name holds
+// stays, and the claim that vied for its address is refused.
+func (r *Rendezvous) standAside(ctx context.Context, remote netip.AddrPort) (bool, error) {
+	entry, err := r.cfg.Store.ByRemote(ctx, remote)
+	if err != nil || entry == nil || !entry.NeighborIA.IsZero() ||
+		entry.State != links.StateCandidate {
+		return false, err
+	}
+	entry.State = links.StateRetired
+	entry.Retired = time.Now()
+	if err := r.cfg.Store.Update(ctx, entry); err != nil {
+		return false, err
+	}
+	slog.Debug("An unnamed candidate stood aside for a named entry's move",
+		"remote", remote, "interface", entry.IfID)
+	return true, nil
 }
 
 // unnamedLinks counts the live entries without a neighbor name — the
