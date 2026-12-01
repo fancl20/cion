@@ -398,12 +398,11 @@ type exitsLab struct {
 // assertExit checks the host's internet leaves through the selected exit:
 // the TCP and UDP echoes come back from the exit's own services, and the
 // host's query for any name is answered by the exit's resolver, the one
-// the netmap names for every exit. The host's resolver races the query
-// over UDP from the operating system's own sockets, outside the tunnel,
-// against TCP through the dialer that follows the tunnel's routes, so the
-// query reaches the exit over TCP. The core's presence then names the exit
-// as the host's. Each wait covers the selection taking effect and the
-// session with the exit forming.
+// the netmap names for every exit — a check of the answer and of the
+// resolvers the host asked, not of the transport that carried the query
+// to the exit. The core's presence then names the exit as the host's.
+// Each wait covers the selection taking effect and the session with the
+// exit forming.
 func (l *exitsLab) assertExit(t *testing.T, exit *Node, via *labInternet) {
 	t.Helper()
 	ctx := t.Context()
