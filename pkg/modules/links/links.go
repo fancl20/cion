@@ -135,9 +135,9 @@ func (l *Link) Serving() bool {
 
 // Unchanged reports whether the entry and read are one entry as the store
 // holds it: equal in every field but their timestamps, which the store stamps
-// at its writes. UpdateIf writes only while the stored entry is unchanged
-// since its caller read it, so a writer cannot overwrite what another writer
-// made of the entry between the two.
+// at its writes. CompareAndSwap writes only while the stored entry is
+// unchanged since its caller read it, so a writer cannot overwrite what
+// another writer made of the entry between the two.
 func (l *Link) Unchanged(read *Link) bool {
 	return l.unstamped() == read.unstamped()
 }
@@ -152,15 +152,16 @@ func (l *Link) unstamped() Link {
 
 // DB is the database of neighbor table entries. Lookup methods report
 // absence as a nil entry with a nil error, and hand out copies: a writer
-// decides on the copy it read and writes the entry it decided on. A write
-// that would leave two live entries naming one neighbor is refused with
-// ErrDuplicateNeighbor, one that would leave two serving entries with one
-// remote address with ErrDuplicateRemote, and one that would leave two live
-// entries with one local address with ErrDuplicateLocal. The checks run
-// inside the write: writers that each looked the neighbor up and found none
-// cannot both record it, and the table never holds a link set the data plane
-// refuses. UpdateIf's check runs there too: a writer that read an entry
-// another writer changed since cannot replace it with what it decided.
+// decides on the copy it read. CompareAndSwap alone replaces an entry, and
+// only while the entry is unchanged since the writer read it, so no writer
+// replaces an entry with what it decided on a copy another writer changed
+// under it. A write that would leave two live entries naming one neighbor is
+// refused with ErrDuplicateNeighbor, one that would leave two serving entries
+// with one remote address with ErrDuplicateRemote, and one that would leave
+// two live entries with one local address with ErrDuplicateLocal. The checks
+// run inside the write: writers that each looked the neighbor up and found
+// none cannot both record it, and the table never holds a link set the data
+// plane refuses.
 type DB interface {
 	// Insert stores a new entry, stamping Created and Updated. An entry
 	// carrying no interface ID is allocated one monotonically from a
@@ -168,16 +169,13 @@ type DB interface {
 	// an ID takes it, refused when the ID is held: live, or retired within
 	// the holdback. The file provider's vouched entries are the carrier.
 	Insert(ctx context.Context, l *Link) error
-	// Update replaces the stored entry with the same interface ID, stamping
-	// Updated.
-	Update(ctx context.Context, l *Link) error
-	// UpdateIf replaces the stored entry with l, stamping Updated, only
-	// while that entry is still read — unchanged in every field but its
+	// CompareAndSwap replaces the stored entry with l, stamping Updated,
+	// only while that entry is still read — unchanged in every field but its
 	// timestamps since the caller read it — and is refused with ErrChanged
 	// otherwise, the entry left as it stands. The replacement and the read
 	// name one interface ID, and links.Check refuses the replacement as it
-	// refuses Update's.
-	UpdateIf(ctx context.Context, read, l *Link) error
+	// refuses an insert.
+	CompareAndSwap(ctx context.Context, read, l *Link) error
 	// All returns every stored entry, retired ones included.
 	All(ctx context.Context) ([]*Link, error)
 	// ByRemote returns the live entry whose remote or rendezvous address
@@ -202,8 +200,9 @@ var (
 	// local address, and a seeded entry holds its own before its remote
 	// arrives.
 	ErrDuplicateLocal = errors.New("a live entry already holds the local address")
-	// ErrChanged refuses UpdateIf: the stored entry changed since its caller
-	// read it, and what that caller decided on the copy no longer holds.
+	// ErrChanged refuses CompareAndSwap: the stored entry changed since its
+	// caller read it, and what that caller decided on the copy no longer
+	// holds.
 	ErrChanged = errors.New("the stored entry changed since it was read")
 )
 
@@ -254,7 +253,7 @@ func Serving(entries []*Link) []*Link {
 }
 
 // Notifying returns db with every successful write signaled: notify runs
-// after each Insert, Update, or UpdateIf that returns no error, and a refused
+// after each Insert or CompareAndSwap that returns no error, and a refused
 // write, a read, and Close run it never. The node wraps its store with the
 // signal that lands the data plane's next state — a locator change re-aimed in
 // place, a membership change rebuilt — so whatever writes the store moves
@@ -277,16 +276,8 @@ func (n *notifying) Insert(ctx context.Context, l *Link) error {
 	return nil
 }
 
-func (n *notifying) Update(ctx context.Context, l *Link) error {
-	if err := n.DB.Update(ctx, l); err != nil {
-		return err
-	}
-	n.notify()
-	return nil
-}
-
-func (n *notifying) UpdateIf(ctx context.Context, read, l *Link) error {
-	if err := n.DB.UpdateIf(ctx, read, l); err != nil {
+func (n *notifying) CompareAndSwap(ctx context.Context, read, l *Link) error {
+	if err := n.DB.CompareAndSwap(ctx, read, l); err != nil {
 		return err
 	}
 	n.notify()

@@ -544,7 +544,7 @@ func (z *Provider) Seed(ctx context.Context) error {
 				Rendezvous: rendezvous,
 				State:      links.StateCandidate,
 			}
-			if err := z.env.Store.Insert(ctx, seed); err != nil {
+			if err := z.table().insert(ctx, seed); err != nil {
 				return err
 			}
 			slog.Info("Seeded the bootstrapped neighbor", "neighbor", b.reply.IA,
@@ -560,7 +560,7 @@ func (z *Provider) Seed(ctx context.Context) error {
 			Rendezvous: rendezvous,
 			State:      links.StateCandidate,
 		}
-		if err := z.env.Store.Insert(ctx, seed); err != nil {
+		if err := z.table().insert(ctx, seed); err != nil {
 			return err
 		}
 		held = append(held, seed)
@@ -988,11 +988,14 @@ func (z *Provider) confirmJoins(ctx context.Context, landed map[uint16]bool, ret
 // a live entry now holds it — a later allocation drew the retired entry's
 // port — and then claims a fresh one, the address the revived entry serves.
 // An answer naming a neighbor the table holds live revives nothing, and the
-// store refuses to name a live entry after it: that entry retires, for its
-// re-dials would retarget the peer's unproven entry for this node to an
-// address no generation serves. A revival the store refuses — its neighbor
-// or its address recorded live meanwhile — waits for the next pass. Each
-// check reads the table as the pass's earlier revivals left it. An
+// store refuses to name a live entry after it: that entry retires, named for
+// the neighbor, so it is not dialed again beside the neighbor's live entry,
+// for its re-dials would retarget the peer's unproven entry for this node to
+// an address no generation serves. An answer finding its seed established
+// meanwhile, by an exchange the channel authenticated, lands nothing. A
+// revival the store refuses — its neighbor or its address recorded live
+// meanwhile — waits for the next pass. Each check reads the table as the
+// pass's earlier landings left it, the snapshot standing as they landed. An
 // unanswered dial costs a UDP round trip and changes nothing, the entry's
 // next waiting on its backoff.
 func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
@@ -1053,39 +1056,62 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 				"rendezvous", target, "neighbor", reply.IA)
 			continue
 		}
-		l.Local = local
-		l.NeighborIA = reply.IA
-		l.Remote = recordedLinkAddr(reply.LinkAddr, observed)
-		l.RemoteIfID = reply.IfID
+		remote := recordedLinkAddr(reply.LinkAddr, observed)
+		// The reply lands on the entry as the table holds it. A revival lands
+		// only on the retired entry as it was read: one another loop brought
+		// back or moved meanwhile keeps that change.
+		table := z.table()
+		var joined *links.Link
 		if revival {
-			l.Rendezvous = target
-			l.State = links.StateCandidate
-			l.Mode = links.ModePassive
+			joined, err = table.changeIf(ctx, l, func(cur *links.Link) error {
+				cur.Local, cur.Rendezvous = local, target
+				cur.State, cur.Mode, cur.Retired = links.StateCandidate, links.ModePassive, time.Time{}
+				cur.NeighborIA, cur.Remote, cur.RemoteIfID = reply.IA, remote, reply.IfID
+				return nil
+			})
+		} else {
+			joined, err = table.rendezvous(ctx, l.IfID, reply.IA, remote, reply.IfID)
 		}
-		err = z.env.Store.Update(ctx, l)
+		if errors.Is(err, links.ErrChanged) {
+			slog.Debug("The dialed entry changed meanwhile", "neighbor", reply.IA, "interface", l.IfID)
+			continue
+		}
 		if revival && (errors.Is(err, links.ErrDuplicateNeighbor) ||
 			errors.Is(err, links.ErrDuplicateLocal)) {
 			continue
 		}
 		if errors.Is(err, links.ErrDuplicateNeighbor) {
-			l.State = links.StateRetired
-			l.Retired = time.Now()
-			if err := z.env.Store.Update(ctx, l); err != nil {
+			// The seed retires named for the neighbor its reply answered for: a
+			// named retired entry is not dialed again beside a live entry of its
+			// neighbor, where an unnamed one is.
+			retired, err := table.change(ctx, l.IfID, func(cur *links.Link) error {
+				cur.NeighborIA = reply.IA
+				return retiring(cur)
+			})
+			if err != nil {
 				slog.Error("Retiring a redundant entry", "err", err)
 				continue
 			}
+			*l = *retired
 			slog.Info("Retired an entry whose rendezvous answered for a live neighbor",
-				"neighbor", l.NeighborIA, "interface", l.IfID)
+				"neighbor", reply.IA, "interface", l.IfID)
 			continue
 		}
 		if err != nil {
 			slog.Error("Retargeting a seeded neighbor", "err", err)
 			continue
 		}
+		// The pass reads its snapshot as its earlier landings left the table.
+		*l = *joined
+		if !joined.Live() {
+			// The reply's facts landed on an entry retired while the dial was in
+			// flight; it stays retired and waits on no confirm.
+			continue
+		}
 		slog.Info("Joined a neighbor by rendezvous",
-			"neighbor", l.NeighborIA, "local", l.Local, "remote", l.Remote,
-			"interface", l.IfID)
-		landed = append(landed, l)
+			"neighbor", joined.NeighborIA, "local", joined.Local, "remote", joined.Remote,
+			"interface", joined.IfID)
+		landed = append(landed, joined)
 	}
 	return landed
 }
@@ -1203,21 +1229,21 @@ func (z *Provider) confirmEntry(ctx context.Context, l *links.Link) bool {
 		slog.Error("The link reply carries a malformed address", "err", err)
 		return false
 	}
-	// The reply refreshes only what changed: an answered confirm of an
-	// established entry whose side already matches writes nothing.
+	// The reply lands the peer's side on the entry as the table holds it,
+	// whatever the entry was when the request left: a link retired while the
+	// request was in flight stands established again, and an entry whose side
+	// already matches writes nothing.
 	state := z.linkState.Latest()
-	if recorded := observedOr(state, l.IfID, recordedLinkAddr(remote, claimFallback(l))); recorded != l.Remote ||
-		uint16(reply.IfId) != l.RemoteIfID || l.State != links.StateEstablished || links.Mode(reply.Mode) != l.Mode {
-
-		l.Remote = recorded
-		l.RemoteIfID = uint16(reply.IfId)
-		l.State = links.StateEstablished
-		l.Mode = links.Mode(reply.Mode)
-		if err := z.env.Store.Update(ctx, l); err != nil {
-			slog.Error("Recording a confirmed entry", "neighbor", l.NeighborIA, "err", err)
-			return false
-		}
+	landed, err := z.table().establish(ctx, l.IfID, peerSide{
+		remote:     observedOr(state, l.IfID, recordedLinkAddr(remote, claimFallback(l))),
+		remoteIfID: uint16(reply.IfId),
+		mode:       links.Mode(reply.Mode),
+	})
+	if err != nil {
+		slog.Error("Recording a confirmed entry", "neighbor", l.NeighborIA, "err", err)
+		return false
 	}
+	*l = *landed
 	slog.Info("Confirmed a held entry", "neighbor", l.NeighborIA,
 		"local", l.Local, "remote", l.Remote, "interface", l.IfID, "mode", l.Mode)
 	return true
@@ -1269,24 +1295,37 @@ func (z *Provider) repunch(ctx context.Context, punch Puncher, l *links.Link, id
 		slog.Warn("The re-punch failed", "neighbor", l.NeighborIA, "interface", l.IfID, "err", err)
 		return
 	}
-	// The punch took seconds: an entry another loop moved or retired
-	// meanwhile keeps that change, and the punch's openings lapse.
-	current, err := z.env.Store.ByNeighbor(ctx, l.NeighborIA)
-	if err != nil || current == nil || current.IfID != l.IfID || current.Local != l.Local ||
-		current.Remote != l.Remote || current.State != l.State {
+	// The punch took seconds, and its side lands in the step that writes, on
+	// the link only while it is as the punch read it in what the punch
+	// depended on. An entry another loop moved or retired meanwhile keeps that
+	// change, and the punch's openings lapse.
+	landed, err := z.table().change(ctx, l.IfID, func(cur *links.Link) error {
+		if asPunched(cur) != asPunched(l) {
+			return links.ErrChanged
+		}
+		cur.Local, cur.Remote, cur.RemoteIfID = local, theirs, ifID
+		return nil
+	})
+	if errors.Is(err, links.ErrChanged) {
 		slog.Info("The re-punched entry moved meanwhile", "neighbor", l.NeighborIA,
 			"interface", l.IfID)
 		return
 	}
-	fresh.Remote = theirs
-	fresh.RemoteIfID = ifID
-	if err := z.env.Store.Update(ctx, &fresh); err != nil {
+	if err != nil {
 		slog.Error("Recording the re-punch", "neighbor", l.NeighborIA, "err", err)
 		return
 	}
 	slog.Info("Punched a link again", "neighbor", l.NeighborIA, "interface", l.IfID,
-		"local", fresh.Local, "remote", fresh.Remote)
-	z.confirmLanded(ctx, &fresh)
+		"local", landed.Local, "remote", landed.Remote)
+	z.confirmLanded(ctx, landed)
+}
+
+// asPunched is the link in what a re-punch depends on: its state and its two
+// addresses, where its openings went and whether the link still stands to
+// carry them. Everything else may change while the punch is in flight — a
+// drain turns the mode — and the punch's side lands beside that change.
+func asPunched(l *links.Link) links.Link {
+	return links.Link{Local: l.Local, Remote: l.Remote, State: l.State}
 }
 
 // claimFallback returns the address a wildcard reply's record falls back

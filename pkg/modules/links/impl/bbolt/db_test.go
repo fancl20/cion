@@ -60,15 +60,17 @@ func TestAllocateHoldsRetired(t *testing.T) {
 		}
 	}
 	now := time.Now()
-	recent.State = links.StateRetired
-	recent.Retired = now
-	old.State = links.StateRetired
-	old.Retired = now.Add(-links.IfIDHoldback - time.Minute)
-	for _, l := range []*links.Link{recent, old} {
-		if err := db.Update(ctx, l); err != nil {
+	retire := func(l *links.Link, at time.Time) {
+		t.Helper()
+		retired := *l
+		retired.State = links.StateRetired
+		retired.Retired = at
+		if err := db.CompareAndSwap(ctx, l, &retired); err != nil {
 			t.Fatal(err)
 		}
 	}
+	retire(recent, now)
+	retire(old, now.Add(-links.IfIDHoldback-time.Minute))
 
 	// Rewind the persisted counter onto the oldest held ID so every
 	// allocation walks past all three.

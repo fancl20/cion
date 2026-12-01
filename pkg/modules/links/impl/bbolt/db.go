@@ -162,22 +162,10 @@ func (b *bboltDB) Insert(ctx context.Context, l *links.Link) error {
 	})
 }
 
-// Update replaces the stored entry with the same interface ID, stamping
-// Updated; refused when links.Check refuses the replacement.
-func (b *bboltDB) Update(ctx context.Context, l *links.Link) error {
-	return b.db.Update(func(tx *bbolt.Tx) error {
-		linksB := tx.Bucket([]byte(linksBucket))
-		if linksB.Get(beUint16(l.IfID)) == nil {
-			return fmt.Errorf("no stored link with interface ID %d", l.IfID)
-		}
-		return replace(linksB, l)
-	})
-}
-
-// UpdateIf replaces the stored entry with l only while that entry is still
-// read, stamping Updated; refused with ErrChanged once another writer changed
-// it since, and refused as Update is otherwise.
-func (b *bboltDB) UpdateIf(ctx context.Context, read, l *links.Link) error {
+// CompareAndSwap replaces the stored entry with l only while that entry is
+// still read, stamping Updated; refused with ErrChanged once another writer
+// changed it since, and refused as an insert is otherwise.
+func (b *bboltDB) CompareAndSwap(ctx context.Context, read, l *links.Link) error {
 	if l.IfID != read.IfID {
 		return fmt.Errorf("the replacement names interface ID %d, the read entry %d",
 			l.IfID, read.IfID)

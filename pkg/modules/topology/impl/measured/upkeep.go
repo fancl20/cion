@@ -2,6 +2,7 @@ package measured
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -160,13 +161,14 @@ func (u *upkeep) follow(ctx context.Context, entries []*links.Link, now time.Tim
 			if !u.links.Up(l.IfID) {
 				continue
 			}
-			l.Remote = observed
-			if err := u.z.env.Store.Update(ctx, l); err != nil {
-				slog.Error("Following a candidate's flow", "neighbor", l.NeighborIA, "err", err)
+			if _, err := u.z.table().follow(ctx, l.IfID, observed); err != nil {
+				if !errors.Is(err, links.ErrChanged) {
+					slog.Error("Following a candidate's flow", "neighbor", l.NeighborIA, "err", err)
+				}
 				continue
 			}
 			slog.Info("A candidate followed its link's flow", "neighbor", l.NeighborIA,
-				"remote", l.Remote, "interface", l.IfID)
+				"remote", observed, "interface", l.IfID)
 		}
 	}
 	u.mismatched = mismatched

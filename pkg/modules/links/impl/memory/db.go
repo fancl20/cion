@@ -69,18 +69,10 @@ func (d *DB) Insert(ctx context.Context, l *links.Link) error {
 	return nil
 }
 
-// Update replaces the stored entry with the same interface ID, refused when
-// links.Check refuses the replacement.
-func (d *DB) Update(ctx context.Context, l *links.Link) error {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-	return d.replace(l)
-}
-
-// UpdateIf replaces the stored entry with l only while that entry is still
-// read, refused with ErrChanged once another writer changed it since, and
-// refused as Update is otherwise.
-func (d *DB) UpdateIf(ctx context.Context, read, l *links.Link) error {
+// CompareAndSwap replaces the stored entry with l only while that entry is
+// still read, refused with ErrChanged once another writer changed it since,
+// and refused as an insert is otherwise.
+func (d *DB) CompareAndSwap(ctx context.Context, read, l *links.Link) error {
 	if l.IfID != read.IfID {
 		return fmt.Errorf("the replacement names interface ID %d, the read entry %d",
 			l.IfID, read.IfID)

@@ -384,6 +384,8 @@ type changedStore struct {
 	*memory.DB
 	afterNeighbor, afterRemote func(context.Context) error
 	neighbor, remote           atomic.Bool
+	afterAll                   func(context.Context) error
+	all                        atomic.Bool
 }
 
 // ByNeighbor answers the lookup and, armed, runs the other writer's change
@@ -404,6 +406,16 @@ func (s *changedStore) ByRemote(ctx context.Context, remote netip.AddrPort) (*li
 		err = s.afterRemote(ctx)
 	}
 	return entry, err
+}
+
+// All answers the listing and, armed, runs the other writer's change once the
+// copies left the table.
+func (s *changedStore) All(ctx context.Context) ([]*links.Link, error) {
+	entries, err := s.DB.All(ctx)
+	if err == nil && s.all.CompareAndSwap(true, false) {
+		err = s.afterAll(ctx)
+	}
+	return entries, err
 }
 
 // TestRendezvousSparesAnEntryConfirmedUnderIt checks a claim's move onto an
@@ -431,7 +443,7 @@ func TestRendezvousSparesAnEntryConfirmedUnderIt(t *testing.T) {
 		confirmed := *candidate
 		confirmed.State = links.StateEstablished
 		confirmed.RemoteIfID = 9
-		return store.Update(ctx, &confirmed)
+		return store.CompareAndSwap(ctx, candidate, &confirmed)
 	}
 	store.neighbor.Store(true)
 	claimAt := netip.MustParseAddrPort("127.0.0.1:31011")
@@ -482,7 +494,7 @@ func TestRendezvousNamesNoRetiredCandidate(t *testing.T) {
 		retired := *unnamed
 		retired.State = links.StateRetired
 		retired.Retired = time.Now()
-		return store.Update(ctx, &retired)
+		return store.CompareAndSwap(ctx, unnamed, &retired)
 	}
 	store.remote.Store(true)
 	raw, err := f.handle(ctx, marshaled(t, RendezvousRequest{IA: joiner, LinkAddr: unnamed.Remote}),
@@ -549,7 +561,7 @@ func TestRendezvousSparesACandidateNamedUnderIt(t *testing.T) {
 	store.afterRemote = func(ctx context.Context) error {
 		claimed := *unnamed
 		claimed.NeighborIA = other
-		return store.Update(ctx, &claimed)
+		return store.CompareAndSwap(ctx, unnamed, &claimed)
 	}
 	store.remote.Store(true)
 	_, err := f.handle(ctx, marshaled(t, RendezvousRequest{IA: joiner, LinkAddr: unnamed.Remote}),

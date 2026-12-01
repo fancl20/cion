@@ -1967,14 +1967,17 @@ func (s *selection) streak(ia addr.IA) *peerStreak {
 
 // retire withdraws a link: its entry goes to retired, the interface ID held
 // back until no unexpired segment can reference it, and the retirement is
-// recorded beside its verdict.
+// recorded beside its verdict. The entry lands as the table holds it, for the
+// pass may have read it a while ago, and the entry handed back stands as the
+// table holds it after: a pass retires through the snapshot it read, whose
+// later steps then find the link retired and weigh it no further.
 func (s *selection) retire(ctx context.Context, l *links.Link, v verdict) bool {
-	l.State = links.StateRetired
-	l.Retired = time.Now()
-	if err := s.cfg.Store.Update(ctx, l); err != nil {
+	landed, err := s.table().retire(ctx, l.IfID)
+	if err != nil {
 		slog.Error("Retiring a link", "neighbor", l.NeighborIA, "err", err)
 		return false
 	}
+	*l = *landed
 	// The holds start over: a retired peer re-earns promotion from scratch,
 	// and its demotion evidence is spent.
 	delete(s.streaks, l.NeighborIA)
@@ -2028,7 +2031,9 @@ func (s *selection) establishLink(ctx context.Context, e target, why string, mod
 // entry naming one ISD-AS at another's address. The reply's link address
 // records under the claim rule, its port on the reply's observed source
 // host when the answer names none; the entry stays the candidate the
-// confirm waits on.
+// confirm waits on. A link the table holds established meanwhile, by an
+// exchange the channel authenticated, keeps its side: the establishment
+// yields to it.
 func (s *selection) establishByRendezvous(
 	ctx context.Context, e target, entry *links.Link,
 ) bool {
@@ -2043,12 +2048,21 @@ func (s *selection) establishByRendezvous(
 			"neighbor", e.IA, "answered", reply.IA)
 		return false
 	}
-	entry.Remote = recordedLinkAddr(reply.LinkAddr, observed)
-	entry.RemoteIfID = reply.IfID
-	if err := s.cfg.Store.Update(ctx, entry); err != nil {
+	landed, err := s.table().rendezvous(ctx, entry.IfID, reply.IA,
+		recordedLinkAddr(reply.LinkAddr, observed), reply.IfID)
+	if errors.Is(err, links.ErrChanged) {
+		// The link stood established while the dial was in flight, by an
+		// exchange the channel authenticated: the side that exchange recorded
+		// stands, and this establishment yields to it.
+		slog.Debug("The rendezvous establishment found its link established",
+			"neighbor", e.IA, "interface", entry.IfID)
+		return false
+	}
+	if err != nil {
 		slog.Error("Recording the rendezvous establishment", "neighbor", e.IA, "err", err)
 		return false
 	}
+	*entry = *landed
 	return true
 }
 
@@ -2062,12 +2076,12 @@ func (s *selection) establishByPunch(ctx context.Context, e target, entry *links
 		s.establishFailed(e.IA, "The punch establishment failed", err)
 		return false
 	}
-	entry.Remote = theirs
-	entry.RemoteIfID = ifID
-	if err := s.cfg.Store.Update(ctx, entry); err != nil {
+	landed, err := s.table().seed(ctx, entry.IfID, theirs, ifID)
+	if err != nil {
 		slog.Error("Recording the punch establishment", "neighbor", e.IA, "err", err)
 		return false
 	}
+	*entry = *landed
 	return true
 }
 
@@ -2151,15 +2165,17 @@ func (s *selection) landConfirm(
 		slog.Error("The link reply carries a malformed address", "err", err)
 		return false
 	}
-	entry.Remote = observedOr(s.cfg.Links.Latest(), entry.IfID,
-		recordedLinkAddr(remote, netip.AddrPortFrom(published, remote.Port())))
-	entry.RemoteIfID = uint16(reply.IfId)
-	entry.State = links.StateEstablished
-	entry.Mode = links.Mode(reply.Mode)
-	if err := s.cfg.Store.Update(ctx, entry); err != nil {
+	landed, err := s.table().establish(ctx, entry.IfID, peerSide{
+		remote: observedOr(s.cfg.Links.Latest(), entry.IfID,
+			recordedLinkAddr(remote, netip.AddrPortFrom(published, remote.Port()))),
+		remoteIfID: uint16(reply.IfId),
+		mode:       links.Mode(reply.Mode),
+	})
+	if err != nil {
 		slog.Error("Establishing a link", "neighbor", ia, "err", err)
 		return false
 	}
+	*entry = *landed
 	slog.Info("Link established", "neighbor", ia, "why", why,
 		"interface", entry.IfID, "local", entry.Local, "remote", entry.Remote, "mode", entry.Mode)
 	return true
@@ -2210,7 +2226,7 @@ func (s *selection) recordEntry(ctx context.Context, e target) (*links.Link, err
 		Rendezvous: e.RendezvousAddr,
 		State:      links.StateCandidate,
 	}
-	if err := s.cfg.Store.Insert(ctx, entry); err != nil {
+	if err := s.table().insert(ctx, entry); err != nil {
 		return nil, err
 	}
 	return entry, nil

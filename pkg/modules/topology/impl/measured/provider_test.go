@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/netip"
@@ -496,10 +497,14 @@ func TestStrandedRevivalConfirms(t *testing.T) {
 		cfg.IA = rendezvousIA
 	})
 	retired := retiredLink(rendezvousIA, f.addr, 29021)
+	retired.Retired = time.Now().Add(-time.Minute)
 	z, store := strandedDialer(t, zeroconfDraw, retired)
 	revived := z.dialJoins(context.Background())
 	if len(revived) != 1 || revived[0].IfID != retired.IfID {
 		t.Fatalf("the pass revived %v, want the retired entry", revived)
+	}
+	if !revived[0].Retired.IsZero() {
+		t.Errorf("the revived link is retired at %v, want its retirement ended", revived[0].Retired)
 	}
 	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: "127.0.0.1:4242", IfId: 9}}
 	z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{revived[0]: fake})
@@ -511,6 +516,45 @@ func TestStrandedRevivalConfirms(t *testing.T) {
 	}
 	if got := fake.requests.Load(); got != 1 {
 		t.Errorf("the revival sent %d link requests, want one", got)
+	}
+}
+
+// TestStrandedRevivalDropsAMovedLink checks a stranded revival whose entry
+// another loop brought back between the dial's read and its landing: a
+// revival lands only on the retired entry as it was read, so the entry keeps
+// that loop's change and the pass lands nothing.
+func TestStrandedRevivalDropsAMovedLink(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	retired := retiredLink(rendezvousIA, f.addr, 29022)
+	store := &changedStore{DB: memory.New()}
+	z, err := New(Config{ControlHost: netip.MustParseAddr("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.Wire(topology.Environment{IA: zeroconfDraw, Store: store, Bus: bus.New()})
+	z.stranded.Store(true)
+	if err := store.Insert(context.Background(), retired); err != nil {
+		t.Fatal(err)
+	}
+	// Another loop brings the link back as the dial reads the table.
+	store.afterAll = func(ctx context.Context) error {
+		back := *retired
+		back.State = links.StateEstablished
+		return store.CompareAndSwap(ctx, retired, &back)
+	}
+	store.all.Store(true)
+	if landed := z.dialJoins(context.Background()); len(landed) != 0 {
+		t.Errorf("the pass landed %v, want nothing: the revival lost its entry", landed)
+	}
+	if !acceptorMinted(t, f, retired.Local) {
+		t.Fatal("the acceptor holds no entry of the dial; a dial never answered lands nothing all the same")
+	}
+	if entry := entryByIfID(t, store, retired.IfID); entry.State != links.StateEstablished ||
+		entry.Local != retired.Local || entry.Remote != retired.Remote || entry.Mode != retired.Mode {
+		t.Errorf("the retired entry after the dropped revival = %+v, want the other loop's link back "+
+			"on the retired entry's own side %+v", entry, retired)
 	}
 }
 
@@ -664,7 +708,9 @@ func statesOf(t *testing.T, store *memory.DB, ia addr.IA) []links.State {
 // passive entries at their bound revive nothing, for a revived entry is
 // passive, an answer naming a neighbor the table holds live revives
 // nothing, and of two retired entries of one neighbor only the first
-// revives, the second reading the first's revival.
+// revives, the second reading the first's revival. What the pass itself
+// landed stands in the table the later revivals read: a slot a redundant
+// seed's retirement freed earlier in the pass is a later revival's to take.
 func TestStrandedRedialRespectsTable(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = rendezvousIA
@@ -716,6 +762,32 @@ func TestStrandedRedialRespectsTable(t *testing.T) {
 			t.Errorf("the neighbor's entries = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("a slot the pass's own retirement freed", func(t *testing.T) {
+		second := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+			cfg.IA = other
+		})
+		// The table stands at the passive bound, a redundant seed among the
+		// passive entries: its retirement earlier in the pass frees the slot.
+		entries := []*links.Link{
+			liveLink(rendezvousIA, 29011),
+			{Local: netip.MustParseAddrPort("127.0.0.1:29021"), Rendezvous: f.addr, State: links.StateCandidate},
+		}
+		for i := range PassiveBound - 2 {
+			entries = append(entries,
+				liveLink(addr.MustIAFrom(20, 0xfd0000000090+addr.AS(i)), uint16(40300+2*i)))
+		}
+		entries = append(entries, retiredLink(other, second.addr, 29006))
+		z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd000000007a), entries...)
+		z.dialJoins(context.Background())
+		if got := statesOf(t, store, rendezvousIA); !slices.Equal(got,
+			[]links.State{links.StateEstablished, links.StateRetired}) {
+			t.Errorf("the answering neighbor's entries = %v, want its live one and the retired seed", got)
+		}
+		if got := statesOf(t, store, other); !slices.Equal(got, []links.State{links.StateCandidate}) {
+			t.Errorf("the retired entry behind the redundant seed = %v, want it revived on the freed slot", got)
+		}
+	})
 }
 
 // TestStrandedRedialAcceptorMinted checks the revival of an entry the
@@ -755,22 +827,85 @@ func TestStrandedRedialAcceptorMinted(t *testing.T) {
 // TestJoinDialRetiresRedundantEntry checks a live entry whose rendezvous
 // answers for a neighbor the table holds live — a second seed of one node:
 // the store refuses to name it after that neighbor, and it retires rather
-// than dial on.
+// than dial on, named for the neighbor all the same: a named retired entry is
+// not revivable beside a live entry of its neighbor, where an unnamed one is
+// dialed again.
 func TestJoinDialRetiresRedundantEntry(t *testing.T) {
 	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
 		cfg.IA = rendezvousIA
 	})
+	seed := &links.Link{
+		Local:      netip.MustParseAddrPort("127.0.0.1:29021"),
+		Rendezvous: f.addr,
+		State:      links.StateCandidate,
+	}
 	z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000075),
-		liveLink(rendezvousIA, 29011), &links.Link{
-			Local:      netip.MustParseAddrPort("127.0.0.1:29021"),
-			Rendezvous: f.addr,
-			State:      links.StateCandidate,
-		})
+		liveLink(rendezvousIA, 29011), seed)
 	z.dialJoins(context.Background())
-	want := []links.State{links.StateEstablished, links.StateRetired}
-	if got := statesOf(t, store, rendezvousIA); !slices.Equal(got, want) {
-		t.Errorf("the neighbor's entries = %v, want the live one and the retired seed %v",
-			got, want)
+	if got := statesOf(t, store, rendezvousIA); !slices.Equal(got,
+		[]links.State{links.StateEstablished, links.StateRetired}) {
+		t.Errorf("the neighbor's entries = %v, want the live one and the retired seed", got)
+	}
+	entries, err := store.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revivable(entries, entryByIfID(t, store, seed.IfID)) {
+		t.Error("the redundant seed is revivable beside its neighbor's live entry")
+	}
+}
+
+// TestJoinDialSparesAnEstablishedSeed checks a dial's reply arriving at a seed
+// the table holds established meanwhile: a reply no one authenticates re-aims
+// no established link, so it lands nothing, the seed keeps the side it was
+// established with, and the pass lands nothing.
+func TestJoinDialSparesAnEstablishedSeed(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	seed := &links.Link{
+		Local:      netip.MustParseAddrPort("127.0.0.1:29026"),
+		Rendezvous: f.addr,
+		State:      links.StateCandidate,
+	}
+	store := &changedStore{DB: memory.New()}
+	z, err := New(Config{ControlHost: netip.MustParseAddr("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.Wire(topology.Environment{IA: zeroconfDraw, Store: store, Bus: bus.New()})
+	if err := store.Insert(context.Background(), seed); err != nil {
+		t.Fatal(err)
+	}
+	// An exchange the node authenticated establishes the seed as the dial
+	// reads the table.
+	confirmed := netip.MustParseAddrPort("127.0.0.1:27001")
+	store.afterAll = func(ctx context.Context) error {
+		entries, err := store.All(ctx)
+		if err != nil {
+			return err
+		}
+		for _, l := range entries {
+			if l.IfID == seed.IfID {
+				established := *l
+				established.NeighborIA, established.Remote, established.RemoteIfID = rendezvousIA, confirmed, 6
+				established.State = links.StateEstablished
+				return store.CompareAndSwap(ctx, l, &established)
+			}
+		}
+		return fmt.Errorf("no entry on interface %d", seed.IfID)
+	}
+	store.all.Store(true)
+	if landed := z.dialJoins(context.Background()); len(landed) != 0 {
+		t.Errorf("the pass landed %v, want nothing: the seed is established", landed)
+	}
+	if !acceptorMinted(t, f, seed.Local) {
+		t.Fatal("the acceptor holds no entry of the dial; a dial never answered lands nothing all the same")
+	}
+	if entry := entryByIfID(t, store, seed.IfID); entry.State != links.StateEstablished ||
+		entry.Remote != confirmed || entry.RemoteIfID != 6 {
+		t.Errorf("the seed after its dial = %+v, want the side it was established with: %v on interface 6",
+			entry, confirmed)
 	}
 }
 
@@ -842,6 +977,37 @@ func TestStrandedRedialFreshAddress(t *testing.T) {
 	})
 }
 
+// TestStrandedRevivalsSeeEachOther checks two retired entries sharing a local
+// address — a later allocation drew the first one's port before it retired
+// too — in one stranded pass: the first revives on the address, and the
+// second, finding it held by a revival of its own pass, revives on a fresh
+// one. A pass's checks read its snapshot as the pass's earlier landings left
+// the table.
+func TestStrandedRevivalsSeeEachOther(t *testing.T) {
+	first := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	otherIA := addr.MustIAFrom(20, 0xfd0000000081)
+	second := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = otherIA
+	})
+	earlier := retiredLink(rendezvousIA, first.addr, 29006)
+	later := retiredLink(otherIA, second.addr, 29007)
+	later.Local = earlier.Local
+	z, store := strandedDialer(t, addr.MustIAFrom(20, 0xfd0000000079), earlier, later)
+	if revived := z.dialJoins(context.Background()); len(revived) != 2 {
+		t.Fatalf("the pass revived %d entries, want both", len(revived))
+	}
+	if got := entryByIfID(t, store, earlier.IfID); got.State != links.StateCandidate || got.Local != earlier.Local {
+		t.Errorf("the first retired entry = %+v, want a candidate on its own address %v", got, earlier.Local)
+	}
+	if got := entryByIfID(t, store, later.IfID); got.State != links.StateCandidate ||
+		!got.Local.IsValid() || got.Local == earlier.Local {
+		t.Errorf("the second retired entry = %+v, want a candidate on a fresh address, the first "+
+			"revival holding %v", got, earlier.Local)
+	}
+}
+
 // fakeSeen is where the fake link service's acceptor sees its requesters.
 const fakeSeen = "203.0.113.200:29000"
 
@@ -860,15 +1026,21 @@ type fakeLinkServiceClient struct {
 	// answers, where nonzero, is the mode every reply names, whatever is
 	// asked.
 	answers nodev1.LinkMode
+	// meanwhile, where set, runs as a request arrives, before it answers:
+	// another writer's change landing while the request is in flight.
+	meanwhile func(context.Context)
 }
 
 func (c *fakeLinkServiceClient) Request(
-	_ context.Context, req *nodev1.LinkRequest,
+	ctx context.Context, req *nodev1.LinkRequest,
 ) (*nodev1.LinkReply, error) {
 	c.requests.Add(1)
 	c.last.Store(req)
 	if c.err != nil {
 		return nil, c.err
+	}
+	if c.meanwhile != nil {
+		c.meanwhile(ctx)
 	}
 	mode := req.Mode
 	if c.refuses && mode == nodev1.LinkMode_LINK_MODE_ACTIVE {
@@ -1156,6 +1328,24 @@ func TestHeldEchoesReuseAnOutcome(t *testing.T) {
 	})
 }
 
+// acceptorMinted reports whether the rendezvous fixture's acceptor holds the
+// entry a dial from the local address minted: the dial reached it and was
+// answered, which a test expecting the dial's reply to land nothing needs to
+// know, for a dial never answered lands nothing all the same.
+func acceptorMinted(t *testing.T, f *rendezvousFixture, local netip.AddrPort) bool {
+	t.Helper()
+	entries, err := f.store.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range entries {
+		if l.Remote == local {
+			return true
+		}
+	}
+	return false
+}
+
 // entryByIfID returns the store's entry on the interface.
 func entryByIfID(t *testing.T, store links.DB, ifID uint16) *links.Link {
 	t.Helper()
@@ -1407,6 +1597,53 @@ func TestFollowKeepsTheLocatorOnTheFlow(t *testing.T) {
 	})
 }
 
+// TestFollowLeavesALinkEstablishedUnderIt checks a candidate the upkeep read
+// before an exchange the node authenticated established it: the flow's
+// observation aims a candidate alone, so it lands nothing, and the link keeps
+// the side it was established with.
+func TestFollowLeavesALinkEstablishedUnderIt(t *testing.T) {
+	store := &changedStore{DB: memory.New()}
+	b := bus.New()
+	z := &Provider{}
+	z.Wire(topology.Environment{Store: store, Bus: b})
+	candidate := &links.Link{
+		NeighborIA: linkIA,
+		Local:      netip.MustParseAddrPort("127.0.0.1:29001"),
+		Remote:     netip.MustParseAddrPort("127.0.0.1:29002"),
+		State:      links.StateCandidate,
+	}
+	if err := store.Insert(context.Background(), candidate); err != nil {
+		t.Fatal(err)
+	}
+	flow := netip.MustParseAddrPort("127.0.0.1:27001")
+	b.Links().Publish(bus.NewLinkState(bus.Link{Entry: *candidate, Observed: flow}))
+	// The peer's request, over a channel the node authenticated, establishes
+	// the link as the upkeep reads the table.
+	confirmed := netip.MustParseAddrPort("127.0.0.1:27002")
+	store.afterAll = func(ctx context.Context) error {
+		current, err := store.ByNeighbor(ctx, linkIA)
+		if err != nil || current == nil {
+			return fmt.Errorf("the candidate under the follow = %+v (%v)", current, err)
+		}
+		established := *current
+		established.Remote, established.RemoteIfID, established.State = confirmed, 9, links.StateEstablished
+		return store.CompareAndSwap(ctx, current, &established)
+	}
+	store.all.Store(true)
+	ctx := context.Background()
+	entries, err := store.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &upkeep{z: z, links: z.linkState.Latest()}
+	u.follow(ctx, entries, time.Now())
+	if entry := entryByIfID(t, store, candidate.IfID); entry.State != links.StateEstablished ||
+		entry.Remote != confirmed || entry.RemoteIfID != 9 {
+		t.Errorf("the link after the follow = %+v, want the side it was established with: %v on interface 9",
+			entry, confirmed)
+	}
+}
+
 // TestRepunchDue checks which punched links the upkeep punches again, and
 // when it wakes for the next: an established link the punched set holds,
 // down for UpkeepGrace, again on the backoff from RepunchRetry — each wait
@@ -1526,6 +1763,222 @@ func TestRepunchMovesTheLink(t *testing.T) {
 	}
 	if got := fake.requests.Load(); got != 1 {
 		t.Errorf("the re-punch sent %d link requests, want one", got)
+	}
+}
+
+// TestRepunchDropsAMovedLink checks a re-punch whose entry another loop moved
+// while the punch was in flight: the entry keeps that loop's move on its
+// standing address, the punch's openings lapse, and no link request follows.
+func TestRepunchDropsAMovedLink(t *testing.T) {
+	standing := liveLink(linkIA, 29052)
+	z, store := wiredProvider(t, rendezvousIA, standing)
+	theirs := netip.MustParseAddrPort("127.0.0.1:26001")
+	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: theirs.String(), IfId: 8}}
+	z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{standing: fake})
+
+	elsewhere := netip.MustParseAddrPort("127.0.0.1:26002")
+	punch := &stubPuncher{reflexive: theirs, ifID: 8}
+	punch.meanwhile = func(ctx context.Context) {
+		current, err := store.ByNeighbor(ctx, linkIA)
+		if err != nil || current == nil {
+			t.Errorf("the standing entry as the punch asked = %+v (%v)", current, err)
+			return
+		}
+		moved := *current
+		moved.Remote = elsewhere
+		if err := store.CompareAndSwap(ctx, current, &moved); err != nil {
+			t.Errorf("the other loop's move: %v", err)
+		}
+	}
+	z.repunch(context.Background(), punch, standing, bus.DirectoryID{5})
+	if entry := entryByIfID(t, store, standing.IfID); entry.Local != standing.Local ||
+		entry.Remote != elsewhere || entry.RemoteIfID != 0 {
+		t.Errorf("the re-punched entry = %+v, want the other loop's move alone, on the standing "+
+			"address %v", entry, standing.Local)
+	}
+	if got := fake.requests.Load(); got != 0 {
+		t.Errorf("the dropped re-punch sent %d link requests, want none", got)
+	}
+}
+
+// TestRepunchDropsARetiredLink checks a re-punch whose link another loop
+// retired while the punch was in flight: the link stays retired on the side it
+// was read on, the punch's openings lapse, and no link request follows.
+func TestRepunchDropsARetiredLink(t *testing.T) {
+	standing := liveLink(linkIA, 29054)
+	z, store := wiredProvider(t, rendezvousIA, standing)
+	theirs := netip.MustParseAddrPort("127.0.0.1:26001")
+	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: theirs.String(), IfId: 8}}
+	z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{standing: fake})
+
+	punch := &stubPuncher{reflexive: theirs, ifID: 8}
+	punch.meanwhile = func(ctx context.Context) {
+		if _, err := (linkTable{store}).retire(ctx, standing.IfID); err != nil {
+			t.Errorf("the retirement under the punch: %v", err)
+		}
+	}
+	z.repunch(context.Background(), punch, standing, bus.DirectoryID{5})
+	if entry := entryByIfID(t, store, standing.IfID); entry.State != links.StateRetired ||
+		entry.Local != standing.Local || entry.Remote != standing.Remote || entry.RemoteIfID != 0 {
+		t.Errorf("the re-punched entry = %+v, want the retirement alone, on the side it was read on: "+
+			"%v at %v", entry, standing.Local, standing.Remote)
+	}
+	if got := fake.requests.Load(); got != 0 {
+		t.Errorf("the dropped re-punch sent %d link requests, want none", got)
+	}
+}
+
+// TestRepunchKeepsAModeTurnedUnderIt checks a re-punch whose link a drain turned
+// passive while the punch was in flight: the punch depended on the link's state
+// and its two addresses alone, so its side lands beside the drain, the mode
+// standing.
+func TestRepunchKeepsAModeTurnedUnderIt(t *testing.T) {
+	standing := liveLink(linkIA, 29053)
+	standing.Mode = links.ModeActive
+	z, store := wiredProvider(t, rendezvousIA, standing)
+	theirs := netip.MustParseAddrPort("127.0.0.1:26001")
+	fake := &fakeLinkServiceClient{reply: &nodev1.LinkReply{LocalAddr: theirs.String(), IfId: 8}}
+	z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{standing: fake})
+
+	punch := &stubPuncher{reflexive: theirs, ifID: 8}
+	punch.meanwhile = func(ctx context.Context) {
+		if _, err := (linkTable{store}).hold(ctx, standing.IfID, links.ModePassive); err != nil {
+			t.Errorf("the drain under the punch: %v", err)
+		}
+	}
+	z.repunch(context.Background(), punch, standing, bus.DirectoryID{5})
+	if entry := entryByIfID(t, store, standing.IfID); entry.Local == standing.Local ||
+		entry.Remote != theirs || entry.RemoteIfID != 8 || entry.Mode != links.ModePassive {
+		t.Errorf("the re-punched link = %+v, want the punch's side on a fresh address beside the "+
+			"drain's passive mode", entry)
+	}
+	if got := fake.requests.Load(); got != 1 {
+		t.Errorf("the re-punch sent %d link requests, want one", got)
+	}
+}
+
+// TestJoinDialLeavesARetiredSeed checks a dial's reply landing on a seed the
+// candidate window retired while the dial was in flight: the reply's facts land
+// on the seed, which stays retired, and the pass lands nothing.
+func TestJoinDialLeavesARetiredSeed(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	seed := &links.Link{
+		Local:      netip.MustParseAddrPort("127.0.0.1:29024"),
+		Rendezvous: f.addr,
+		State:      links.StateCandidate,
+	}
+	store := &changedStore{DB: memory.New()}
+	z, err := New(Config{ControlHost: netip.MustParseAddr("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.Wire(topology.Environment{IA: zeroconfDraw, Store: store, Bus: bus.New()})
+	if err := store.Insert(context.Background(), seed); err != nil {
+		t.Fatal(err)
+	}
+	// The candidate window retires the seed as the dial reads the table.
+	store.afterAll = func(ctx context.Context) error {
+		_, err := (linkTable{store}).retire(ctx, seed.IfID)
+		return err
+	}
+	store.all.Store(true)
+	if landed := z.dialJoins(context.Background()); len(landed) != 0 {
+		t.Errorf("the pass landed %v, want nothing: the seed is retired", landed)
+	}
+	if entry := entryByIfID(t, store, seed.IfID); entry.State != links.StateRetired ||
+		!entry.NeighborIA.Equal(rendezvousIA) || !entry.Remote.IsValid() {
+		t.Errorf("the seed after its dial = %+v, want the reply's facts on a retired seed",
+			entry)
+	}
+}
+
+// TestConfirmLandsOnTheHeldLink checks the landing of a link request's reply
+// on the link as the table holds it, another writer having changed the link
+// while the request was in flight: the reply's side lands, a link retired
+// under the request stands established again — whether the reply moved its
+// side or named the side the request left with — and the other writer's
+// change stands wherever the reply decides nothing.
+func TestConfirmLandsOnTheHeldLink(t *testing.T) {
+	theirs := netip.MustParseAddrPort("127.0.0.1:26001")
+	fresh := netip.MustParseAddrPort("127.0.0.1:29089")
+	// retired lands another loop's retirement of the link under the request.
+	retired := func(ctx context.Context, store links.DB, l *links.Link) {
+		if _, err := (linkTable{store}).retire(ctx, l.IfID); err != nil {
+			t.Errorf("the retirement under the request: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// held is the link as the table holds it before the request; nil
+		// holds the fixture's link, whose side the reply moves.
+		held *links.Link
+		// answers is the mode the reply names.
+		answers   nodev1.LinkMode
+		meanwhile func(ctx context.Context, store links.DB, l *links.Link)
+		kept      func(*links.Link) bool
+	}{
+		{
+			name:      "retired under a reply moving its side",
+			answers:   nodev1.LinkMode_LINK_MODE_ACTIVE,
+			meanwhile: retired,
+			kept:      func(*links.Link) bool { return true },
+		},
+		{
+			name: "retired under a reply naming its side as read",
+			held: &links.Link{
+				NeighborIA: linkIA,
+				Local:      netip.MustParseAddrPort("127.0.0.1:29081"),
+				Remote:     theirs,
+				RemoteIfID: 9,
+				State:      links.StateEstablished,
+				Mode:       links.ModeActive,
+			},
+			meanwhile: retired,
+			kept:      func(entry *links.Link) bool { return entry.Retired.IsZero() },
+		},
+		{
+			name:    "moved while the request was in flight",
+			answers: nodev1.LinkMode_LINK_MODE_ACTIVE,
+			meanwhile: func(ctx context.Context, store links.DB, l *links.Link) {
+				current, err := store.ByNeighbor(ctx, linkIA)
+				if err != nil || current == nil {
+					t.Errorf("the held link under the request = %+v (%v)", current, err)
+					return
+				}
+				moved := *current
+				moved.Local = fresh
+				if err := store.CompareAndSwap(ctx, current, &moved); err != nil {
+					t.Errorf("the move under the request: %v", err)
+				}
+			},
+			kept: func(entry *links.Link) bool { return entry.Local == fresh },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held := tc.held
+			if held == nil {
+				held = liveLink(linkIA, 29081)
+			}
+			z, store := wiredProvider(t, rendezvousIA, held)
+			fake := &fakeLinkServiceClient{
+				reply:   &nodev1.LinkReply{LocalAddr: theirs.String(), IfId: 9},
+				answers: tc.answers,
+			}
+			fake.meanwhile = func(ctx context.Context) { tc.meanwhile(ctx, store, held) }
+			z.linker = linkClientOf(map[*links.Link]*fakeLinkServiceClient{held: fake})
+
+			if !z.confirmEntry(context.Background(), held) {
+				t.Fatal("the confirm did not land")
+			}
+			entry := entryByIfID(t, store, held.IfID)
+			if entry.State != links.StateEstablished || entry.Remote != theirs ||
+				entry.RemoteIfID != 9 || !entry.Active() || !tc.kept(entry) {
+				t.Errorf("the confirmed link = %+v, want the reply's side — established and active at "+
+					"%v on interface 9 — beside the other writer's change", entry, theirs)
+			}
+		})
 	}
 }
 

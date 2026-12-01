@@ -329,16 +329,19 @@ func (s *LinkService) Punch(ctx context.Context, req *nodev1.PunchRequest) (*nod
 	}
 	sendOpens(ctx, conn, call.theirs, call.nonce)
 	_ = conn.Close()
-	entry.Remote = call.theirs
-	s.mtx.Lock()
-	err = s.Store.Update(ctx, entry)
-	s.mtx.Unlock()
+	// The exchange took its time: the side punchEntry chose and the peer's
+	// reflexive address land on the entry as the table holds it now, what
+	// another writer made of the entry since standing.
+	landed, err := s.table().change(ctx, entry.IfID, func(cur *links.Link) error {
+		cur.Local, cur.Remote, cur.RemoteIfID = entry.Local, call.theirs, entry.RemoteIfID
+		return nil
+	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, "recording the entry").WithCause(err)
 	}
-	slog.Info("Punched toward a peer", "neighbor", call.peer, "local", entry.Local,
-		"remote", entry.Remote, "reflexive", mine, "interface", entry.IfID)
-	return &nodev1.PunchReply{ReflexiveAddr: mine.String(), IfId: uint32(entry.IfID)}, nil
+	slog.Info("Punched toward a peer", "neighbor", call.peer, "local", landed.Local,
+		"remote", landed.Remote, "reflexive", mine, "interface", landed.IfID)
+	return &nodev1.PunchReply{ReflexiveAddr: mine.String(), IfId: uint32(landed.IfID)}, nil
 }
 
 // punchEntry returns the caller's entry a link's punch binds: the live one
@@ -386,7 +389,7 @@ func (s *LinkService) punchEntry(ctx context.Context, peer addr.IA, remoteIfID u
 		RemoteIfID: remoteIfID,
 		State:      links.StateCandidate,
 	}
-	if err := s.Store.Insert(ctx, entry); err != nil {
+	if err := s.table().insert(ctx, entry); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, "recording the entry").WithCause(err)
 	}
 	return entry, nil

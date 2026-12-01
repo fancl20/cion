@@ -443,6 +443,9 @@ type stubPuncher struct {
 	rtts      []time.Duration
 	reflexive netip.AddrPort
 	ifID      uint16
+	// meanwhile, where set, runs as a punch is asked, before it answers:
+	// another writer's change landing while the punch is in flight.
+	meanwhile func(context.Context)
 
 	mtx           sync.Mutex
 	probed        []addr.IA
@@ -460,13 +463,16 @@ func (p *stubPuncher) Probe(_ context.Context, peer addr.IA, id bus.DirectoryID)
 }
 
 func (p *stubPuncher) Establish(
-	_ context.Context, peer addr.IA, id bus.DirectoryID, _ *links.Link,
+	ctx context.Context, peer addr.IA, id bus.DirectoryID, _ *links.Link,
 ) (netip.AddrPort, uint16, error) {
 
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
 	p.established = append(p.established, peer)
 	p.establishedIn = append(p.establishedIn, id)
+	if p.meanwhile != nil {
+		p.meanwhile(ctx)
+	}
 	if !p.reflexive.IsValid() {
 		return netip.AddrPort{}, 0, errors.New("no reflexive address")
 	}

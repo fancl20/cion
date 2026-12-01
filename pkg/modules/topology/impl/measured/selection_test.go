@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -161,12 +162,13 @@ func neighborLink(ia addr.IA, state links.State) *links.Link {
 // records no rendezvous address.
 func (f *selFixture) accept(t *testing.T, ia addr.IA) {
 	t.Helper()
-	l, err := f.store.ByNeighbor(context.Background(), ia)
-	if err != nil || l == nil {
+	read, err := f.store.ByNeighbor(context.Background(), ia)
+	if err != nil || read == nil {
 		t.Fatalf("no live entry for %s: %v", ia, err)
 	}
+	l := *read
 	l.Rendezvous = netip.AddrPort{}
-	if err := f.store.Update(context.Background(), l); err != nil {
+	if err := f.store.CompareAndSwap(context.Background(), read, &l); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2154,12 +2156,13 @@ func TestSelectionProbesTheReserveAgain(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.pass(t)
-				l, err := f.store.ByNeighbor(context.Background(), selA)
-				if err != nil || l == nil {
+				read, err := f.store.ByNeighbor(context.Background(), selA)
+				if err != nil || read == nil {
 					t.Fatalf("no live entry for A: %v", err)
 				}
+				l := *read
 				l.State = links.StateRetired
-				if err := f.store.Update(context.Background(), l); err != nil {
+				if err := f.store.CompareAndSwap(context.Background(), read, &l); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -4126,6 +4129,58 @@ func TestSelectionRendezvousGuard(t *testing.T) {
 	}
 	if updated.Remote.IsValid() {
 		t.Errorf("the refused establishment recorded the remote %v", updated.Remote)
+	}
+}
+
+// TestSelectionRendezvousSparesAnEstablishedLink checks a rendezvous
+// establishment whose link an exchange the node authenticated established
+// meanwhile: a reply no one authenticates re-aims no established link, so it
+// lands nothing, the link keeps the side it was established with, and the
+// establishment yields.
+func TestSelectionRendezvousSparesAnEstablishedLink(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	store := &changedStore{DB: memory.New()}
+	s := &selection{cfg: SelectionConfig{
+		Store:    store,
+		LinkHost: netip.MustParseAddr("127.0.0.1"),
+	}}
+	l := &links.Link{
+		NeighborIA: rendezvousIA,
+		Local:      netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 29006),
+		State:      links.StateCandidate,
+	}
+	if err := store.Insert(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	// The peer's request, over a channel the node authenticated, establishes
+	// the link as the establishment reads the table to record its reply.
+	confirmed := netip.MustParseAddrPort("127.0.0.1:27001")
+	store.afterAll = func(ctx context.Context) error {
+		current, err := store.ByNeighbor(ctx, rendezvousIA)
+		if err != nil || current == nil {
+			return fmt.Errorf("the candidate under the establishment = %+v (%v)", current, err)
+		}
+		established := *current
+		established.Remote, established.RemoteIfID, established.State = confirmed, 9, links.StateEstablished
+		return store.CompareAndSwap(ctx, current, &established)
+	}
+	store.all.Store(true)
+	e := targetOf(rendezvousIA, f.addr.String())
+	if s.establishByRendezvous(context.Background(), e, l) {
+		t.Error("the establishment recorded over the link established meanwhile")
+	}
+	if !acceptorMinted(t, f, l.Local) {
+		t.Fatal("the acceptor holds no entry of the dial; a dial never answered lands nothing all the same")
+	}
+	updated, err := store.ByNeighbor(context.Background(), rendezvousIA)
+	if err != nil || updated == nil {
+		t.Fatalf("no entry of the yielded establishment (%v)", err)
+	}
+	if updated.State != links.StateEstablished || updated.Remote != confirmed || updated.RemoteIfID != 9 {
+		t.Errorf("the link after the refused establishment = %+v, want the side it was established with: "+
+			"%v on interface 9", updated, confirmed)
 	}
 }
 

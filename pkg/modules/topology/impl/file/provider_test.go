@@ -291,9 +291,10 @@ func TestFileReconcileActivates(t *testing.T) {
 	if err := f.Seed(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	e := f.entry(t, fileIA)
+	read := f.entry(t, fileIA)
+	e := *read
 	e.Mode = links.ModePassive
-	if err := f.store.Update(context.Background(), e); err != nil {
+	if err := f.store.CompareAndSwap(context.Background(), read, &e); err != nil {
 		t.Fatal(err)
 	}
 	written := f.writes

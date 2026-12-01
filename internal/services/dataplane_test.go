@@ -87,8 +87,9 @@ func TestGenerationSwapKeepsObservations(t *testing.T) {
 		n.setGeneration(next)
 		gen = next
 	}
-	reaimed.Remote = netip.MustParseAddrPort("127.0.0.124:30052")
-	if err := n.linkStore.Update(t.Context(), reaimed); err != nil {
+	moved := *reaimed
+	moved.Remote = netip.MustParseAddrPort("127.0.0.124:30052")
+	if err := n.linkStore.CompareAndSwap(t.Context(), reaimed, &moved); err != nil {
 		t.Fatal(err)
 	}
 	swap(map[*links.Link]netip.AddrPort{kept: seen, reaimed: seen, candidate: seen})
@@ -98,8 +99,9 @@ func TestGenerationSwapKeepsObservations(t *testing.T) {
 		}
 	}
 
-	kept.Local = netip.MustParseAddrPort("127.0.0.124:30053")
-	if err := n.linkStore.Update(t.Context(), kept); err != nil {
+	relocated := *kept
+	relocated.Local = netip.MustParseAddrPort("127.0.0.124:30053")
+	if err := n.linkStore.CompareAndSwap(t.Context(), kept, &relocated); err != nil {
 		t.Fatal(err)
 	}
 	swap(map[*links.Link]netip.AddrPort{kept: seen})
@@ -216,9 +218,10 @@ func TestGenerationSwapCarriesCounters(t *testing.T) {
 	sendInputs(t, peer, retired, 3)
 	awaitInputs(t, n, map[string]int64{keptID: 2, retiredID: 3})
 
-	retired.State = links.StateRetired
-	retired.Retired = time.Now()
-	if err := n.linkStore.Update(t.Context(), retired); err != nil {
+	gone := *retired
+	gone.State = links.StateRetired
+	gone.Retired = time.Now()
+	if err := n.linkStore.CompareAndSwap(t.Context(), retired, &gone); err != nil {
 		t.Fatal(err)
 	}
 	gen.stop()

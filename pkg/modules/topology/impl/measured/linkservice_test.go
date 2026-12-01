@@ -532,9 +532,10 @@ func TestLinkServiceModes(t *testing.T) {
 	if _, err := modeRequest(svc, linkIA3, "127.0.0.1:4244", 3, links.ModeActive); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Errorf("a new peer at both bounds = %v, want refused", err)
 	}
-	retired := linkEntry(t, svc, linkIA2)
+	current := linkEntry(t, svc, linkIA2)
+	retired := *current
 	retired.State = links.StateRetired
-	if err := svc.Store.Update(context.Background(), retired); err != nil {
+	if err := svc.Store.CompareAndSwap(context.Background(), current, &retired); err != nil {
 		t.Fatal(err)
 	}
 	if reply, err := modeRequest(svc, linkIA3, "127.0.0.1:4244", 3, links.ModeActive); err != nil ||
@@ -542,5 +543,64 @@ func TestLinkServiceModes(t *testing.T) {
 
 		t.Errorf("a new peer asking for an active link under the cap answered %v, %v; want it admitted active",
 			reply, err)
+	}
+}
+
+// TestLinkServiceRequestLandsOnTheHeldLink checks a link request's landing on
+// the entry as the table holds it: a locator another writer moved between the
+// service's lookup and its write stands when the request rode another path,
+// the request's own facts landing beside it.
+func TestLinkServiceRequestLandsOnTheHeldLink(t *testing.T) {
+	store := &changedStore{DB: memory.New()}
+	svc := newLinkService(t, func(s *LinkService) {
+		s.Store = store
+		s.MinInterval = time.Nanosecond
+	})
+	if _, err := modeRequest(svc, linkIA2, "127.0.0.1:4244", 4, links.ModePassive); err != nil {
+		t.Fatal(err)
+	}
+	read := linkEntry(t, svc, linkIA2)
+	moved := netip.MustParseAddrPort("127.0.0.1:4344")
+	store.afterNeighbor = func(ctx context.Context) error {
+		other := *read
+		other.Remote = moved
+		return store.CompareAndSwap(ctx, read, &other)
+	}
+	store.neighbor.Store(true)
+	if _, err := modeRequest(svc, linkIA2, "127.0.0.1:4244", 5, links.ModePassive); err != nil {
+		t.Fatal(err)
+	}
+	entry := linkEntry(t, svc, linkIA2)
+	if entry.Remote != moved || entry.RemoteIfID != 5 || entry.State != links.StateEstablished {
+		t.Errorf("the entry after the request = %+v, want the other writer's locator %v with the "+
+			"request's interface 5, established", entry, moved)
+	}
+}
+
+// TestLinkServiceRequestEndsARetirementUnderIt checks an in-band link request
+// landing on an entry retired between the service's lookup and its write: the
+// request establishes it, its retirement ended as a confirmation ends it.
+func TestLinkServiceRequestEndsARetirementUnderIt(t *testing.T) {
+	store := &changedStore{DB: memory.New()}
+	svc := newLinkService(t, func(s *LinkService) {
+		s.Store = store
+		s.MinInterval = time.Nanosecond
+	})
+	if _, err := modeRequest(svc, linkIA2, "127.0.0.1:4244", 4, links.ModePassive); err != nil {
+		t.Fatal(err)
+	}
+	read := linkEntry(t, svc, linkIA2)
+	store.afterNeighbor = func(ctx context.Context) error {
+		_, err := (linkTable{store}).retire(ctx, read.IfID)
+		return err
+	}
+	store.neighbor.Store(true)
+	if _, err := modeRequest(svc, linkIA2, "127.0.0.1:4244", 5, links.ModePassive); err != nil {
+		t.Fatal(err)
+	}
+	entry := linkEntry(t, svc, linkIA2)
+	if entry.State != links.StateEstablished || entry.RemoteIfID != 5 || !entry.Retired.IsZero() {
+		t.Errorf("the entry after the request = %+v, want it established on interface 5, its "+
+			"retirement ended", entry)
 	}
 }

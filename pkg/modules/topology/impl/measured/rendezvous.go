@@ -469,6 +469,7 @@ func (r *Rendezvous) answerBinding(req RendezvousRequest, size int, src *net.UDP
 // unchanged, and reports links.ErrChanged once another writer changed it: the
 // claim decided on the entry as it was read.
 func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.Link, error) {
+	table := r.table()
 	var entry *links.Link
 	var err error
 	if req.IA.IsZero() {
@@ -494,14 +495,15 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 				return nil, err
 			}
 			if byRemote != nil && byRemote.NeighborIA.IsZero() {
-				named := *byRemote
-				named.NeighborIA = req.IA
-				if err := r.cfg.Store.UpdateIf(ctx, byRemote, &named); err != nil {
+				entry, err = table.changeIf(ctx, byRemote, func(cur *links.Link) error {
+					cur.NeighborIA = req.IA
+					return nil
+				})
+				if err != nil {
 					return nil, err
 				}
 				slog.Info("Rendezvous named a candidate", "neighbor", req.IA,
-					"remote", named.Remote, "interface", named.IfID)
-				entry = &named
+					"remote", entry.Remote, "interface", entry.IfID)
 			}
 		}
 	}
@@ -523,7 +525,7 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 			Remote:     req.LinkAddr,
 			State:      links.StateCandidate,
 		}
-		if err := r.cfg.Store.Insert(ctx, entry); err != nil {
+		if err := table.insert(ctx, entry); err != nil {
 			return nil, err
 		}
 		slog.Info("Rendezvous admitted a candidate", "neighbor", req.IA,
@@ -531,22 +533,25 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 	} else if entry.State == links.StateCandidate && entry.Remote != req.LinkAddr {
 		// The claim retargets an unnamed or unproven entry only; an
 		// established link keeps the address its peer's request recorded.
-		moved := *entry
-		moved.Remote = req.LinkAddr
-		err = r.cfg.Store.UpdateIf(ctx, entry, &moved)
+		read := entry
+		move := func(cur *links.Link) error {
+			cur.Remote = req.LinkAddr
+			return nil
+		}
+		moved, err := table.changeIf(ctx, read, move)
 		if errors.Is(err, links.ErrDuplicateRemote) {
 			aside, asideErr := r.standAside(ctx, req.LinkAddr)
 			if asideErr != nil {
 				return nil, asideErr
 			}
 			if aside {
-				err = r.cfg.Store.UpdateIf(ctx, entry, &moved)
+				moved, err = table.changeIf(ctx, read, move)
 			}
 		}
 		if err != nil {
 			return nil, err
 		}
-		entry = &moved
+		entry = moved
 	}
 	return entry, nil
 }
@@ -555,20 +560,17 @@ func (r *Rendezvous) admit(ctx context.Context, req RendezvousRequest) (*links.L
 // whether one stood aside. It is the entry the requester's own unnamed dial
 // minted there ahead of this named one: a joiner dialing a neighbor again from
 // another socket moves its named entry onto its new address, and the entry
-// the first of the two dials left there cannot keep it. The store retires it
-// only while it is still the unnamed candidate as read, so an entry a name
-// holds stays — read so, or named between the read and the write — and the
-// claim that vied for its address is refused.
+// the first of the two dials left there cannot keep it. It is retired only
+// while it is still the unnamed candidate as read, so an entry a name holds
+// stays — read so, or named between the read and the write — and the claim
+// that vied for its address is refused.
 func (r *Rendezvous) standAside(ctx context.Context, remote netip.AddrPort) (bool, error) {
 	entry, err := r.cfg.Store.ByRemote(ctx, remote)
 	if err != nil || entry == nil || !entry.NeighborIA.IsZero() ||
 		entry.State != links.StateCandidate {
 		return false, err
 	}
-	retired := *entry
-	retired.State = links.StateRetired
-	retired.Retired = time.Now()
-	if err := r.cfg.Store.UpdateIf(ctx, entry, &retired); err != nil {
+	if _, err := r.table().changeIf(ctx, entry, retiring); err != nil {
 		return false, err
 	}
 	slog.Debug("An unnamed candidate stood aside for a named entry's move",

@@ -31,8 +31,7 @@ type TestableDB interface {
 func Run(t *testing.T, db TestableDB) {
 	tests := map[string]func(*testing.T, TestableDB){
 		"insert and read":        testInsertRead,
-		"update":                 testUpdate,
-		"update if unchanged":    testUpdateIf,
+		"compare and swap":       testCompareAndSwap,
 		"lookups":                testLookups,
 		"allocate skips live":    testAllocateSkipsLive,
 		"preset interface id":    testPresetIfID,
@@ -100,44 +99,36 @@ func testInsertRead(t *testing.T, db TestableDB) {
 	}
 }
 
-func testUpdate(t *testing.T, db TestableDB) {
-	ctx := context.Background()
-	l := link(iaA, links.StateCandidate)
-	if err := db.Insert(ctx, l); err != nil {
-		t.Fatal(err)
+// amend changes the stored entry of l as a test arranges state, with no other
+// writer: the copy change makes of the entry replaces it, read as l stands,
+// and l becomes that copy. It fails the test on a refusal.
+func amend(t *testing.T, db TestableDB, l *links.Link, change func(*links.Link)) {
+	t.Helper()
+	next := *l
+	change(&next)
+	if err := db.CompareAndSwap(context.Background(), l, &next); err != nil {
+		t.Fatalf("changing the entry of interface %d: %v", l.IfID, err)
 	}
-	l.State = links.StateEstablished
-	l.RemoteIfID = 7
-	l.Mode = links.ModeActive
-	if err := db.Update(ctx, l); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := db.All(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("All = %d entries, want 1", len(entries))
-	}
-	if entries[0].State != links.StateEstablished || entries[0].RemoteIfID != 7 || !entries[0].Active() {
-		t.Errorf("updated entry = %+v, want the established active one with the remote ID",
-			entries[0])
-	}
-	// An update of an unstored interface ID is an error.
-	stranger := link(iaB, links.StateEstablished)
-	stranger.IfID = 999
-	if err := db.Update(ctx, stranger); err == nil {
-		t.Error("updating an unstored interface ID succeeded, want error")
-	}
+	*l = next
 }
 
-// testUpdateIf checks the conditional write: it replaces the entry while the
-// stored one is still as read — a write that stamped the entry and changed
-// nothing else is no change — and is refused with ErrChanged, the entry left
-// as the other writer made it, once the entry changed between the read and
-// the write. The table's rules refuse it as they refuse Update, an unstored
-// interface ID is an error, and the replacement must name the entry read.
-func testUpdateIf(t *testing.T, db TestableDB) {
+// retire retires the stored entry of l.
+func retire(t *testing.T, db TestableDB, l *links.Link) {
+	t.Helper()
+	amend(t, db, l, func(c *links.Link) {
+		c.State = links.StateRetired
+		c.Retired = time.Now()
+	})
+}
+
+// testCompareAndSwap checks the store's one replacement. It lands while the
+// entry is unchanged since the read — counted unchanged after a write that
+// stamped it and changed nothing else — and is refused with ErrChanged, the
+// entry left as the other writer made it, once the entry changed between the
+// read and the write. The table's rules refuse it as they refuse an insert,
+// an unstored interface ID is an error, and the replacement must name the
+// entry read.
+func testCompareAndSwap(t *testing.T, db TestableDB) {
 	ctx := context.Background()
 	l := link(iaA, links.StateCandidate)
 	if err := db.Insert(ctx, l); err != nil {
@@ -148,23 +139,31 @@ func testUpdateIf(t *testing.T, db TestableDB) {
 		t.Fatalf("ByNeighbor = %+v (%v), want the entry", read, err)
 	}
 
-	// Another writer establishes the entry after this one read it.
+	// It lands while the entry is unchanged, with what the replacement names.
 	established := *read
 	established.State = links.StateEstablished
 	established.RemoteIfID = 7
-	if err := db.Update(ctx, &established); err != nil {
+	established.Mode = links.ModeActive
+	if err := db.CompareAndSwap(ctx, read, &established); err != nil {
 		t.Fatal(err)
-	}
-	moved := *read
-	moved.Remote = link(iaC, links.StateCandidate).Remote
-	if err := db.UpdateIf(ctx, read, &moved); !errors.Is(err, links.ErrChanged) {
-		t.Errorf("a conditional write over the changed entry returned %v, want ErrChanged", err)
 	}
 	got, err := db.ByNeighbor(ctx, iaA)
 	if err != nil || got == nil || got.State != links.StateEstablished ||
-		got.RemoteIfID != 7 || got.Remote != read.Remote {
-		t.Errorf("the entry after the refused write = %+v (%v), "+
-			"want the other writer's established one at %v", got, err, read.Remote)
+		got.RemoteIfID != 7 || !got.Active() {
+		t.Errorf("the replaced entry = %+v (%v), want the established active one with the remote ID",
+			got, err)
+	}
+
+	// The first read is stale now: another writer changed the entry since.
+	moved := *read
+	moved.Remote = link(iaC, links.StateCandidate).Remote
+	if err := db.CompareAndSwap(ctx, read, &moved); !errors.Is(err, links.ErrChanged) {
+		t.Errorf("a replacement over the changed entry returned %v, want ErrChanged", err)
+	}
+	if got, err := db.ByNeighbor(ctx, iaA); err != nil || got == nil || got.Remote != read.Remote ||
+		got.State != links.StateEstablished {
+		t.Errorf("the entry after the refused replacement = %+v (%v), "+
+			"want the established one at %v", got, err, read.Remote)
 	}
 
 	// A write that stamped the entry and changed nothing else is no change.
@@ -172,21 +171,22 @@ func testUpdateIf(t *testing.T, db TestableDB) {
 	if err != nil || fresh == nil {
 		t.Fatalf("ByNeighbor = %+v (%v), want the entry", fresh, err)
 	}
-	if err := db.Update(ctx, fresh); err != nil {
+	restamped := *fresh
+	if err := db.CompareAndSwap(ctx, fresh, &restamped); err != nil {
 		t.Fatal(err)
 	}
-	activated := *fresh
-	activated.Mode = links.ModeActive
-	if err := db.UpdateIf(ctx, fresh, &activated); err != nil {
-		t.Errorf("a conditional write over an entry only restamped since the read: %v", err)
+	passive := *fresh
+	passive.Mode = links.ModePassive
+	if err := db.CompareAndSwap(ctx, fresh, &passive); err != nil {
+		t.Errorf("a replacement over an entry only restamped since the read: %v", err)
 	}
-	if got, err := db.ByNeighbor(ctx, iaA); err != nil || got == nil || !got.Active() ||
+	if got, err := db.ByNeighbor(ctx, iaA); err != nil || got == nil || got.Active() ||
 		got.RemoteIfID != 7 {
-		t.Errorf("the entry after the conditional write = %+v (%v), want the active one with the remote ID",
-			got, err)
+		t.Errorf("the entry after the replacement = %+v (%v), "+
+			"want the passive one with the remote ID", got, err)
 	}
 
-	// The table's rules refuse the conditional write as they refuse Update.
+	// The table's rules refuse the replacement as they refuse an insert.
 	b := link(iaB, links.StateEstablished)
 	if err := db.Insert(ctx, b); err != nil {
 		t.Fatal(err)
@@ -197,24 +197,25 @@ func testUpdateIf(t *testing.T, db TestableDB) {
 	}
 	ontoHeld := *onto
 	ontoHeld.Remote = b.Remote
-	if err := db.UpdateIf(ctx, onto, &ontoHeld); !errors.Is(err, links.ErrDuplicateRemote) {
-		t.Errorf("a conditional write onto a held address returned %v, want ErrDuplicateRemote", err)
+	if err := db.CompareAndSwap(ctx, onto, &ontoHeld); !errors.Is(err, links.ErrDuplicateRemote) {
+		t.Errorf("a replacement onto a held address returned %v, want ErrDuplicateRemote", err)
 	}
 
 	// An unstored interface ID is an error, and the replacement names the
 	// entry read.
 	stranger := link(iaC, links.StateCandidate)
 	stranger.IfID = 999
-	if err := db.UpdateIf(ctx, stranger, stranger); err == nil {
-		t.Error("a conditional write of an unstored interface ID succeeded, want error")
+	if err := db.CompareAndSwap(ctx, stranger, stranger); err == nil {
+		t.Error("a replacement of an unstored interface ID succeeded, want error")
 	}
 	other := *onto
 	other.IfID = b.IfID
-	if err := db.UpdateIf(ctx, onto, &other); err == nil {
-		t.Error("a conditional write replacing another interface ID than the one read succeeded, want error")
+	if err := db.CompareAndSwap(ctx, onto, &other); err == nil {
+		t.Error("a replacement naming another interface ID than the one read succeeded, want error")
 	}
 	if got, err := db.ByNeighbor(ctx, iaB); err != nil || got == nil || got.IfID != b.IfID {
-		t.Errorf("the other entry after the refused writes = %+v (%v), want the %s one", got, err, iaB)
+		t.Errorf("the other entry after the refused replacements = %+v (%v), "+
+			"want the %s one", got, err, iaB)
 	}
 }
 
@@ -262,11 +263,7 @@ func testLookups(t *testing.T, db TestableDB) {
 	}
 
 	// A retired entry leaves the lookups.
-	a.State = links.StateRetired
-	a.Retired = time.Now()
-	if err := db.Update(ctx, a); err != nil {
-		t.Fatal(err)
-	}
+	retire(t, db, a)
 	got, err = db.ByNeighbor(ctx, iaA)
 	if err != nil {
 		t.Fatal(err)
@@ -315,11 +312,7 @@ func testPresetIfID(t *testing.T, db TestableDB) {
 	if err := db.Insert(ctx, clash); err == nil {
 		t.Error("an insert claiming a live interface ID was accepted")
 	}
-	l.State = links.StateRetired
-	l.Retired = time.Now()
-	if err := db.Update(ctx, l); err != nil {
-		t.Fatal(err)
-	}
+	retire(t, db, l)
 	held := link(iaC, links.StateEstablished)
 	held.IfID = 42
 	if err := db.Insert(ctx, held); err == nil {
@@ -358,10 +351,10 @@ func testPersist(t *testing.T, db TestableDB) {
 	}
 }
 
-// testOneLivePerNeighbor checks the table's rule: an insert or an update
+// testOneLivePerNeighbor checks the table's rule: an insert or a replacement
 // that would leave two live entries naming one neighbor is refused with
 // ErrDuplicateNeighbor and changes nothing, while unnamed entries are
-// unbound, an entry's own update passes, and a retired entry frees its
+// unbound, an entry's own replacement passes, and a retired entry frees its
 // neighbor.
 func testOneLivePerNeighbor(t *testing.T, db TestableDB) {
 	ctx := context.Background()
@@ -381,8 +374,8 @@ func testOneLivePerNeighbor(t *testing.T, db TestableDB) {
 	}
 	named := *unnamed
 	named.NeighborIA = iaA
-	if err := db.Update(ctx, &named); !errors.Is(err, links.ErrDuplicateNeighbor) {
-		t.Errorf("an update naming a second live entry of %s returned %v, want ErrDuplicateNeighbor",
+	if err := db.CompareAndSwap(ctx, unnamed, &named); !errors.Is(err, links.ErrDuplicateNeighbor) {
+		t.Errorf("a replacement naming a second live entry of %s returned %v, want ErrDuplicateNeighbor",
 			iaA, err)
 	}
 	got, err := db.ByNeighbor(ctx, iaA)
@@ -393,24 +386,17 @@ func testOneLivePerNeighbor(t *testing.T, db TestableDB) {
 		t.Fatalf("ByNeighbor after the refusals = %+v, want the first entry", got)
 	}
 
-	a.RemoteIfID = 7
-	if err := db.Update(ctx, a); err != nil {
-		t.Errorf("updating the neighbor's own entry: %v", err)
-	}
-	a.State = links.StateRetired
-	a.Retired = time.Now()
-	if err := db.Update(ctx, a); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Update(ctx, &named); err != nil {
+	amend(t, db, a, func(c *links.Link) { c.RemoteIfID = 7 })
+	retire(t, db, a)
+	if err := db.CompareAndSwap(ctx, unnamed, &named); err != nil {
 		t.Errorf("naming an entry after a retired neighbor: %v", err)
 	}
 }
 
-// testOneServingPerRemote checks the table's other rule: an insert or an
-// update that would leave two serving entries with one remote address is
+// testOneServingPerRemote checks the table's other rule: an insert or a
+// replacement that would leave two serving entries with one remote address is
 // refused with ErrDuplicateRemote and changes nothing, while an entry's own
-// update passes and a retired entry frees its address.
+// replacement passes and a retired entry frees its address.
 func testOneServingPerRemote(t *testing.T, db TestableDB) {
 	ctx := context.Background()
 	a := link(iaA, links.StateEstablished)
@@ -429,8 +415,8 @@ func testOneServingPerRemote(t *testing.T, db TestableDB) {
 	}
 	moved := *c
 	moved.Remote = a.Remote
-	if err := db.Update(ctx, &moved); !errors.Is(err, links.ErrDuplicateRemote) {
-		t.Errorf("an update onto %v returned %v, want ErrDuplicateRemote", a.Remote, err)
+	if err := db.CompareAndSwap(ctx, c, &moved); !errors.Is(err, links.ErrDuplicateRemote) {
+		t.Errorf("a replacement onto %v returned %v, want ErrDuplicateRemote", a.Remote, err)
 	}
 	if got, err := db.ByNeighbor(ctx, iaB); err != nil || got != nil {
 		t.Errorf("the refused insert left %+v (%v), want nothing", got, err)
@@ -440,28 +426,21 @@ func testOneServingPerRemote(t *testing.T, db TestableDB) {
 		t.Fatal(err)
 	}
 	if got == nil || got.Remote != c.Remote {
-		t.Fatalf("the entry after the refused update = %+v, want its remote %v", got, c.Remote)
+		t.Fatalf("the entry after the refused replacement = %+v, want its remote %v", got, c.Remote)
 	}
 
-	a.RemoteIfID = 7
-	if err := db.Update(ctx, a); err != nil {
-		t.Errorf("updating the address holder's own entry: %v", err)
-	}
-	a.State = links.StateRetired
-	a.Retired = time.Now()
-	if err := db.Update(ctx, a); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Update(ctx, &moved); err != nil {
+	amend(t, db, a, func(c *links.Link) { c.RemoteIfID = 7 })
+	retire(t, db, a)
+	if err := db.CompareAndSwap(ctx, c, &moved); err != nil {
 		t.Errorf("moving onto a retired entry's address: %v", err)
 	}
 }
 
-// testOneLivePerLocal checks the table's third rule: an insert or an update
-// that would leave two live entries with one local address is refused with
-// ErrDuplicateLocal and changes nothing, while an entry's own update passes,
-// a retired entry frees its address, and the neighbor and remote rules
-// report first.
+// testOneLivePerLocal checks the table's third rule: an insert or a
+// replacement that would leave two live entries with one local address is
+// refused with ErrDuplicateLocal and changes nothing, while an entry's own
+// replacement passes, a retired entry frees its address, and the neighbor and
+// remote rules report first.
 func testOneLivePerLocal(t *testing.T, db TestableDB) {
 	ctx := context.Background()
 	a := link(iaA, links.StateEstablished)
@@ -481,8 +460,8 @@ func testOneLivePerLocal(t *testing.T, db TestableDB) {
 	}
 	moved := *c
 	moved.Local = a.Local
-	if err := db.Update(ctx, &moved); !errors.Is(err, links.ErrDuplicateLocal) {
-		t.Errorf("an update onto %v returned %v, want ErrDuplicateLocal", a.Local, err)
+	if err := db.CompareAndSwap(ctx, c, &moved); !errors.Is(err, links.ErrDuplicateLocal) {
+		t.Errorf("a replacement onto %v returned %v, want ErrDuplicateLocal", a.Local, err)
 	}
 	if got, err := db.ByNeighbor(ctx, iaB); err != nil || got != nil {
 		t.Errorf("the refused insert left %+v (%v), want nothing", got, err)
@@ -492,7 +471,7 @@ func testOneLivePerLocal(t *testing.T, db TestableDB) {
 		t.Fatal(err)
 	}
 	if got == nil || got.Local != c.Local {
-		t.Fatalf("the entry after the refused update = %+v, want its local %v", got, c.Local)
+		t.Fatalf("the entry after the refused replacement = %+v, want its local %v", got, c.Local)
 	}
 
 	// The neighbor rule reports first, then the remote rule.
@@ -509,15 +488,8 @@ func testOneLivePerLocal(t *testing.T, db TestableDB) {
 			iaA, err)
 	}
 
-	a.RemoteIfID = 7
-	if err := db.Update(ctx, a); err != nil {
-		t.Errorf("updating the address holder's own entry: %v", err)
-	}
-	a.State = links.StateRetired
-	a.Retired = time.Now()
-	if err := db.Update(ctx, a); err != nil {
-		t.Fatal(err)
-	}
+	amend(t, db, a, func(c *links.Link) { c.RemoteIfID = 7 })
+	retire(t, db, a)
 	if err := db.Insert(ctx, b); err != nil {
 		t.Errorf("a new entry on a retired entry's address: %v", err)
 	}

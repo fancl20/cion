@@ -69,9 +69,10 @@ func TestMonitorSessionsFollowTheStore(t *testing.T) {
 	}
 
 	// A retired entry departs the serving set: its session stops.
-	entry.State = links.StateRetired
-	entry.Retired = time.Now()
-	if err := store.Update(ctx, entry); err != nil {
+	retired := *entry
+	retired.State = links.StateRetired
+	retired.Retired = time.Now()
+	if err := store.CompareAndSwap(ctx, entry, &retired); err != nil {
 		t.Fatal(err)
 	}
 	m.reconcile()
@@ -204,9 +205,10 @@ func TestMonitorReportsVerdictChanges(t *testing.T) {
 			t.Fatalf("after the handshake: up = %v, changes = %d, want up and 2", s.IsUp(), changes)
 		}
 
-		entry.State = links.StateRetired
-		entry.Retired = time.Now()
-		if err := store.Update(ctx, entry); err != nil {
+		retired := *entry
+		retired.State = links.StateRetired
+		retired.Retired = time.Now()
+		if err := store.CompareAndSwap(ctx, entry, &retired); err != nil {
 			t.Fatal(err)
 		}
 		m.reconcile()
@@ -227,16 +229,19 @@ func TestMonitorRetargetsSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.reconcile()
-
-	// The peer's link address changed; the session's next frame carries it.
-	entry.Remote = netip.MustParseAddrPort("127.0.0.9:40009")
-	if err := store.Update(ctx, entry); err != nil {
-		t.Fatal(err)
-	}
-	m.reconcile()
 	w := &fakeWriter{}
 	s := m.Session(entry)
 	s.SetRawWriter(w)
+
+	// The peer's link address changed; the session's next frame carries it,
+	// read from the store by the reconcile alone: the entry the session was
+	// built from still names the old address.
+	moved := *entry
+	moved.Remote = netip.MustParseAddrPort("127.0.0.9:40009")
+	if err := store.CompareAndSwap(ctx, entry, &moved); err != nil {
+		t.Fatal(err)
+	}
+	m.reconcile()
 	s.tick(time.Time{})
 	scn, _ := decodeControl(t, lastPacket(t, w))
 	dst, err := scn.DstAddr()

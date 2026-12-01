@@ -207,21 +207,24 @@ func (s *selection) turn(ctx context.Context, l *links.Link, mode links.Mode) bo
 	return s.hold(ctx, l, held) && held == mode
 }
 
-// hold records the link in the mode; false when the store refused it.
+// hold stands the link in the mode as the table holds it, the entry read
+// before the request aside; false when the store refused it or the link is
+// retired, which holds no mode and stands as it is. The entry handed back
+// holds the mode the table holds the link in, logged where that moved from
+// the mode the caller held it for.
 func (s *selection) hold(ctx context.Context, l *links.Link, mode links.Mode) bool {
-	if l.Mode == mode {
-		return true
-	}
-	prev := l.Mode
-	l.Mode = mode
-	if err := s.cfg.Store.Update(ctx, l); err != nil {
-		l.Mode = prev
+	landed, err := s.table().hold(ctx, l.IfID, mode)
+	if err != nil {
 		slog.Error("Recording a link's mode", "neighbor", l.NeighborIA, "err", err)
 		return false
 	}
-	slog.Info("Link mode changed", "neighbor", l.NeighborIA, "interface", l.IfID,
-		"mode", mode, "asked", "node")
-	return true
+	stood := l.Mode
+	l.Mode = landed.Mode
+	if stood != l.Mode {
+		slog.Info("Link mode changed", "neighbor", l.NeighborIA, "interface", l.IfID,
+			"mode", l.Mode, "asked", "node")
+	}
+	return landed.Live() && landed.Mode == mode
 }
 
 // restoreFloor links the node to a dialable node in each directory a punch

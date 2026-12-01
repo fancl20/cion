@@ -34,8 +34,7 @@ func TestNotifyingContract(t *testing.T) {
 }
 
 // TestNotifyingSignalsWrites checks the signal: once for each successful
-// insert, update, and conditional update, and never for a refused write or a
-// read.
+// insert and replacement, and never for a refused write or a read.
 func TestNotifyingSignalsWrites(t *testing.T) {
 	ctx := context.Background()
 	signals := 0
@@ -53,24 +52,29 @@ func TestNotifyingSignalsWrites(t *testing.T) {
 	if signals != 1 {
 		t.Errorf("signals after an insert = %d, want 1", signals)
 	}
-	l.State = links.StateEstablished
-	if err := db.Update(ctx, l); err != nil {
+	read, err := db.ByNeighbor(ctx, ia)
+	if err != nil || read == nil {
+		t.Fatalf("ByNeighbor = %+v (%v), want the entry", read, err)
+	}
+	established := *read
+	established.State = links.StateEstablished
+	if err := db.CompareAndSwap(ctx, read, &established); err != nil {
 		t.Fatal(err)
 	}
 	if signals != 2 {
-		t.Errorf("signals after an update = %d, want 2", signals)
+		t.Errorf("signals after a replacement = %d, want 2", signals)
 	}
-	read, err := db.ByNeighbor(ctx, ia)
+	read, err = db.ByNeighbor(ctx, ia)
 	if err != nil || read == nil {
 		t.Fatalf("ByNeighbor = %+v (%v), want the entry", read, err)
 	}
 	activated := *read
 	activated.Mode = links.ModeActive
-	if err := db.UpdateIf(ctx, read, &activated); err != nil {
+	if err := db.CompareAndSwap(ctx, read, &activated); err != nil {
 		t.Fatal(err)
 	}
 	if signals != 3 {
-		t.Errorf("signals after a conditional update = %d, want 3", signals)
+		t.Errorf("signals after a second replacement = %d, want 3", signals)
 	}
 
 	twin := &links.Link{
@@ -82,11 +86,11 @@ func TestNotifyingSignalsWrites(t *testing.T) {
 		t.Fatalf("a second live entry of %s inserted with %v, want ErrDuplicateNeighbor", ia, err)
 	}
 	stranger := &links.Link{IfID: 999, State: links.StateCandidate}
-	if err := db.Update(ctx, stranger); err == nil {
-		t.Fatal("updating an unstored interface ID succeeded")
+	if err := db.CompareAndSwap(ctx, stranger, stranger); err == nil {
+		t.Fatal("replacing an unstored interface ID succeeded")
 	}
-	if err := db.UpdateIf(ctx, read, &activated); !errors.Is(err, links.ErrChanged) {
-		t.Fatalf("a conditional update over an entry changed since the read returned %v, want ErrChanged",
+	if err := db.CompareAndSwap(ctx, read, &activated); !errors.Is(err, links.ErrChanged) {
+		t.Fatalf("a replacement over an entry changed since the read returned %v, want ErrChanged",
 			err)
 	}
 	if _, err := db.All(ctx); err != nil {

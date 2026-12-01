@@ -604,9 +604,10 @@ func TestSelectionStartsANewLinksRecordsOver(t *testing.T) {
 		f.pass(t)
 	}
 	// The link breaks, and another replaces it.
-	old := f.entryOfPeer(t, selB)
+	current := f.entryOfPeer(t, selB)
+	old := *current
 	old.State, old.Retired = links.StateRetired, time.Now()
-	if err := f.store.Update(t.Context(), old); err != nil {
+	if err := f.store.CompareAndSwap(t.Context(), current, &old); err != nil {
 		t.Fatal(err)
 	}
 	f.dialPassive(t, selB)
@@ -685,9 +686,10 @@ func TestSelectionReconcilesModes(t *testing.T) {
 		f := newSelFixture(t, selPeer, selA)
 		f.pass(t)
 		f.meanwhile(selA, func(ctx context.Context) {
-			drained := f.entryOfPeer(t, selA)
+			current := f.entryOfPeer(t, selA)
+			drained := *current
 			drained.Mode = links.ModePassive
-			if err := f.store.Update(ctx, drained); err != nil {
+			if err := f.store.CompareAndSwap(ctx, current, &drained); err != nil {
 				t.Error(err)
 			}
 		})
@@ -702,9 +704,10 @@ func TestSelectionReconcilesModes(t *testing.T) {
 		f := newSelFixture(t, selPeer, selA)
 		f.pass(t)
 		f.meanwhile(selA, func(ctx context.Context) {
-			old := f.entryOfPeer(t, selA)
+			current := f.entryOfPeer(t, selA)
+			old := *current
 			old.State, old.Retired = links.StateRetired, time.Now()
-			if err := f.store.Update(ctx, old); err != nil {
+			if err := f.store.CompareAndSwap(ctx, current, &old); err != nil {
 				t.Error(err)
 			}
 			if err := f.store.Insert(ctx, neighborLink(selA, links.StateEstablished)); err != nil {
@@ -717,6 +720,29 @@ func TestSelectionReconcilesModes(t *testing.T) {
 			t.Errorf("asked A %d activations of the link that replaced the window's, want none", f.asked[selA])
 		}
 	})
+}
+
+// TestHoldLeavesARetiredLink checks a mode change of a link the selection
+// read before another writer retired it: the link stands retired in the mode
+// it held whatever mode is asked, the one it held included, and the change
+// reports it holds no mode.
+func TestHoldLeavesARetiredLink(t *testing.T) {
+	f := newSelFixture(t, selPeer, selA)
+	f.pass(t)
+	l := f.entryOfPeer(t, selA)
+	if _, err := (linkTable{f.store}).retire(context.Background(), l.IfID); err != nil {
+		t.Fatal(err)
+	}
+	held := l.Mode
+	for _, asked := range []links.Mode{links.ModePassive, links.ModeActive} {
+		if f.sel.hold(context.Background(), l, asked) {
+			t.Errorf("the mode change of a retired link to %v reported the link holds the mode", asked)
+		}
+		if entry := entryByIfID(t, f.store, l.IfID); entry.State != links.StateRetired || entry.Mode != held {
+			t.Errorf("the link after the mode change to %v = %+v, want it retired in the mode it held, %v",
+				asked, entry, held)
+		}
+	}
 }
 
 // TestSelectionReachesOverAPassiveLink checks the floor's reach and a
@@ -929,6 +955,37 @@ func TestSelectionClosesWhatTheClustersForbid(t *testing.T) {
 	records := f.records(t)
 	if last := records[len(records)-1]; last.Change != LinkRetired || last.Why != "its passive span ended" {
 		t.Errorf("recorded %+v last, want A's link closed at its span's end", last)
+	}
+}
+
+// TestSelectionRetiresADownLinkOnce checks a passive link whose verdict stays
+// down into the window its passive span ends: the window withdraws it once, on
+// its verdict, and the steps it runs afterwards find the link retired in the
+// window's own snapshot, so the span's end does not take it a second time.
+func TestSelectionRetiresADownLinkOnce(t *testing.T) {
+	f := newSelFixture(t, selPeer, selB) // at the floor
+	f.candidate(selA, 5*time.Millisecond, 20*time.Millisecond)
+	f.dialPassive(t, selA)
+	f.clustered(false)
+	// The verdict turns down DemoteWindows windows before the span ends.
+	for range int(passiveSpan/SelectionInterval) + 1 - DemoteWindows {
+		f.pass(t)
+	}
+	f.down[selA] = true
+	for range DemoteWindows {
+		f.pass(t)
+	}
+	if f.state(t, selA) != links.StateRetired {
+		t.Fatalf("A's link is %v, want it withdrawn", f.state(t, selA))
+	}
+	var why []string
+	for _, r := range f.records(t) {
+		if r.Change == LinkRetired && r.Subject == selA.String() {
+			why = append(why, r.Why)
+		}
+	}
+	if !slices.Equal(why, []string{"its verdict stayed down"}) {
+		t.Errorf("A's link was withdrawn with the records %v, want it withdrawn once, on its verdict", why)
 	}
 }
 

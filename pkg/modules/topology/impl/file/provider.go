@@ -258,7 +258,8 @@ func (f *Provider) Close() error { return nil }
 // An entry named in the file is then established with its addresses — an
 // unchanged one untouched, an address change recorded without a new
 // interface ID, the ID being the store's key. A pass that changed nothing
-// writes nothing.
+// writes nothing. Each write lands on the entry as the pass read it, and one
+// changed under the pass refuses it, the pass answering the refusal.
 func (f *Provider) reconcile(ctx context.Context) error {
 	store := f.env.Store
 	named := make(map[addr.IA]bool, len(f.entries))
@@ -274,9 +275,10 @@ func (f *Provider) reconcile(ctx context.Context) error {
 		if !l.Live() || named[l.NeighborIA] {
 			continue
 		}
-		l.State = links.StateRetired
-		l.Retired = now
-		if err := store.Update(ctx, l); err != nil {
+		retired := *l
+		retired.State = links.StateRetired
+		retired.Retired = now
+		if err := store.CompareAndSwap(ctx, l, &retired); err != nil {
 			return err
 		}
 		slog.Info("Retired a link absent from the link-set", "neighbor", l.NeighborIA,
@@ -312,11 +314,12 @@ func (f *Provider) reconcile(ctx context.Context) error {
 			slog.Warn("The link-set's interface ID differs from the entry's",
 				"neighbor", e.ia, "entry", entry.IfID, "file", e.ifID)
 		}
-		entry.Local = e.local
-		entry.Remote = e.remote
-		entry.State = links.StateEstablished
-		entry.Mode = links.ModeActive
-		if err := store.Update(ctx, entry); err != nil {
+		vouched := *entry
+		vouched.Local = e.local
+		vouched.Remote = e.remote
+		vouched.State = links.StateEstablished
+		vouched.Mode = links.ModeActive
+		if err := store.CompareAndSwap(ctx, entry, &vouched); err != nil {
 			return err
 		}
 		slog.Info("Recorded the link-set's addresses", "neighbor", e.ia,

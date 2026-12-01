@@ -242,7 +242,7 @@ func (s *LinkService) record(
 			State:      links.StateEstablished,
 			Mode:       mode,
 		}
-		if err := s.Store.Insert(ctx, entry); err != nil {
+		if err := s.table().insert(ctx, entry); err != nil {
 			return nil, connect.NewError(connect.CodeInternal,
 				"recording the entry").WithCause(err)
 		}
@@ -251,20 +251,24 @@ func (s *LinkService) record(
 	// A peer already in the table re-answers with its recorded side; a
 	// re-establishment refreshes the requester's interface ID without a new
 	// one — the bounds never block a returning neighbor — and the locator
-	// moves only when the request rode this entry's own link.
-	entry.RemoteIfID = remoteIfID
-	entry.State = links.StateEstablished
-	if arrival == entry.IfID && observed.IsValid() {
-		entry.Remote = observed
-	}
-	if mode != links.ModeActive || activeLinks(entries) < s.MaxLinks {
-		entry.Mode = mode
-	}
-	if err := s.Store.Update(ctx, entry); err != nil {
+	// moves only when the request rode this entry's own link. The side lands
+	// on the entry as the table holds it: what another writer made of the
+	// entry since the lookup stands, the request's facts aside.
+	landed, err := s.table().change(ctx, entry.IfID, func(cur *links.Link) error {
+		cur.RemoteIfID = remoteIfID
+		if arrival == cur.IfID && observed.IsValid() {
+			cur.Remote = observed
+		}
+		if mode != links.ModeActive || activeLinks(entries) < s.MaxLinks {
+			cur.Mode = mode
+		}
+		return establishing(cur)
+	})
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal,
 			"recording the entry").WithCause(err)
 	}
-	return entry, nil
+	return landed, nil
 }
 
 // arrivalSource returns the last observed underlay source of the link the
