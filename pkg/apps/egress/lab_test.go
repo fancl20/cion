@@ -3,6 +3,7 @@ package egress
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -13,12 +14,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/scionproto/scion/pkg/addr"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -34,6 +38,21 @@ var (
 	labOwn   = netip.MustParseAddr("100.64.1.1")
 	labHost  = netip.MustParseAddr("100.64.1.10")
 )
+
+// labIA is the node the lab's egress serves: its range of the network is
+// the range a host names it its exit by.
+var labIA = addr.MustIAFrom(20, 0xff0000000001)
+
+// labHostOfNetwork is the lab host's address of the network, beside its
+// tailnet address.
+var labHostOfNetwork = wireguard.Address(labIA, labHost)
+
+// ofNetwork maps a documentation address of the lab's internet onto the
+// node's range of the network: the address a host names the node its exit
+// by, the destination in the address's last 32 bits.
+func ofNetwork(dst netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(wireguard.Address(labIA, dst.Addr()), dst.Port())
+}
 
 // labInternet is the documentation range the lab's hosts address the
 // internet at. The egress drops loopback destinations, so each loopback
@@ -73,6 +92,9 @@ type labRouter struct {
 	// inject carries the egress's packets into the lab's host stack; nil
 	// where the lab wired none.
 	inject func(pkt []byte)
+	// tap observes each packet the egress routes, before it rides on; nil
+	// where a test wired none.
+	tap func(pkt []byte)
 
 	mtx      sync.RWMutex
 	local    map[netip.Addr]func(pkt []byte)
@@ -88,6 +110,9 @@ func newLabRouter() *labRouter {
 }
 
 func (r *labRouter) Route(pkt []byte) {
+	if r.tap != nil {
+		r.tap(pkt)
+	}
 	if r.inject != nil {
 		r.inject(pkt)
 		return
@@ -119,15 +144,22 @@ func (r *labRouter) DeliverDefault(deliver func(pkt []byte)) func() {
 	}
 }
 
-// send hands a host's IPv4 packet to the delivery its destination names —
-// the address's own, else the default for a destination outside the
-// tailnet — and reports whether one took it.
+// send hands a host's packet to the delivery its destination names the way
+// the router does — the address's own, else the default for an IPv4
+// destination outside the tailnet and for every IPv6 one: the node's own
+// range of the network, or outside the network, which the router passes on
+// alike — and reports whether one took it.
 func (r *labRouter) send(pkt []byte) bool {
-	dst := addressToNetip(header.IPv4(pkt).DestinationAddress())
+	var dst netip.Addr
+	if header.IPVersion(pkt) == header.IPv6Version {
+		dst = addressToNetip(header.IPv6(pkt).DestinationAddress())
+	} else {
+		dst = addressToNetip(header.IPv4(pkt).DestinationAddress())
+	}
 	r.mtx.RLock()
 	defer r.mtx.RUnlock()
 	deliver, ok := r.local[dst]
-	if !ok && !wireguard.Tailnet.Contains(dst) && r.fallback != nil {
+	if !ok && (!dst.Is4() || !wireguard.Tailnet.Contains(dst)) && r.fallback != nil {
 		deliver, ok = r.fallback, true
 	}
 	if ok {
@@ -322,13 +354,14 @@ func (l *lab) claim(t *testing.T) {
 	}
 }
 
-// newHostStack builds the lab's host: a netstack at the host address whose
-// packets the router double delivers by destination and into which the
-// egress's packets route. It stops with the test.
+// newHostStack builds the lab's host: a netstack at the host's two addresses
+// — its tailnet address and its address of the network — whose packets the
+// router double delivers by destination and into which the egress's packets
+// route. It stops with the test.
 func newHostStack(t *testing.T, router *labRouter) *stack.Stack {
 	t.Helper()
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 	t.Cleanup(s.Destroy)
@@ -345,10 +378,27 @@ func newHostStack(t *testing.T, router *labRouter) *stack.Stack {
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol: ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address:   tcpip.AddrFromSlice(labHostOfNetwork.AsSlice()),
+			PrefixLen: 128,
+		},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
 	anywhere := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{})}
-	s.SetRouteTable([]tcpip.Route{{Destination: anywhere.Subnet(), NIC: 1}})
+	anywhere6 := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom16([16]byte{})}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: anywhere.Subnet(), NIC: 1},
+		{Destination: anywhere6.Subnet(), NIC: 1},
+	})
 	router.inject = func(pkt []byte) {
-		link.InjectInbound(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{
+		protocol := ipv4.ProtocolNumber
+		if header.IPVersion(pkt) == header.IPv6Version {
+			protocol = ipv6.ProtocolNumber
+		}
+		link.InjectInbound(protocol, stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(pkt),
 		}))
 	}
@@ -377,7 +427,28 @@ func newHostStack(t *testing.T, router *labRouter) *stack.Stack {
 
 // fullAddress converts an address of the lab for the host stack's NIC.
 func fullAddress(addr netip.AddrPort) tcpip.FullAddress {
-	return tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(addr.Addr().As4()), Port: addr.Port()}
+	return tcpip.FullAddress{
+		NIC: 1, Addr: tcpip.AddrFromSlice(addr.Addr().AsSlice()), Port: addr.Port(),
+	}
+}
+
+// protocolOf names the network protocol an address speaks: IPv4, or IPv6
+// for an address of the network.
+func protocolOf(addr netip.Addr) tcpip.NetworkProtocolNumber {
+	if addr.Is4() {
+		return ipv4.ProtocolNumber
+	}
+	return ipv6.ProtocolNumber
+}
+
+// hostSource is the host's own address a connection to dst binds: its
+// tailnet address for an IPv4 destination, its address of the network for
+// an IPv6 one.
+func hostSource(dst netip.Addr) netip.Addr {
+	if dst.Is4() {
+		return labHost
+	}
+	return labHostOfNetwork
 }
 
 // dialHost dials dst from the host stack, a reset ending the dial at once
@@ -386,7 +457,7 @@ func dialHost(t *testing.T, host *stack.Stack, dst netip.AddrPort) (*gonet.TCPCo
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	conn, err := gonet.DialContextTCP(ctx, host, fullAddress(dst), ipv4.ProtocolNumber)
+	conn, err := gonet.DialContextTCP(ctx, host, fullAddress(dst), protocolOf(dst.Addr()))
 	if err != nil {
 		return nil, err
 	}
@@ -397,14 +468,24 @@ func dialHost(t *testing.T, host *stack.Stack, dst netip.AddrPort) (*gonet.TCPCo
 // hostUDP binds a UDP socket on the host stack connected to dst.
 func hostUDP(t *testing.T, host *stack.Stack, dst netip.AddrPort) *gonet.UDPConn {
 	t.Helper()
-	local := fullAddress(netip.AddrPortFrom(labHost, 0))
+	local := fullAddress(netip.AddrPortFrom(hostSource(dst.Addr()), 0))
 	remote := fullAddress(dst)
-	conn, err := gonet.DialUDP(host, &local, &remote, ipv4.ProtocolNumber)
+	conn, err := gonet.DialUDP(host, &local, &remote, protocolOf(dst.Addr()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn
+}
+
+// remoteOf reads the address a connection's peer holds.
+func remoteOf(t *testing.T, conn net.Conn) netip.AddrPort {
+	t.Helper()
+	remote, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		t.Fatalf("the connection's remote address %q: %v", conn.RemoteAddr(), err)
+	}
+	return remote
 }
 
 // roundTrip writes msg on conn and returns as many bytes read back.
@@ -586,6 +667,39 @@ func echoRequest(src, dst netip.Addr, ident, seq uint16, payload string) []byte 
 	return ipPacket(src, dst, header.ICMPv4ProtocolNumber, msg)
 }
 
+// ip6Packet builds an IPv6 packet between two addresses of the network
+// carrying the protocol's payload.
+func ip6Packet(src, dst netip.Addr, proto tcpip.TransportProtocolNumber, payload []byte) []byte {
+	pkt := make([]byte, header.IPv6MinimumSize+len(payload))
+	ip := header.IPv6(pkt)
+	ip.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(len(payload)),
+		TransportProtocol: proto,
+		HopLimit:          64,
+		SrcAddr:           tcpip.AddrFromSlice(src.AsSlice()),
+		DstAddr:           tcpip.AddrFromSlice(dst.AsSlice()),
+	})
+	copy(pkt[header.IPv6MinimumSize:], payload)
+	return pkt
+}
+
+// udp6Packet builds a UDP datagram over the network, its checksum the one
+// IPv6 demands over the pseudo-header.
+func udp6Packet(src, dst netip.AddrPort, payload string) []byte {
+	dgram := header.UDP(make([]byte, header.UDPMinimumSize+len(payload)))
+	dgram.Encode(&header.UDPFields{
+		SrcPort: src.Port(),
+		DstPort: dst.Port(),
+		Length:  uint16(len(dgram)),
+	})
+	copy(dgram.Payload(), payload)
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber,
+		tcpip.AddrFromSlice(src.Addr().AsSlice()), tcpip.AddrFromSlice(dst.Addr().AsSlice()),
+		uint16(len(dgram)))
+	dgram.SetChecksum(^checksum.Checksum(dgram, xsum))
+	return ip6Packet(src.Addr(), dst.Addr(), header.UDPProtocolNumber, dgram)
+}
+
 // udpPacket builds a UDP datagram carrying no checksum, as IPv4 allows.
 func udpPacket(src, dst netip.AddrPort, payload string) []byte {
 	dgram := header.UDP(make([]byte, header.UDPMinimumSize+len(payload)))
@@ -596,6 +710,22 @@ func udpPacket(src, dst netip.AddrPort, payload string) []byte {
 	})
 	copy(dgram.Payload(), payload)
 	return ipPacket(src.Addr(), dst.Addr(), header.UDPProtocolNumber, dgram)
+}
+
+// echo6Request builds a host's echo request over the network, its checksum
+// over the pseudo-header.
+func echo6Request(src, dst netip.Addr, ident, seq uint16, payload string) []byte {
+	msg := header.ICMPv6(make([]byte, header.ICMPv6EchoMinimumSize+len(payload)))
+	msg.SetType(header.ICMPv6EchoRequest)
+	msg.SetIdent(ident)
+	msg.SetSequence(seq)
+	copy(msg.Payload(), payload)
+	msg.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header: msg,
+		Src:    tcpip.AddrFromSlice(src.AsSlice()),
+		Dst:    tcpip.AddrFromSlice(dst.AsSlice()),
+	}))
+	return ip6Packet(src, dst, header.ICMPv6ProtocolNumber, msg)
 }
 
 // icmpPacket is an IPv4 ICMP packet as the tests compare it.
@@ -630,6 +760,113 @@ func decodeICMP(t *testing.T, pkt []byte) icmpPacket {
 		Summed: internetChecksum(pkt[:ip.HeaderLength()]) == 0 &&
 			internetChecksum(msg) == 0,
 	}
+}
+
+// icmp6Packet is an IPv6 ICMP packet as the tests compare it.
+type icmp6Packet struct {
+	Src, Dst netip.Addr
+	Type     header.ICMPv6Type
+	Code     header.ICMPv6Code
+	Ident    uint16
+	Seq      uint16
+	Payload  string
+	// Summed reports whether the checksum is the one the message and the
+	// pseudo-header of the packet's addresses sum to.
+	Summed bool
+}
+
+// decodeICMP6 reads an IPv6 ICMP packet of the network the egress routed.
+func decodeICMP6(t *testing.T, pkt []byte) icmp6Packet {
+	t.Helper()
+	ip := header.IPv6(pkt)
+	if !ip.IsValid(len(pkt)) || ip.NextHeader() != uint8(header.ICMPv6ProtocolNumber) {
+		t.Fatalf("the routed packet %x is no IPv6 ICMP", pkt)
+	}
+	msg := header.ICMPv6(ip.Payload())
+	return icmp6Packet{
+		Src:     addressToNetip(ip.SourceAddress()),
+		Dst:     addressToNetip(ip.DestinationAddress()),
+		Type:    msg.Type(),
+		Code:    msg.Code(),
+		Ident:   msg.Ident(),
+		Seq:     msg.Sequence(),
+		Payload: string(msg.Payload()),
+		Summed: msg.Checksum() == header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+			Header: msg, Src: ip.SourceAddress(), Dst: ip.DestinationAddress(),
+		}),
+	}
+}
+
+// mssOf reads the maximum segment size option a SYN segment carries, zero
+// when it carries none.
+func mssOf(seg header.TCP) uint16 {
+	opts := seg.Options()
+	for len(opts) >= 2 {
+		if opts[0] == header.TCPOptionEOL {
+			break
+		}
+		if opts[0] == header.TCPOptionNOP {
+			opts = opts[1:]
+			continue
+		}
+		if opts[0] == header.TCPOptionMSS && len(opts) >= 4 {
+			return binary.BigEndian.Uint16(opts[2:4])
+		}
+		if opts[1] < 2 {
+			break
+		}
+		opts = opts[opts[1]:]
+	}
+	return 0
+}
+
+// syn6 builds a host's TCP SYN over the network, its checksum over the
+// pseudo-header.
+func syn6(src, dst netip.AddrPort) []byte {
+	seg := header.TCP(make([]byte, header.TCPMinimumSize))
+	seg.Encode(&header.TCPFields{
+		SrcPort:    src.Port(),
+		DstPort:    dst.Port(),
+		SeqNum:     1,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber,
+		tcpip.AddrFromSlice(src.Addr().AsSlice()), tcpip.AddrFromSlice(dst.Addr().AsSlice()),
+		uint16(len(seg)))
+	seg.SetChecksum(^checksum.Checksum(seg, xsum))
+	return ip6Packet(src.Addr(), dst.Addr(), header.TCPProtocolNumber, seg)
+}
+
+// isResetTo reports whether a routed packet is a TCP reset to the host's
+// port, from the port the host dialed.
+func isResetTo(pkt []byte, host, dialed netip.AddrPort) bool {
+	if len(pkt) < header.IPv6MinimumSize || header.IPVersion(pkt) != header.IPv6Version {
+		return false
+	}
+	seg := header.TCP(pkt[header.IPv6MinimumSize:])
+	return len(seg) >= header.TCPMinimumSize &&
+		seg.Flags()&header.TCPFlagRst != 0 &&
+		seg.SourcePort() == dialed.Port() && seg.DestinationPort() == host.Port()
+}
+
+// synAckOf reads the SYN-ACK an IPv4 or IPv6 packet carries, nil for any
+// other segment.
+func synAckOf(pkt []byte) header.TCP {
+	var seg header.TCP
+	if len(pkt) >= header.IPv6MinimumSize && header.IPVersion(pkt) == header.IPv6Version {
+		seg = header.TCP(pkt[header.IPv6MinimumSize:])
+	} else if len(pkt) >= header.IPv4MinimumSize && header.IPVersion(pkt) == header.IPv4Version {
+		seg = header.TCP(pkt[header.IPv4(pkt).HeaderLength():])
+	} else {
+		return nil
+	}
+	if len(seg) < header.TCPMinimumSize ||
+		seg.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagSyn|header.TCPFlagAck {
+		return nil
+	}
+	return seg
 }
 
 // received counts the packets the egress's netstack took in.

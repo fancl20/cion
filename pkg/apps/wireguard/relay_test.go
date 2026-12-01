@@ -920,8 +920,11 @@ func TestRelayAnswersCookiesUnderLoad(t *testing.T) {
 // directory alone, and answering over the path the relayed datagrams
 // arrived on. The host's packet reaches the exit's own address, and the
 // exit's answer, produced by its own services for a host another node owns,
-// enters its host device and returns through the relay. The home node
-// relays every datagram of it and opens none.
+// enters its host device and returns through the relay. The same session
+// carries the overlay's IPv6 as well: the host names the exit by its range
+// of the network, from its own address of it, and the exit's router hands
+// the packet to its default delivery. The home node relays every datagram
+// of it and opens none.
 func TestRelayedSessionCompletes(t *testing.T) {
 	lab := newRelayLab(t)
 	homeIA := addr.MustIAFrom(20, 0xff0000000288)
@@ -966,6 +969,7 @@ func TestRelayedSessionCompletes(t *testing.T) {
 		"public_key=" + exit.PublicKey().String(),
 		"endpoint=" + netip.AddrPortFrom(testHost, home.HostPort()).String(),
 		"allowed_ip=" + netip.PrefixFrom(exitOwn, 32).String(),
+		"allowed_ip=" + Range(exitIA).String(),
 	}, "\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -992,7 +996,35 @@ func TestRelayedSessionCompletes(t *testing.T) {
 		t.Fatal("the exit's answer never reached the host")
 	}
 
-	allowed := []string{netip.PrefixFrom(hostAddr, 32).String()}
+	// The host names the exit by its range: its packet, from its address of
+	// the network to an internet destination inside the exit's range, rides
+	// the session unopened — the exit's host device admitting the source
+	// under the address it holds for the host — and the exit's router hands
+	// it to the default delivery, the node's to exit. (The answer rides the
+	// mesh back to the host's node by range; the router tests cover that
+	// rule, and this lab stands no mesh device.)
+	exited := make(chan []byte, 4)
+	t.Cleanup(exit.Router().DeliverDefault(func(pkt []byte) {
+		exited <- slices.Clone(pkt)
+	}))
+	internet := netip.MustParseAddr("198.51.100.7")
+	hostOfNetwork, exitOfNetwork := Address(homeIA, hostAddr), Address(exitIA, internet)
+	hostPipe.inbound <- ip6Packet(t, hostOfNetwork, exitOfNetwork, []byte("to the internet"))
+	select {
+	case pkt := <-exited:
+		if got := header.IPv6(pkt); addressToNetip(got.SourceAddress()) != hostOfNetwork ||
+			addressToNetip(got.DestinationAddress()) != exitOfNetwork ||
+			string(pkt[header.IPv6MinimumSize:]) != "to the internet" {
+			t.Errorf("the exit's default delivery received %x", pkt)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the host's packet naming the exit never reached the exit's default delivery")
+	}
+
+	allowed := []string{
+		netip.PrefixFrom(hostAddr, 32).String(),
+		netip.PrefixFrom(hostOfNetwork, 128).String(),
+	}
 	if diff := cmp.Diff(devicePeer{Endpoint: "relay:" + homeIA.String(), Handshaken: true, AllowedIPs: allowed},
 		devicePeers(t, exit.hosts.dev)[hostPub.String()]); diff != "" {
 		t.Errorf("the exit's peer for the host (-want +got):\n%s", diff)
@@ -1002,8 +1034,8 @@ func TestRelayedSessionCompletes(t *testing.T) {
 		t.Errorf("the home node's peer for the host (-want +got):\n%s", diff)
 	}
 	counts := home.Counters()
-	if got := counts["wireguard.relayed_datagrams_total"]; got < 4 {
-		t.Errorf("the home node relayed %d datagrams, want the handshake's two and a transport each way", got)
+	if got := counts["wireguard.relayed_datagrams_total"]; got < 5 {
+		t.Errorf("the home node relayed %d datagrams, want the handshake's two, a transport each way, and the network's own", got)
 	}
 	if got := counts["wireguard.relay_drops_total"]; got != 0 {
 		t.Errorf("the home node's relay dropped %d datagrams, want none", got)

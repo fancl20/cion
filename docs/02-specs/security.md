@@ -18,13 +18,20 @@ and [RFC 8174](https://www.ietf.org/rfc/rfc8174.txt).
 A CION node enforces five distinct external boundaries:
 
 1.  **Endhost to home node:** Endhost sessions addressed to remote exit nodes
-    (or remote node peers) crossing the home node MUST remain encrypted
-    end-to-end under the host's WireGuard session so the relaying home node
-    possesses no keys to decrypt them, while cross-node host-to-host packets
-    traverse encrypted node-to-node WireGuard mesh tunnels between the
-    communicating hosts' home nodes. Endhost coordination login MUST
-    authenticate the founding core over WebPKI TLS and bind the host's Tailscale
-    machine key over the coordination channel.
+    (or remote node peers) by their WireGuard keys crossing the home node
+    MUST remain encrypted end-to-end under the host's WireGuard session so
+    the relaying home node possesses no keys to decrypt them, while
+    cross-node host-to-host packets traverse encrypted node-to-node WireGuard
+    mesh tunnels between the communicating hosts' home nodes. A packet a host
+    addresses into the overlay's IPv6 network names an exit by address
+    instead of by key: the node the host enters through ends the host's
+    session for it and MUST carry the packet by the range its destination
+    names — over a mesh tunnel to the node holding the range, or to its own
+    default delivery when it holds the range itself — as a site's gateway
+    carries its site's traffic. Every node MUST route an overlay packet only
+    from a source the tunnel that carried it admits for its peer. Endhost
+    coordination login MUST authenticate the founding core over WebPKI TLS
+    and bind the host's Tailscale machine key over the coordination channel.
 2.  **Node to founding core (`webpki` channel):** A joining node's initial fetch
     of the founding core's base TRC MUST be authenticated via WebPKI TLS (even
     when carried over an unverified reversed bootstrap beacon route). Once the

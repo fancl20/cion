@@ -6,7 +6,13 @@
 // application's router: the hosts' internet-bound packets arrive through the
 // default delivery, the own address's through an address delivery, and every
 // packet the netstack and the relay produce leaves through Route toward the
-// host it answers.
+// host it answers. The internet-bound packets come in two shapes, each
+// carrying the IPv4 destination in its address: an IPv4 packet for a
+// destination outside the tailnet, and an IPv6 packet for the node's own
+// range of the network, its transport header directly behind the IPv6
+// header — a client naming the node its exit. The egress treats the two
+// shapes alike: it opens each flow toward the IPv4 destination, refuses the
+// tailnet and the node's loopback, and answers in the shape it came.
 package egress
 
 import (
@@ -26,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -71,10 +78,10 @@ const nicID tcpip.NICID = 1
 // is a monotonic total since start.
 type counters struct {
 	// droppedPackets counts the packets the egress dropped and the flows it
-	// refused: a packet that is no IPv4, a loopback destination, a protocol
-	// it carries none of, an echo request the relay cannot carry or past the
-	// echo bound, a flow toward the tailnet or past the flow bound, and a
-	// flow whose outbound leg failed.
+	// refused: a packet that is neither IPv4 nor of the network, a loopback
+	// destination, a protocol it carries none of, an echo request the relay
+	// cannot carry or past the echo bound, a flow toward the tailnet or past
+	// the flow bound, and a flow whose outbound leg failed.
 	droppedPackets atomic.Int64
 }
 
@@ -88,8 +95,9 @@ type Config struct {
 	Tailnet *bus.Topic[bus.TailnetState]
 	// Internet is the integration harness's stand-in for the internet: the
 	// address a flow's outbound leg — the TCP dial, the UDP socket's peer —
-	// reaches for each destination a host addresses, while the netstack
-	// still answers the host from the destination it addressed. Nil
+	// reaches for each IPv4 destination a packet names, the one a host
+	// addresses or the one an address of the network carries, while the
+	// netstack still answers the host from the destination it addressed. Nil
 	// reaches each destination itself.
 	Internet func(netip.AddrPort) netip.AddrPort
 
@@ -169,16 +177,19 @@ type App struct {
 	closeOnce sync.Once
 }
 
-// New assembles the application: the netstack's IPv4 NIC on a link the
-// borrowed router feeds, promiscuous and spoofing so a flow to any
-// destination ends on it, its TCP tuned for long lossy paths, the tailnet its
-// one route — every packet the netstack writes answers a host — and the
-// forwarders taking each TCP and UDP flow no endpoint of its own holds. The
+// New assembles the application: the netstack's NIC on a link the borrowed
+// router feeds, IPv4 and IPv6, promiscuous and spoofing so a flow to any
+// destination ends on it and is answered from that destination, its TCP tuned
+// for long lossy paths, the tailnet and the network its routes — every packet
+// the netstack writes answers a host — and the forwarders taking each TCP and
+// UDP flow no endpoint of its own holds. The
 // deliveries wait for Run. A failed assembly destroys the netstack it
 // created.
 func New(cfg Config) (*App, error) {
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocol, ipv6.NewProtocol,
+		},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 	a := &App{
@@ -247,7 +258,14 @@ func (a *App) assemble() error {
 		Address:   tcpip.AddrFrom4(wireguard.Tailnet.Masked().Addr().As4()),
 		PrefixLen: wireguard.Tailnet.Bits(),
 	}
-	a.stack.SetRouteTable([]tcpip.Route{{Destination: tailnet.Subnet(), NIC: nicID}})
+	network := tcpip.AddressWithPrefix{
+		Address:   tcpip.AddrFromSlice(wireguard.Network.Masked().Addr().AsSlice()),
+		PrefixLen: wireguard.Network.Bits(),
+	}
+	a.stack.SetRouteTable([]tcpip.Route{
+		{Destination: tailnet.Subnet(), NIC: nicID},
+		{Destination: network.Subnet(), NIC: nicID},
+	})
 	a.stack.SetTransportProtocolHandler(tcp.ProtocolNumber,
 		tcp.NewForwarder(a.stack, 0, a.bound, a.forwardTCP).HandlePacket)
 	a.stack.SetTransportProtocolHandler(udp.ProtocolNumber,
@@ -428,27 +446,42 @@ func (a *App) Close() {
 	})
 }
 
-// deliverDefault takes a packet the host device decrypted for a destination
-// outside the tailnet: a loopback destination drops and counts, TCP and UDP
-// enter the netstack's forwarders, ICMP the echo relay, and every other
-// protocol drops and counts. The node's loopback serves no host: no client
-// takes an answer from a loopback source, so a flow there would reach the
-// node's local services one way alone. ICMP never enters the netstack from
-// here: promiscuous, it would answer a ping as the internet destination.
+// deliverDefault takes a packet for the internet: one the host device
+// decrypted for an IPv4 destination outside the tailnet, or one any device
+// decrypted for the node's own range of the network — an IPv6 packet carrying
+// the IPv4 destination in its address. A loopback destination drops and
+// counts; TCP and UDP enter the netstack's forwarders, ICMP the echo relay,
+// and every other protocol drops and counts — an IPv6 packet outside the
+// network among them, and an IPv6 packet with an extension header ahead of
+// its transport header, which reads as another protocol. The node's loopback
+// serves no host: no client takes an answer from a loopback source, so a
+// flow there would reach the node's local services one way alone. ICMP never
+// enters the netstack from here: promiscuous, it would answer a ping as the
+// internet destination.
 func (a *App) deliverDefault(pkt []byte) {
-	if !isIPv4(pkt) {
+	var dst netip.Addr
+	var protocol tcpip.TransportProtocolNumber
+	switch {
+	case isIPv4(pkt):
+		ip := header.IPv4(pkt)
+		dst = addressToNetip(ip.DestinationAddress())
+		protocol = ip.TransportProtocol()
+	case isOfNetwork(pkt):
+		ip := header.IPv6(pkt)
+		dst, protocol = wireguard.Embedded(addressToNetip(ip.DestinationAddress())),
+			tcpip.TransportProtocolNumber(ip.NextHeader())
+	default:
 		a.cnt.droppedPackets.Add(1)
 		return
 	}
-	ip := header.IPv4(pkt)
-	if addressToNetip(ip.DestinationAddress()).IsLoopback() {
+	if dst.IsLoopback() {
 		a.cnt.droppedPackets.Add(1)
 		return
 	}
-	switch ip.TransportProtocol() {
+	switch protocol {
 	case tcp.ProtocolNumber, udp.ProtocolNumber:
 		a.inject(pkt)
-	case header.ICMPv4ProtocolNumber:
+	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
 		a.relayEcho(pkt)
 	default:
 		a.cnt.droppedPackets.Add(1)
@@ -472,15 +505,31 @@ func (a *App) deliverOwn(pkt []byte) {
 	}
 }
 
-// isIPv4 reports whether the packet carries an IPv4 header: the egress
-// serves IPv4 alone.
+// isIPv4 reports whether the packet carries an IPv4 header.
 func isIPv4(pkt []byte) bool {
 	return len(pkt) >= header.IPv4MinimumSize && header.IPVersion(pkt) == header.IPv4Version
 }
 
-// inject hands one packet to the netstack.
+// isOfNetwork reports whether the packet is of the overlay's network: an
+// IPv6 packet whose destination lies in the network, an IPv4 address in the
+// last of its bits.
+func isOfNetwork(pkt []byte) bool {
+	if len(pkt) < header.IPv6MinimumSize ||
+		header.IPVersion(pkt) != header.IPv6Version {
+		return false
+	}
+	dst := addressToNetip(header.IPv6(pkt).DestinationAddress())
+	return wireguard.Network.Contains(dst)
+}
+
+// inject hands one packet to the netstack, as the family its header
+// declares: IPv4, or IPv6 for a packet of the network.
 func (a *App) inject(pkt []byte) {
-	a.link.InjectInbound(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{
+	protocol := ipv4.ProtocolNumber
+	if header.IPVersion(pkt) == header.IPv6Version {
+		protocol = ipv6.ProtocolNumber
+	}
+	a.link.InjectInbound(protocol, stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(pkt),
 	}))
 }

@@ -129,8 +129,8 @@ type Environment struct {
 	// WebPKI. The zero value derives everything from Domain.
 	Relay RelayPlacement
 	// Internet is the integration harness's stand-in for the internet: the
-	// address the egress's outbound legs reach for each destination a host
-	// addresses. Nil reaches each destination itself.
+	// address the egress's outbound legs reach for each IPv4 destination a
+	// packet names. Nil reaches each destination itself.
 	Internet func(netip.AddrPort) netip.AddrPort
 	// DirectoryPacing overrides the directory's publish and fetch cadence;
 	// zero keeps the production constants.

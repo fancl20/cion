@@ -239,7 +239,7 @@ func New(cfg Config) (*App, error) {
 		mesh:      mesh,
 		relay:     relay,
 		host:      newHostSocket(cfg.HostConn, relay, cnt),
-		router:    newRouter(OverlayMTU, cnt),
+		router:    newRouter(OverlayMTU, cfg.IA, cnt),
 		meshPeers: make(map[addr.IA]*meshPeer),
 		hostPeers: make(map[PublicKey]HostEntry),
 		assigned:  make(chan struct{}),
@@ -383,7 +383,8 @@ func (a *App) startHostDevice() error {
 
 // newMeshDevice builds one directory peer's mesh device: the node's key pair,
 // and the peer's entry as its endpoint and allowed IPs — its overlay slice
-// alone, for the mesh carries tailnet traffic and nothing else.
+// and its range of the network, for the mesh carries the tailnet's IPv4
+// packets and the network's IPv6 ones and nothing else.
 func (a *App) newMeshDevice(entry Entry) (*meshPeer, error) {
 	bind := newMeshBind(a.mesh)
 	pipe := newPipe("mesh-"+entry.IA.String(), OverlayMTU, a.cnt)
@@ -394,6 +395,7 @@ func (a *App) newMeshDevice(entry Entry) (*meshPeer, error) {
 	ipc.WriteString("public_key=" + entry.PublicKey.String() + "\n")
 	ipc.WriteString("endpoint=" + endpointString(entry.IA) + "\n")
 	ipc.WriteString("allowed_ip=" + entry.Overlay.String() + "\n")
+	ipc.WriteString("allowed_ip=" + Range(entry.IA).String() + "\n")
 	ipc.WriteString("persistent_keepalive_interval=" +
 		strconv.Itoa(int(PersistentKeepalive.Seconds())) + "\n")
 	if err := dev.IpcSet(ipc.String()); err != nil {
@@ -412,8 +414,9 @@ func (a *App) newMeshDevice(entry Entry) (*meshPeer, error) {
 // applyDirectory diffs a fetched directory against the mesh devices and the
 // one host device: new mesh peers gain a device, departed peers lose theirs
 // and their router entries; every host entry becomes a host device peer — a
-// new key gains its /32, a departed key loses it — the same diff shape the
-// node entries give the mesh, and the node entries key the relay's checkers.
+// new key gains its /32 and its address of the network, a departed key loses
+// them — the same diff shape the node entries give the mesh, and the node
+// entries key the relay's checkers.
 // A later milestone's host removal arrives as this same diff. A new peer's
 // drain joins the application's wait group and returns when ctx ends or the
 // peer departs. The directory's entries beside the node's slice become the
@@ -458,7 +461,8 @@ func (a *App) applyDirectory(ctx context.Context, directory Directory) {
 
 // applyHostEntries programs the host device from every host entry the
 // directory holds — the entries the coordination registry distributes — each
-// with its /32, so the node accepts a session from any host. The IPC diff
+// with its /32 and its address of the network, so the node accepts a session
+// from any host and the packets a host sends from either address. The IPC diff
 // adds the new keys and removes the departed ones, so a surviving peer's
 // cached endpoint — the leg its datagrams last arrived on, UDP, DERP, or
 // relay — survives the programming.
@@ -477,6 +481,8 @@ func (a *App) applyHostEntries(hosts []HostEntry) {
 		}
 		ipc.WriteString("public_key=" + key.String() + "\n")
 		ipc.WriteString("allowed_ip=" + netip.PrefixFrom(host.Addr, 32).String() + "\n")
+		ofNetwork := netip.PrefixFrom(Address(host.IA, host.Addr), 128)
+		ipc.WriteString("allowed_ip=" + ofNetwork.String() + "\n")
 	}
 	for key := range a.hostPeers {
 		if _, ok := all[key]; ok {
@@ -508,20 +514,25 @@ func (a *App) applyHostEntries(hosts []HostEntry) {
 
 // rebuildLocked recomposes the router table from the devices; the
 // application's mutex serializes rebuilds with the device set. The table
-// holds every directory host on the host device, the owned marked as the
-// hosts forwarded packets reach, and each node entry's slice to its mesh
-// device — longest prefix first.
+// holds every directory host on the host device under both its addresses,
+// the owned marked as the hosts forwarded packets reach, and each node
+// entry's slice and range to its mesh device — longest prefix first.
 func (a *App) rebuildLocked() {
-	nets := make([]route, 0, len(a.meshPeers))
+	nets := make([]route, 0, 2*len(a.meshPeers))
 	for _, peer := range a.meshPeers {
-		nets = append(nets, route{prefix: peer.entry.Overlay, dst: peer.pipe})
+		nets = append(nets,
+			route{prefix: peer.entry.Overlay, dst: peer.pipe},
+			route{prefix: Range(peer.entry.IA), dst: peer.pipe})
 	}
 	var hostPipe *pipe
 	var hosts []hostRoute
 	if a.hosts != nil {
 		hostPipe = a.hosts.pipe
 		for _, host := range a.hostPeers {
-			hosts = append(hosts, hostRoute{addr: host.Addr, owned: host.IA.Equal(a.cfg.IA)})
+			owned := host.IA.Equal(a.cfg.IA)
+			hosts = append(hosts,
+				hostRoute{addr: host.Addr, owned: owned},
+				hostRoute{addr: Address(host.IA, host.Addr), owned: owned})
 		}
 	}
 	a.router.rebuild(hostPipe, hosts, nets)

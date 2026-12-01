@@ -123,9 +123,10 @@ type NodeConfig struct {
 	// it refuses to load off the founding core.
 	Admission enrollauth.AdmissionAuthorizer
 	// Internet is the integration harness's stand-in for the internet: the
-	// address the egress's outbound legs reach for each destination a host
-	// addresses through the node as its exit. Nil reaches each destination
-	// itself; the daemon never sets it.
+	// address the egress's outbound legs reach for each IPv4 destination a
+	// host addresses through the node as its exit, or an address of the
+	// network carries. Nil reaches each destination itself; the daemon never
+	// sets it.
 	Internet func(netip.AddrPort) netip.AddrPort
 
 	// Pacing shortens the loops' periods; zero values keep the production

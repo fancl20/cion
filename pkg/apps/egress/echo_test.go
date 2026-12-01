@@ -262,26 +262,3 @@ func TestDropsLoopbackDestinations(t *testing.T) {
 		t.Errorf("flows held = %d, want none", got)
 	}
 }
-
-// TestIPv6NeverEnters checks the egress serves IPv4 alone: an IPv6 packet
-// on either delivery drops and counts, never entering the netstack.
-func TestIPv6NeverEnters(t *testing.T) {
-	l := newLab(t, nil)
-	l.claim(t)
-	ipv6 := make([]byte, header.IPv6MinimumSize+8)
-	header.IPv6(ipv6).Encode(&header.IPv6Fields{
-		PayloadLength:     8,
-		TransportProtocol: header.UDPProtocolNumber,
-		HopLimit:          64,
-	})
-
-	before := received(l.app)
-	l.app.deliverDefault(ipv6)
-	l.app.deliverOwn(ipv6)
-	if got := l.app.cnt.droppedPackets.Load(); got != 2 {
-		t.Errorf("dropped = %d, want both IPv6 packets", got)
-	}
-	if got := received(l.app); got != before {
-		t.Errorf("the netstack took in %d packets, want none", got-before)
-	}
-}

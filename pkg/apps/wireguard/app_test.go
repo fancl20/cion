@@ -463,18 +463,26 @@ func TestWireguardAppliesDirectoryDiff(t *testing.T) {
 		t.Fatalf("departed peer kept its device: %v", a.meshPeers)
 	}
 
-	// The router table follows: the surviving peer's subnet routes to its
-	// device, and the departed peer's entries are gone. (Packet delivery
-	// itself the router tests cover; a live device's reader would consume
-	// anything routed here before a test could observe it.)
-	if len(a.router.nets) != 1 {
-		t.Fatalf("router holds %d mesh routes, want 1", len(a.router.nets))
+	// The router table follows: the surviving peer's slice and its range of
+	// the network route to its device — the departed peer's gone — and its
+	// device admits both. (Packet delivery itself the router tests cover; a
+	// live device's reader would consume anything routed here before a test
+	// could observe it.)
+	survivor := a.meshPeers[peer2]
+	if len(a.router.nets) != 2 {
+		t.Fatalf("router holds %d mesh routes, want the survivor's two", len(a.router.nets))
 	}
-	if got := a.router.nets[0].prefix; got.String() != e2.Overlay.String() {
-		t.Errorf("mesh route = %s, want the survivor's %s", got, e2.Overlay)
+	for i, want := range []netip.Prefix{e2.Overlay, Range(peer2)} {
+		if got := a.router.nets[i].prefix; got != want {
+			t.Errorf("mesh route %d = %s, want the survivor's %s", i, got, want)
+		}
+		if a.router.nets[i].dst != survivor.pipe {
+			t.Errorf("mesh route %d does not point at the survivor's device", i)
+		}
 	}
-	if a.router.nets[0].dst != a.meshPeers[peer2].pipe {
-		t.Error("the mesh route does not point at the survivor's device")
+	wantIPs := []string{e2.Overlay.String(), Range(peer2).String()}
+	if got := devicePeers(t, survivor.dev)[e2.PublicKey.String()].AllowedIPs; !slices.Equal(got, wantIPs) {
+		t.Errorf("the survivor's allowed IPs = %v, want %v", got, wantIPs)
 	}
 }
 
@@ -554,10 +562,10 @@ func devicePeers(t *testing.T, dev *device.Device) map[string]devicePeer {
 }
 
 // TestWireguardAppliesHostEntries checks the host device's diff: every host
-// entry the directory holds gains its /32 on the one host device — a
-// foreign-owned one too, for every node serves every host — and a departed
-// key loses it, while the router forwards to the owned hosts alone and the
-// snapshot lists them.
+// entry the directory holds gains its /32 and its address of the network on
+// the one host device — a foreign-owned one too, for every node serves every
+// host — and a departed key loses them, while the router forwards to the
+// owned hosts alone under both addresses and the snapshot lists them.
 func TestWireguardAppliesHostEntries(t *testing.T) {
 	ia := addr.MustIAFrom(20, 0xff0000000221)
 	other := addr.MustIAFrom(20, 0xff0000000233)
@@ -603,8 +611,21 @@ func TestWireguardAppliesHostEntries(t *testing.T) {
 		slices.Sort(v.Snapshot)
 		return v
 	}
+	// forwarded lists the addresses the router forwards for the hosts: each
+	// one's tailnet address and its address of the network, sorted.
+	forwarded := func(hosts ...HostEntry) []string {
+		var out []string
+		for _, h := range hosts {
+			out = append(out, h.Addr.String(), Address(h.IA, h.Addr).String())
+		}
+		slices.Sort(out)
+		return out
+	}
 	peerOf := func(h HostEntry) devicePeer {
-		return devicePeer{AllowedIPs: []string{netip.PrefixFrom(h.Addr, 32).String()}}
+		return devicePeer{AllowedIPs: []string{
+			netip.PrefixFrom(h.Addr, 32).String(),
+			netip.PrefixFrom(Address(h.IA, h.Addr), 128).String(),
+		}}
 	}
 
 	for _, step := range []struct {
@@ -625,7 +646,7 @@ func TestWireguardAppliesHostEntries(t *testing.T) {
 				foreign.PublicKey.String(): peerOf(foreign),
 				h1.PublicKey.String():      peerOf(h1),
 			},
-			Forwarded: []string{h1.Addr.String()},
+			Forwarded: forwarded(h1),
 			Snapshot:  []string{h1.PublicKey.String()},
 		},
 	}, {
@@ -636,7 +657,7 @@ func TestWireguardAppliesHostEntries(t *testing.T) {
 				h1.PublicKey.String(): peerOf(h1),
 				h2.PublicKey.String(): peerOf(h2),
 			},
-			Forwarded: []string{h1.Addr.String(), h2.Addr.String()},
+			Forwarded: forwarded(h1, h2),
 			Snapshot:  []string{h1.PublicKey.String(), h2.PublicKey.String()},
 		},
 	}, {
@@ -644,7 +665,7 @@ func TestWireguardAppliesHostEntries(t *testing.T) {
 		hosts: []HostEntry{h2},
 		want: view{
 			Device:    map[string]devicePeer{h2.PublicKey.String(): peerOf(h2)},
-			Forwarded: []string{h2.Addr.String()},
+			Forwarded: forwarded(h2),
 			Snapshot:  []string{h2.PublicKey.String()},
 		},
 	}} {

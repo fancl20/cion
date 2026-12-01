@@ -263,7 +263,24 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
     paths, with the host's home node relaying encrypted WireGuard sessions to
     remote exit nodes without terminating the host's end-to-end WireGuard
     cryptography.
+*   The `wireguard` mesh MUST carry two address families: the tailnet's IPv4,
+    and an IPv6 network in which every node holds a range derived from its
+    ISD-AS alone — no directory field assigns it — each address of a range
+    carrying an IPv4 address in its last 32 bits. Every mesh peer MUST admit
+    its node's slice and range as allowed addresses, and every host peer its
+    tailnet address and its address inside its owning node's range. A node
+    MUST route an IPv6 packet by the range its destination names: to the
+    mesh tunnel of the node holding the range, or — for the node's own range
+    — to the default delivery once a device decrypted it. The host device
+    MUST receive an address of the network for a host the node owns alone;
+    every other such address MUST ride to the node whose range holds it.
 *   Nodes running `egress` MUST terminate authorized exit TCP/UDP flows in a
     userspace netstack (and `mihomo` when loaded MUST expose per-exit proxy
     selection to attached hosts) without requiring host kernel forwarding
-    privileges.
+    privileges. The egress MUST treat the flows of both address families
+    alike — an IPv4 packet for a destination outside the tailnet, and an
+    IPv6 packet addressed into its node's own range with its transport
+    header directly behind the IPv6 header — by one rule: opened toward the
+    IPv4 address the packet names, answered from the address the flow was
+    addressed by, and refused when its IPv4 destination lies in the tailnet
+    or on the node's loopback.

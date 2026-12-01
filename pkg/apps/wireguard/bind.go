@@ -4,9 +4,11 @@
 // device whose peers the registry's host entries program — nodes tunnel to
 // each other through a WireGuard transport (conn.Bind) on the path library's
 // SCION socket, and an in-process router forwards between the tunnels over
-// packet pipes, the surface a resident service application borrows. The
-// application publishes its entry to the directory the core node's application
-// serves, authenticated by TRC-anchored certificate chains.
+// packet pipes, the surface a resident service application borrows: the
+// tailnet's IPv4 beside the network's IPv6, an address of the network naming
+// by its range the node that holds it. The application publishes its entry
+// to the directory the core node's application serves, authenticated by
+// TRC-anchored certificate chains.
 package wireguard
 
 import (

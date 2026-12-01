@@ -6,13 +6,33 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/scionproto/scion/pkg/addr"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
+// testIA is the node the router tests route for.
+var testIA = addr.MustIAFrom(20, 0xff0000000001)
+
 // netipToAddress converts an overlay address for a netstack header.
 func netipToAddress(ip netip.Addr) tcpip.Address {
 	return tcpip.AddrFromSlice(ip.AsSlice())
+}
+
+// ip6Packet builds a minimal IPv6 packet between two addresses of the
+// network, a host's beside a destination a client names an exit by.
+func ip6Packet(t *testing.T, src, dst netip.Addr, payload []byte) []byte {
+	t.Helper()
+	pkt := make([]byte, header.IPv6MinimumSize+len(payload))
+	ipHdr := header.IPv6(pkt)
+	ipHdr.Encode(&header.IPv6Fields{
+		PayloadLength: uint16(len(payload)),
+		HopLimit:      64,
+		SrcAddr:       netipToAddress(src),
+		DstAddr:       netipToAddress(dst),
+	})
+	copy(pkt[header.IPv6MinimumSize:], payload)
+	return pkt
 }
 
 // ipPacket builds a minimal IPv4 packet between two overlay addresses; proto
@@ -72,7 +92,7 @@ func landed(pipes ...*pipe) string {
 // unroutable.
 func TestRouterRoutesByDestination(t *testing.T) {
 	cnt := &counters{}
-	r := newRouter(OverlayMTU, cnt)
+	r := newRouter(OverlayMTU, testIA, cnt)
 	hostDev := newPipe("host", OverlayMTU, cnt)
 	meshA := newPipe("mesh-a", OverlayMTU, cnt)
 	meshB := newPipe("mesh-b", OverlayMTU, cnt)
@@ -126,7 +146,7 @@ func TestRouterRoutesByDestination(t *testing.T) {
 // unroutable again, the service's assembly the only thing that routes it.
 func TestRouterDeliversServedAddress(t *testing.T) {
 	cnt := &counters{}
-	r := newRouter(OverlayMTU, cnt)
+	r := newRouter(OverlayMTU, testIA, cnt)
 	hostDev := newPipe("host", OverlayMTU, cnt)
 	mesh := newPipe("mesh", OverlayMTU, cnt)
 	host := netip.MustParseAddr("100.64.1.10")
@@ -194,7 +214,7 @@ func TestRouterDeliversServedAddress(t *testing.T) {
 // it always has.
 func TestRouterDeliversTheDefault(t *testing.T) {
 	cnt := &counters{}
-	r := newRouter(OverlayMTU, cnt)
+	r := newRouter(OverlayMTU, testIA, cnt)
 	hostDev := newPipe("host", OverlayMTU, cnt)
 	mesh := newPipe("mesh", OverlayMTU, cnt)
 	host := netip.MustParseAddr("100.64.1.10")
@@ -247,7 +267,7 @@ func TestRouterDeliversTheDefault(t *testing.T) {
 // the directory: a host the rebuild drops routes by slice again.
 func TestRouterRoutesOwnPacketsToEveryHost(t *testing.T) {
 	cnt := &counters{}
-	r := newRouter(OverlayMTU, cnt)
+	r := newRouter(OverlayMTU, testIA, cnt)
 	hostDev := newPipe("host", OverlayMTU, cnt)
 	mesh := newPipe("mesh", OverlayMTU, cnt)
 	own := netip.MustParseAddr("100.64.1.1")
@@ -291,7 +311,7 @@ func TestRouterRoutesOwnPacketsToEveryHost(t *testing.T) {
 // than the constant is dropped, never sent.
 func TestRouterDropsOversized(t *testing.T) {
 	cnt := &counters{}
-	r := newRouter(OverlayMTU, cnt)
+	r := newRouter(OverlayMTU, testIA, cnt)
 	dst := newPipe("dst", OverlayMTU, cnt)
 	host := netip.MustParseAddr("100.64.1.10")
 	r.rebuild(dst, []hostRoute{{addr: host, owned: true}}, nil)
@@ -304,10 +324,126 @@ func TestRouterDropsOversized(t *testing.T) {
 	}
 	assertNothing(t, dst)
 
-	// A non-IPv4 packet drops as well.
+	// A packet too short for the IPv6 header it declares drops as well.
 	r.route([]byte{0x60, 0, 0, 0, 0, 0, 0, 0})
 	if dropped := cnt.droppedPackets.Load(); dropped < 2 {
-		t.Error("a non-IPv4 packet was not dropped")
+		t.Error("a packet too short for its IPv6 header was not dropped")
 	}
 	assertNothing(t, dst)
+}
+
+// TestRouterCarriesTheNetworksPackets checks the overlay's IPv6 side, where
+// a destination names a node by its range: a host's packet rides the mesh
+// device of the node whose range holds the destination, the node's own range
+// excepted — those the default delivery takes, from a host and from the mesh
+// alike — while a reply to one of the node's own hosts at its address of the
+// network reaches the host device, a served address of the network its
+// delivery, and a reply to another node's host rides back to that node by
+// range: a client that named the node its exit holds no session here. A
+// range no device holds and a destination outside the network count
+// unroutable from a mesh device; a host's IPv6 destination outside the
+// network takes the default as an IPv4 one outside the tailnet does; and the
+// node's own packets never take it. Without the default the node's own range
+// counts unroutable.
+func TestRouterCarriesTheNetworksPackets(t *testing.T) {
+	cnt := &counters{}
+	r := newRouter(OverlayMTU, testIA, cnt)
+	hostDev := newPipe("host", OverlayMTU, cnt)
+	meshA := newPipe("mesh-a", OverlayMTU, cnt)
+	meshB := newPipe("mesh-b", OverlayMTU, cnt)
+	peerA := addr.MustIAFrom(20, 0xff0000000002)
+	peerB := addr.MustIAFrom(20, 0xff0000000003)
+	stranger := addr.MustIAFrom(20, 0xff0000000009)
+	site := netip.MustParseAddr("192.168.1.5")
+	internet := netip.MustParseAddr("198.51.100.7")
+	owned := netip.MustParseAddr("100.64.1.10")
+	ownedOfNetwork := Address(testIA, owned)
+	foreignOfNetwork := Address(peerA, netip.MustParseAddr("100.64.2.10"))
+	served := Address(testIA, netip.MustParseAddr("192.0.2.9"))
+	r.rebuild(hostDev,
+		[]hostRoute{
+			{addr: owned, owned: true}, {addr: ownedOfNetwork, owned: true},
+			{addr: foreignOfNetwork},
+		},
+		[]route{{prefix: Range(peerA), dst: meshA}, {prefix: Range(peerB), dst: meshB}})
+
+	var at string
+	undoDefault := r.DeliverDefault(func([]byte) { at = "default" })
+	undoServed := r.Deliver(served, func([]byte) { at = "served" })
+	// where sends a packet and names where it landed: a delivery, a pipe,
+	// or nowhere.
+	where := func(send func()) string {
+		at = ""
+		send()
+		if at != "" {
+			return at
+		}
+		return landed(hostDev, meshA, meshB)
+	}
+	for _, step := range []struct {
+		name string
+		send func()
+		want string
+	}{
+		{"a host naming a far exit",
+			func() { r.routeFromHost(ip6Packet(t, ownedOfNetwork, Address(peerA, internet), nil)) },
+			"mesh-a"},
+		{"a host naming another far exit",
+			func() { r.routeFromHost(ip6Packet(t, ownedOfNetwork, Address(peerB, internet), nil)) },
+			"mesh-b"},
+		{"a reply the exit wrote toward a site's device",
+			func() { r.Route(ip6Packet(t, Address(testIA, internet), Address(peerA, site), nil)) },
+			"mesh-a"},
+		{"the mesh handing the node a packet its range names",
+			func() { r.route(ip6Packet(t, Address(peerA, site), Address(testIA, internet), nil)) },
+			"default"},
+		{"a host naming the node its own exit",
+			func() { r.routeFromHost(ip6Packet(t, ownedOfNetwork, Address(testIA, internet), nil)) },
+			"default"},
+		{"a reply to a host's address of the network",
+			func() { r.route(ip6Packet(t, Address(testIA, internet), ownedOfNetwork, nil)) },
+			"host"},
+		{"the node's own packet for its own host's address of the network",
+			func() { r.Route(ip6Packet(t, Address(peerA, site), ownedOfNetwork, nil)) },
+			"host"},
+		{"the exit's answer to a client of another node, by range",
+			func() { r.Route(ip6Packet(t, Address(testIA, internet), foreignOfNetwork, nil)) },
+			"mesh-a"},
+		{"a served address of the network, over its range's exit",
+			func() { r.route(ip6Packet(t, Address(peerA, site), served, nil)) },
+			"served"},
+		{"a range no device holds",
+			func() { r.route(ip6Packet(t, Address(peerA, site), Address(stranger, internet), nil)) },
+			""},
+		{"a destination outside the network, from the mesh",
+			func() { r.route(ip6Packet(t, Address(peerA, site), netip.MustParseAddr("2001:db8::1"), nil)) },
+			""},
+		{"a destination outside the network, from a host",
+			func() { r.routeFromHost(ip6Packet(t, ownedOfNetwork, netip.MustParseAddr("2001:db8::1"), nil)) },
+			"default"},
+		{"the node's own packet for its own range",
+			func() { r.Route(ip6Packet(t, Address(peerA, site), Address(testIA, internet), nil)) },
+			""},
+	} {
+		if got := where(step.send); got != step.want {
+			t.Errorf("%s landed at %q, want %q", step.name, got, step.want)
+		}
+	}
+	if got := cnt.unroutablePackets.Load(); got != 3 {
+		t.Errorf("unroutable = %d, want the three no route claims", got)
+	}
+
+	// Without the default the node's own range counts unroutable: the mesh's
+	// packet and the host's.
+	undoDefault()
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, internet), nil))
+	r.routeFromHost(ip6Packet(t, ownedOfNetwork, Address(testIA, internet), nil))
+	if got := cnt.unroutablePackets.Load(); got != 5 {
+		t.Errorf("unroutable = %d without the default, want 5", got)
+	}
+	undoServed()
+	r.route(ip6Packet(t, Address(peerA, site), served, nil))
+	if got := cnt.unroutablePackets.Load(); got != 6 {
+		t.Errorf("unroutable = %d once the served address's delivery undid, want 6", got)
+	}
 }

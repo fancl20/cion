@@ -12,12 +12,23 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/fancl20/cion/pkg/apps/wireguard"
 )
+
+// destination reads the internet destination a forwarder request names: the
+// IPv4 address the request's local address carries — the one a host
+// addressed, or the one inside an address of the network — beside the port,
+// and the address the netstack answers the host from, the request's own.
+func destination(id stack.TransportEndpointID) (dst, target netip.AddrPort) {
+	local := addressToNetip(id.LocalAddress)
+	return netip.AddrPortFrom(local, id.LocalPort),
+		netip.AddrPortFrom(wireguard.Embedded(local), id.LocalPort)
+}
 
 // tcpFlow is one spliced TCP flow: the host's leg the netstack ended and the
 // outbound leg from the node's own socket.
@@ -46,16 +57,16 @@ func (f *udpFlow) close() {
 
 // forwardTCP serves one TCP flow a host opened that no listener holds. A
 // flow toward the tailnet — the node's own address at a port no listener
-// holds — or past the flow bound is refused with a reset. Any other dials
-// its outbound leg first, from the node's own sockets under Run's context,
-// so a destination that refuses or never answers reaches the host as a
-// reset; a dialed flow alone completes the host's handshake and splices.
+// holds, by either family's address — or past the flow bound is refused with
+// a reset. Any other dials its outbound leg first, toward the IPv4 address
+// the flow names, from the node's own sockets under Run's context, so a
+// destination that refuses or never answers reaches the host as a reset; a
+// dialed flow alone completes the host's handshake and splices.
 // gVisor runs each request in a goroutine of its own, which joins Run's
 // wait group while Run serves.
 func (a *App) forwardTCP(req *tcp.ForwarderRequest) {
-	id := req.ID()
-	dst := netip.AddrPortFrom(addressToNetip(id.LocalAddress), id.LocalPort)
-	if wireguard.Tailnet.Contains(dst.Addr()) {
+	dst, target := destination(req.ID())
+	if wireguard.Tailnet.Contains(target.Addr()) {
 		a.refuseTCP(req)
 		return
 	}
@@ -65,7 +76,7 @@ func (a *App) forwardTCP(req *tcp.ForwarderRequest) {
 		return
 	}
 	defer a.wg.Done()
-	out, err := a.dial(ctx, "tcp", a.internet(dst).String())
+	out, err := a.dial(ctx, "tcp", a.internet(target).String())
 	if err != nil {
 		a.settleDial(nil)
 		slog.Debug("Egress dialing a TCP flow", "dst", dst, "err", err)
@@ -149,16 +160,15 @@ func (a *App) removeTCPFlow(f *tcpFlow) {
 }
 
 // forwardUDP maps one UDP flow a host opened that no endpoint holds to one
-// socket of the node's own, connected to the destination so the
-// destination's replies alone return: the socket is the reply mapping. A
+// socket of the node's own, connected to the IPv4 address the flow names so
+// the destination's replies alone return: the socket is the reply mapping. A
 // flow toward the tailnet — the node's own address at a port no endpoint
-// holds — past the flow bound, or whose socket the system refuses is
-// declined, counted, and answered by the netstack as an unreachable port.
-// The forwarder runs on the delivering goroutine.
+// holds, by either family's address — past the flow bound, or whose socket
+// the system refuses is declined, counted, and answered by the netstack as
+// an unreachable port. The forwarder runs on the delivering goroutine.
 func (a *App) forwardUDP(req *udp.ForwarderRequest) bool {
-	id := req.ID()
-	dst := netip.AddrPortFrom(addressToNetip(id.LocalAddress), id.LocalPort)
-	if wireguard.Tailnet.Contains(dst.Addr()) {
+	dst, target := destination(req.ID())
+	if wireguard.Tailnet.Contains(target.Addr()) {
 		a.cnt.droppedPackets.Add(1)
 		return false
 	}
@@ -168,7 +178,8 @@ func (a *App) forwardUDP(req *udp.ForwarderRequest) bool {
 		a.cnt.droppedPackets.Add(1)
 		return false
 	}
-	out, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(a.internet(dst)))
+	out, err := net.DialUDP("udp4", nil,
+		net.UDPAddrFromAddrPort(a.internet(target)))
 	if err != nil {
 		a.cnt.droppedPackets.Add(1)
 		slog.Debug("Egress binding a UDP flow's socket", "dst", dst, "err", err)
