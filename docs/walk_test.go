@@ -1,10 +1,11 @@
 // Package docs verifies the repository's documentation and governance tree
 // against /docs/02-specs/governance.md: the repository path partition and
-// numbered /docs/ layout, derived-entrypoint purity, /docs/00-intent/ and
-// /docs/02-specs/ modality and citation invariants, /proto/ and Layer 3
-// bridge-citation bans, contiguous 0000..N ADR and Change numbering, MADR and
-// Change schemas, non-empty required sections, active-ADR hygiene,
-// bidirectional supersession integrity, and HEAD root-relative link resolution.
+// numbered /docs/ layout, derived-entrypoint purity and the agent
+// entrypoint's routing, /docs/00-intent/ and /docs/02-specs/ modality and
+// citation invariants, /proto/ and Layer 3 bridge-citation bans, contiguous
+// 0000..N ADR and Change numbering, MADR and Change schemas, non-empty
+// required sections, active-ADR hygiene, bidirectional supersession
+// integrity, and HEAD root-relative link resolution.
 package docs
 
 import (
@@ -134,7 +135,8 @@ func walkRepo(t *testing.T, root string) []string {
 		}
 	}
 
-	// 2. Check derived root entrypoints (README.md, AGENTS.md).
+	// 2. Check derived root entrypoints (README.md, AGENTS.md) and that the
+	// agent entrypoint routes to every intent and specification document.
 	for _, name := range []string{"README.md", "AGENTS.md"} {
 		full := filepath.Join(root, name)
 		lines, ok := readLines(t, full)
@@ -167,6 +169,7 @@ func walkRepo(t *testing.T, root string) []string {
 			}
 		}
 	}
+	problems = append(problems, checkAgentRouting(t, root)...)
 
 	// 3. Check /docs/ top-level layout.
 	docsDir := filepath.Join(root, "docs")
@@ -212,6 +215,40 @@ func walkRepo(t *testing.T, root string) []string {
 	// 7. Check bridge-citation bans in non-vendored /proto/ and Layer 3 files.
 	problems = append(problems, checkCodeAndProtoComments(t, root)...)
 
+	return problems
+}
+
+// checkAgentRouting reports each entry under /docs/00-intent/ and
+// /docs/02-specs/ — in a conforming tree, each document — that no link in
+// AGENTS.md routes to, neither by naming the entry nor by naming its
+// directory.
+func checkAgentRouting(t *testing.T, root string) []string {
+	t.Helper()
+	var problems []string
+	lines, ok := readLines(t, filepath.Join(root, "AGENTS.md"))
+	if !ok {
+		return nil
+	}
+	routed := make(map[string]bool)
+	for _, link := range extractDocLinks(lines) {
+		target, _, _ := strings.Cut(link.text, "#")
+		target = strings.TrimSuffix(target, "/")
+		if target != "" {
+			routed[target] = true
+		}
+	}
+	for _, dir := range []string{"00-intent", "02-specs"} {
+		entries, err := os.ReadDir(filepath.Join(root, "docs", dir))
+		if err != nil {
+			continue // a missing directory is reported by the layout checks
+		}
+		for _, e := range entries {
+			doc := "/docs/" + dir + "/" + e.Name()
+			if !routed["/docs/"+dir] && !routed[doc] {
+				problems = append(problems, "AGENTS.md: does not route to "+doc+" by link or by directory")
+			}
+		}
+	}
 	return problems
 }
 
@@ -396,7 +433,7 @@ func checkADRsDir(t *testing.T, root string) (map[string]*adrInfo, []string) {
 		}
 		m := recordFileRe.FindStringSubmatch(e.Name())
 		if m == nil {
-			problems = append(problems, rel+": filename must match NNNN-kebab-case-title.md")
+			problems = append(problems, rel+": filename must match NNNN-kebab-case-slug.md")
 			continue
 		}
 		id := m[1]
@@ -559,7 +596,7 @@ func checkChangesDir(t *testing.T, root string) (map[string]*changeInfo, []strin
 		}
 		m := recordFileRe.FindStringSubmatch(e.Name())
 		if m == nil {
-			problems = append(problems, rel+": filename must match NNNN-kebab-case-title.md")
+			problems = append(problems, rel+": filename must match NNNN-kebab-case-slug.md")
 			continue
 		}
 		id := m[1]
@@ -1546,7 +1583,7 @@ func TestWalkFixtures(t *testing.T) {
 	base := func() map[string]string {
 		return map[string]string{
 			"README.md":                    "# Project\n\nOverview.\n",
-			"AGENTS.md":                    "# Agent entrypoint\n\nRead [governance](/docs/02-specs/governance.md).\n",
+			"AGENTS.md":                    "# Agent entrypoint\n\nRead the [governance intent](/docs/00-intent/governance.md) and the [governance specification](/docs/02-specs/governance.md).\n",
 			"docs/walk_test.go":            "package docs\n",
 			"docs/99-external/x":           "vendored\n",
 			"docs/00-intent/governance.md": "# Intent\n\nContext.\n\n[TOC]\n\n## Domain model\n\n*   Actors.\n\n## Reasoning axioms\n\n*   Authority.\n",
@@ -1664,6 +1701,34 @@ func TestWalkFixtures(t *testing.T) {
 			want:  "broken link /docs/02-specs/missing.md",
 		},
 		{
+			name:  "agent entrypoint not routing to an intent fails",
+			files: with(map[string]string{"AGENTS.md": "# Agent entrypoint\n\nRead [governance](/docs/02-specs/governance.md).\n"}),
+			want:  "AGENTS.md: does not route to /docs/00-intent/governance.md by link or by directory",
+		},
+		{
+			name: "agent entrypoint not routing to a specification fails",
+			files: with(map[string]string{
+				"docs/02-specs/domain.md": "# Domain\n\nGrounded in [governance](/docs/00-intent/governance.md). RFC 2119 and RFC 8174.\n\n[TOC]\n\n## Rules\n\nNodes verify.\n",
+			}),
+			want: "AGENTS.md: does not route to /docs/02-specs/domain.md by link or by directory",
+		},
+		{
+			name: "agent entrypoint routing by directory and through a fragment passes",
+			files: with(map[string]string{
+				"AGENTS.md":                "# Agent entrypoint\n\nRead [intents](/docs/00-intent/) and [rules](/docs/02-specs/governance.md#rules).\n",
+				"docs/00-intent/domain.md": "# Domain\n\nContext.\n\n[TOC]\n\n## Domain model\n\n*   Actors.\n\n## Reasoning axioms\n\n*   Authority.\n",
+			}),
+			want: "",
+		},
+		{
+			name: "agent entrypoint routing to the specification directory passes",
+			files: with(map[string]string{
+				"AGENTS.md":               "# Agent entrypoint\n\nRead the [intent](/docs/00-intent/governance.md) and the [specifications](/docs/02-specs).\n",
+				"docs/02-specs/domain.md": "# Domain\n\nGrounded in [governance](/docs/00-intent/governance.md). RFC 2119 and RFC 8174.\n\n[TOC]\n\n## Rules\n\nNodes verify.\n",
+			}),
+			want: "",
+		},
+		{
 			name:  "code leak inside fenced block or H1 in active ADR fails",
 			files: with(map[string]string{"docs/01-adrs/0001-next.md": strings.ReplaceAll(base()["docs/01-adrs/0001-next.md"], "# Next", "# Next --flag-leak")}),
 			want:  "active ADR references Layer 3/proto/test/flag",
@@ -1774,7 +1839,7 @@ func TestWalkFixtures(t *testing.T) {
 		{
 			name: "headings with code spans and titled links slugify accurately",
 			files: with(map[string]string{
-				"AGENTS.md": "# Agents\n\n## Call `fn[T](x)`\n\n## See [spec](/docs/02-specs/governance.md \"draft (v1)\")\n\nJump to [fn](#call-fntx) and [spec](#see-spec).\n",
+				"AGENTS.md": "# Agents\n\n## Call `fn[T](x)`\n\n## See [spec](/docs/02-specs/governance.md \"draft (v1)\")\n\nJump to [fn](#call-fntx) and [spec](#see-spec).\n\nRead the [intent](/docs/00-intent/governance.md).\n",
 			}),
 			want: "",
 		},

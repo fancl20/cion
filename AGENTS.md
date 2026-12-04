@@ -5,7 +5,8 @@ scope to the canonical documents under `/docs/` (and non-vendored `/proto/`
 schemas), reading each applicable document or section in full:
 
 *   **Repository workflow, triggers, commits, and review (all tasks):**
-    [governance intent](/docs/00-intent/governance.md) and the
+    [governance intent](/docs/00-intent/governance.md),
+    [engineering intent](/docs/00-intent/engineering.md), and the
     [partition](/docs/02-specs/governance.md#repository-partition-and-roles),
     [living-state](/docs/02-specs/governance.md#living-state-editing-invariants),
     [trigger and gate](/docs/02-specs/governance.md#bridge-triggers-and-lifecycle),

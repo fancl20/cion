@@ -3,6 +3,11 @@ draft: false
 aliases: ["/en/"]
 ---
 
+<!--
+Source: https://www.conventionalcommits.org/en/v1.0.0/#specification
+License: Creative Commons - CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)
+-->
+
 # Conventional Commits 1.0.0
 
 ## Summary

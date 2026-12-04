@@ -1,6 +1,6 @@
 # Enforce continuous governance through cold-start four-test review
 
-*   Status: accepted
+*   Status: superseded by [ADR-0067](/docs/01-adrs/0067-enforce-continuous-governance-through-cold-start-review.md)
 *   Date: 2026-11-23
 *   Intents: [governance](/docs/00-intent/governance.md)
 *   Specs: [governance](/docs/02-specs/governance.md)

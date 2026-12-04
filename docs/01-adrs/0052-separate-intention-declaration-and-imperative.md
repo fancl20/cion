@@ -1,6 +1,6 @@
 # Separate intention, declaration, and imperative across two bridges
 
-*   Status: accepted
+*   Status: superseded by [ADR-0066](/docs/01-adrs/0066-separate-intention-declaration-and-imperative.md)
 *   Date: 2026-11-22
 *   Intents: [governance](/docs/00-intent/governance.md)
 *   Specs: [governance](/docs/02-specs/governance.md)
