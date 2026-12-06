@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -217,12 +219,13 @@ func (m *CertManager) ListenHTTPS(addr string, sockets underlay.Sockets) (net.Li
 
 // ServeHTTPS serves the handler on the listener until the context is
 // canceled. The server carries the settings the surface needs — a
-// read-header timeout and nothing beside — for the netmap poll and the
-// relay conversations are long-lived connections a server-level write
-// timeout would cut. The context's end closes the server — the listener and
-// the connections it tracks; a hijacked connection stays its handler's —
-// and ServeHTTPS returns with them closed, waiting on a close already under
-// way, for a second Close returns before the first's release finishes.
+// read-header timeout and the error log, and nothing beside — for the netmap
+// poll and the relay conversations are long-lived connections a server-level
+// write timeout would cut. The context's end closes the server — the
+// listener and the connections it tracks; a hijacked connection stays its
+// handler's — and ServeHTTPS returns with them closed, waiting on a close
+// already under way, for a second Close returns before the first's release
+// finishes.
 func (m *CertManager) ServeHTTPS(
 	ctx context.Context, ln net.Listener, handler http.Handler,
 ) error {
@@ -230,6 +233,7 @@ func (m *CertManager) ServeHTTPS(
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
+		ErrorLog:          serverLog(),
 	}
 	release := sync.OnceValue(srv.Close)
 	stop := context.AfterFunc(ctx, func() { _ = release() })
@@ -243,6 +247,35 @@ func (m *CertManager) ServeHTTPS(
 		return err
 	}
 	return nil
+}
+
+// tlsHandshakeError is how a server's error log names a TLS handshake a
+// client failed.
+const tlsHandshakeError = "http: TLS handshake error from "
+
+// serverLog is the error log of the node's internet-facing servers: the
+// HTTPS server and the HTTP-01 challenge's. Through it a server reports what
+// it could not serve. A TLS handshake a client failed is the client's doing
+// — an internet scanner, a client that closed before its first byte, a name
+// the node holds no certificate for — so the node logs it at debug, under
+// the default log level; everything else it reports, an accept that failed
+// or a panic a handler raised, is a warning. A server without an error log
+// reports through the standard logger instead, beneath no level.
+func serverLog() *log.Logger {
+	return log.New(serverLogWriter{}, "", 0)
+}
+
+// serverLogWriter routes one line of a server's error log to the node's.
+type serverLogWriter struct{}
+
+func (serverLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSuffix(string(p), "\n")
+	if strings.HasPrefix(msg, tlsHandshakeError) {
+		slog.Debug("HTTP server", "err", msg)
+	} else {
+		slog.Warn("HTTP server", "err", msg)
+	}
+	return len(p), nil
 }
 
 // httpsTLSConfig returns the shared identity cloned for the node's HTTPS
@@ -286,7 +319,7 @@ func serveHTTP01(issuer *certmagic.ACMEIssuer) (*http.Server, <-chan struct{}, e
 	if err != nil {
 		return nil, nil, fmt.Errorf("binding HTTP-01 challenge port: %w", err)
 	}
-	srv := &http.Server{Handler: issuer.HTTPChallengeHandler(http.NotFoundHandler())}
+	srv := http01Server(issuer)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -295,4 +328,14 @@ func serveHTTP01(issuer *certmagic.ACMEIssuer) (*http.Server, <-chan struct{}, e
 		}
 	}()
 	return srv, done, nil
+}
+
+// http01Server is the HTTP-01 challenge server: the issuer's challenge
+// handler over not-found, reporting through the node's log as the HTTPS
+// server does.
+func http01Server(issuer *certmagic.ACMEIssuer) *http.Server {
+	return &http.Server{
+		Handler:  issuer.HTTPChallengeHandler(http.NotFoundHandler()),
+		ErrorLog: serverLog(),
+	}
 }

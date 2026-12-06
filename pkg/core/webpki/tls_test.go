@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -631,5 +634,184 @@ func TestManageRunsUntilItsContextEnds(t *testing.T) {
 	cancel()
 	if err := <-managed; err != nil {
 		t.Errorf("Manage = %v once its context ended, want nil", err)
+	}
+}
+
+// logRecord is one log record a logRecorder kept.
+type logRecord struct {
+	level   slog.Level
+	message string
+	err     string
+}
+
+// logRecorder is a slog handler keeping every record's level, message, and
+// err attribute, at whatever level.
+type logRecorder struct {
+	mtx     sync.Mutex
+	records []logRecord
+}
+
+// recordLogs makes a logRecorder the default logger until the test ends.
+func recordLogs(t *testing.T) *logRecorder {
+	t.Helper()
+	rec := &logRecorder{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return rec
+}
+
+func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *logRecorder) Handle(_ context.Context, rec slog.Record) error {
+	kept := logRecord{level: rec.Level, message: rec.Message}
+	rec.Attrs(func(a slog.Attr) bool {
+		if a.Key == "err" {
+			kept.err = a.Value.String()
+		}
+		return true
+	})
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.records = append(r.records, kept)
+	return nil
+}
+
+func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+
+func (r *logRecorder) WithGroup(string) slog.Handler { return r }
+
+// kept returns the records kept so far.
+func (r *logRecorder) kept() []logRecord {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return slices.Clone(r.records)
+}
+
+// handshakes returns the kept records that report a TLS handshake a client
+// failed.
+func handshakes(records []logRecord) []logRecord {
+	return slices.DeleteFunc(slices.Clone(records), func(r logRecord) bool {
+		return !strings.HasPrefix(r.err, tlsHandshakeError)
+	})
+}
+
+// TestServerLogRoutesHandshakesToDebug checks the servers' error log: a TLS
+// handshake a client failed is logged at debug, beneath the default log
+// level, every other line a server reports at warn, and each without the
+// newline the logger appends.
+func TestServerLogRoutesHandshakesToDebug(t *testing.T) {
+	rec := recordLogs(t)
+	serverLog().Print("http: TLS handshake error from 192.0.2.1:53832: EOF")
+	serverLog().Print("http: TLS handshake error from 192.0.2.1:53833: " +
+		"tls: client offered only unsupported versions: [302 301]")
+	serverLog().Print("http: Accept error: too many open files; retrying in 5ms")
+	want := []logRecord{
+		{slog.LevelDebug, "HTTP server", "http: TLS handshake error from 192.0.2.1:53832: EOF"},
+		{slog.LevelDebug, "HTTP server", "http: TLS handshake error from 192.0.2.1:53833: " +
+			"tls: client offered only unsupported versions: [302 301]"},
+		{slog.LevelWarn, "HTTP server", "http: Accept error: too many open files; retrying in 5ms"},
+	}
+	got := rec.kept()
+	if len(got) != len(want) {
+		t.Fatalf("the records kept = %v, want %d", got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("record %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// TestServeHTTPSLogsAnAbandonedHandshakeAtDebug checks the served server: a
+// client that closes before its TLS handshake is logged at debug, beneath
+// the default log level, and no record at warn or above names that client.
+func TestServeHTTPSLogsAnAbandonedHandshakeAtDebug(t *testing.T) {
+	rec := recordLogs(t)
+	ca := webpkitest.New(t)
+	manager, err := PrepareTLSCert(TLSCertConfig{
+		Domain:   webpkitest.Domain,
+		CertFile: ca.CertFile,
+		KeyFile:  ca.KeyFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mounted", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("mounted"))
+	})
+	ln, err := manager.ListenHTTPS("127.0.0.1:0", underlay.Kernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	serveHTTPS(t, manager, ln, mux)
+
+	// Clients abandon their handshakes, each closing before its first byte;
+	// abandoned holds each as the server sees it.
+	var abandoned []string
+	for range 3 {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		abandoned = append(abandoned, conn.LocalAddr().String())
+		_ = conn.Close()
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: ca.Pool,
+	}}}
+	resp, err := client.Get("https://" + ln.Addr().String() + "/mounted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024)); string(body) != "mounted" {
+		t.Errorf("the mounted handler's body = %q, want %q", body, "mounted")
+	}
+
+	// The server logs each abandoned handshake on its own goroutine.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if len(handshakes(rec.kept())) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server logged %d abandoned handshakes, want 3; kept %v",
+				len(handshakes(rec.kept())), rec.kept())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, r := range handshakes(rec.kept()) {
+		if r.level != slog.LevelDebug {
+			t.Errorf("an abandoned handshake is logged at %v, want debug: %q", r.level, r.err)
+		}
+	}
+	for _, r := range rec.kept() {
+		if r.level < slog.LevelWarn {
+			continue
+		}
+		for _, client := range abandoned {
+			if strings.Contains(r.err, client) {
+				t.Errorf("a record at %v names the abandoned client %s: %q", r.level, client, r.err)
+			}
+		}
+	}
+}
+
+// TestHTTP01ServerReportsThroughTheNodeLog checks the challenge server's
+// error log: a line the server reports reaches the node's logger — a failed
+// accept at warn — rather than the standard logger.
+func TestHTTP01ServerReportsThroughTheNodeLog(t *testing.T) {
+	rec := recordLogs(t)
+	srv := http01Server(new(certmagic.ACMEIssuer))
+	srv.ErrorLog.Print("http: Accept error: too many open files; retrying in 5ms")
+	want := []logRecord{{
+		level:   slog.LevelWarn,
+		message: "HTTP server",
+		err:     "http: Accept error: too many open files; retrying in 5ms",
+	}}
+	if got := rec.kept(); !slices.Equal(got, want) {
+		t.Errorf("the records kept = %v, want %v", got, want)
 	}
 }
