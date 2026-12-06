@@ -2341,3 +2341,229 @@ func TestAssembleGatesBroadcastRepliesOnEnrolledChain(t *testing.T) {
 		t.Error("enrolled engine reported Enrolled() = false, want true")
 	}
 }
+
+// TestSilentCandidateReadsTheVerdict checks what makes a live candidate
+// silent, the state the dial loop dials it again from: its entry older than
+// the candidate window, and its link's verdict down a candidate window,
+// counted from the pass that first found the link down. Each case runs the
+// loop's passes over one candidate, at the link state a node publishes; the
+// window is the pacing names or the production one.
+func TestSilentCandidateReadsTheVerdict(t *testing.T) {
+	const window = time.Minute
+	type pass struct {
+		after time.Duration // since the case's first pass
+		state links.State   // the case's own where zero
+		down  bool          // whether the link's verdict stands down
+		want  bool
+	}
+	cases := []struct {
+		name       string
+		state      links.State
+		created    time.Duration // before the first pass
+		noRemote   bool
+		production bool // leaves the pacing's window unset, for the production one
+		passes     []pass
+	}{
+		{
+			name: "down a window", state: links.StateCandidate, created: 2 * window,
+			passes: []pass{{down: true}, {after: window, down: true},
+				{after: window + 1, down: true, want: true}},
+		},
+		{
+			name: "up", state: links.StateCandidate, created: 2 * window,
+			passes: []pass{{}, {after: 3 * window}},
+		},
+		{
+			name: "a candidate within its window", state: links.StateCandidate,
+			created: 10 * time.Second,
+			passes: []pass{{down: true}, {after: window, down: true}, {after: 2 * window, down: true},
+				{after: 2*window + 1, down: true, want: true}},
+		},
+		{
+			name: "an established link", state: links.StateEstablished, created: 2 * window,
+			passes: []pass{{down: true}, {after: 2 * window, down: true}},
+		},
+		{
+			name: "a seed no reply landed on", state: links.StateCandidate, created: 2 * window,
+			noRemote: true,
+			passes:   []pass{{down: true}, {after: 2 * window, down: true}},
+		},
+		{
+			name: "the production window, outlived", state: links.StateCandidate,
+			created: 2 * CandidateWindow, production: true,
+			passes: []pass{{down: true}, {after: CandidateWindow + 1, down: true, want: true}},
+		},
+		{
+			name: "down, up, and down again", state: links.StateCandidate, created: 2 * window,
+			passes: []pass{{down: true}, {after: window / 2}, {after: window, down: true},
+				{after: 2 * window, down: true}, {after: 2*window + 1, down: true, want: true}},
+		},
+		{
+			name: "retired at a pass, and a candidate again", state: links.StateCandidate,
+			created: 2 * window,
+			passes: []pass{{down: true}, {after: 10 * time.Second, state: links.StateRetired, down: true},
+				{after: 20 * time.Second, down: true},
+				{after: 20*time.Second + window - time.Second, down: true},
+				{after: 20*time.Second + window + time.Second, down: true, want: true}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			z, _ := wiredProvider(t, zeroconfDraw)
+			const ifID = 7
+			if !tc.production {
+				z.cfg.Pacing.CandidateWindow = window
+			}
+			now := time.Now()
+			core := netip.MustParseAddrPort("127.0.0.1:30043")
+			live := retiredLink(rendezvousIA, core, 29031)
+			live.State, live.Created, live.Updated, live.IfID = tc.state, now.Add(-tc.created),
+				now.Add(-tc.created), ifID
+			if tc.noRemote {
+				live.Remote = netip.AddrPort{}
+			}
+			for _, p := range tc.passes {
+				live.State = tc.state
+				if p.state != 0 {
+					live.State = p.state
+				}
+				z.linkState.Publish(verdictState(map[uint16]bool{ifID: !p.down}))
+				if got := z.silent(live, now.Add(p.after)); got != p.want {
+					t.Errorf("silent %v after the first pass, the link down %t = %t, want %t",
+						p.after, p.down, got, p.want)
+				}
+			}
+		})
+	}
+}
+
+// TestJoinDialRedialsASilentCandidate checks the dial loop on a live
+// candidate whose link fell — the joiner whose peer retired its side, on an
+// unstranded node. A candidate whose link is up is left alone, its window
+// outlived; once the link's verdict falls, the pass at once dials nothing,
+// and a pass after the loop's count of its standing down is more than a
+// window old dials the entry again from a fresh link address, the serving
+// generation's own left behind, landing as a revival does, a candidate on
+// the reply's side. The landing starts the count over: the pass at once
+// dials nothing, and a window past the new count dials again. The clock is
+// the kernel's, for the acceptor is a real socket: each age is polled,
+// never assumed.
+func TestJoinDialRedialsASilentCandidate(t *testing.T) {
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = rendezvousIA
+	})
+	const window = 20 * time.Millisecond
+	candidate := retiredLink(rendezvousIA, f.addr, 29031)
+	candidate.State = links.StateCandidate
+	z, store := wiredProvider(t, zeroconfDraw, candidate)
+	z.cfg.Pacing.CandidateWindow = window
+	verdict := func(up bool) {
+		z.linkState.Publish(verdictState(map[uint16]bool{candidate.IfID: up}))
+	}
+	// outlived waits until the loop's count of the candidate's link standing
+	// down is more than a window old.
+	outlived := func(t *testing.T) {
+		t.Helper()
+		since, ok := z.downSince[candidate.IfID]
+		if !ok {
+			t.Fatal("the loop counts no window of the link's standing down")
+		}
+		for time.Since(since) <= window {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// A candidate whose link is up is left alone, its window outlived.
+	verdict(true)
+	for time.Since(candidate.Created) <= 2*window {
+		time.Sleep(time.Millisecond)
+	}
+	if landed := z.dialJoins(t.Context()); len(landed) != 0 {
+		t.Fatalf("a candidate whose link is up was dialed: %v", landed)
+	}
+
+	// The link's verdict falls: the pass at once dials nothing, and a window
+	// of standing down dials the candidate again.
+	verdict(false)
+	if landed := z.dialJoins(t.Context()); len(landed) != 0 {
+		t.Fatalf("a candidate whose link fell a moment ago was dialed: %v", landed)
+	}
+	outlived(t)
+	landed := z.dialJoins(t.Context())
+	if len(landed) != 1 || landed[0].IfID != candidate.IfID {
+		t.Fatalf("the pass landed %v, want the silent candidate alone", landed)
+	}
+	entry := entryByIfID(t, store, candidate.IfID)
+	if entry.State != links.StateCandidate || entry.Mode != links.ModePassive {
+		t.Errorf("the entry = %v, %v, want a passive candidate", entry.State, entry.Mode)
+	}
+	if entry.Local == candidate.Local || !entry.Local.IsValid() {
+		t.Errorf("the entry's local address = %v, want a fresh one, not the serving %v",
+			entry.Local, candidate.Local)
+	}
+	if !entry.Remote.IsValid() || entry.RemoteIfID == 0 {
+		t.Errorf("the entry's remote = %v, interface %d, want the reply's side",
+			entry.Remote, entry.RemoteIfID)
+	}
+
+	// The landing starts the count over: the pass at once dials nothing, and
+	// a window past the new count dials again.
+	if again := z.dialJoins(t.Context()); len(again) != 0 {
+		t.Fatalf("a landing a moment old was dialed again: %v", again)
+	}
+	outlived(t)
+	again := z.dialJoins(t.Context())
+	if len(again) != 1 || again[0].IfID != candidate.IfID {
+		t.Fatalf("a window past its landing the pass landed %v, want the candidate again", again)
+	}
+	if got := entryByIfID(t, store, candidate.IfID); got.State != links.StateCandidate {
+		t.Errorf("the entry = %v, want still a candidate", got.State)
+	}
+}
+
+// TestJoinDialRestartsTheCountOnARefusedRedial checks the dial loop on a
+// live candidate whose link fell and whose stored rendezvous now answers
+// for a neighbor the table holds live: the store refuses to name the
+// candidate after that neighbor, so the pass lands nothing and leaves the
+// candidate as it was, and the answered dial starts the count over as a
+// landed one does, so the next dial waits a window instead of returning at
+// every pass.
+func TestJoinDialRestartsTheCountOnARefusedRedial(t *testing.T) {
+	elsewhere := addr.MustIAFrom(20, 0xfd0000000022)
+	f := newRendezvousFixture(t, func(cfg *RendezvousConfig) {
+		cfg.IA = elsewhere
+	})
+	candidate := retiredLink(rendezvousIA, f.addr, 29031)
+	candidate.State = links.StateCandidate
+	z, store := wiredProvider(t, zeroconfDraw, candidate, liveLink(elsewhere, 29041))
+	z.cfg.Pacing.CandidateWindow = time.Nanosecond // the candidate has outlived it
+	z.linkState.Publish(verdictState(map[uint16]bool{candidate.IfID: false}))
+
+	// The first pass counts the link's standing down; the next dials.
+	if landed := z.dialJoins(t.Context()); len(landed) != 0 {
+		t.Fatalf("a candidate whose link fell a moment ago was dialed: %v", landed)
+	}
+	if landed := z.dialJoins(t.Context()); len(landed) != 0 {
+		t.Fatalf("the pass landed %v, want nothing for a reply that names a live neighbor",
+			landed)
+	}
+	entry := entryByIfID(t, store, candidate.IfID)
+	if entry.NeighborIA != rendezvousIA || entry.State != links.StateCandidate ||
+		entry.Local != candidate.Local {
+		t.Errorf("the entry = %v %v at %v, want the candidate of %s at %v, as it was",
+			entry.NeighborIA, entry.State, entry.Local, rendezvousIA, candidate.Local)
+	}
+
+	// The count starts over: the next pass finds the link down afresh, and
+	// so dials nothing until a window of it has passed.
+	refused := time.Now()
+	if _, counted := z.downSince[candidate.IfID]; counted {
+		t.Error("a refused re-dial left the link's old count standing, want it started over")
+	}
+	z.dialJoins(t.Context())
+	since, counted := z.downSince[candidate.IfID]
+	if !counted || since.Before(refused) {
+		t.Errorf("the loop counts the link down since %v, want afresh, at or after %v",
+			since, refused)
+	}
+}

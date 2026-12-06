@@ -128,6 +128,13 @@ type Provider struct {
 	// holds is worth more than an empty or expired directory snapshot.
 	stranded atomic.Bool
 
+	// downSince holds when the join dials loop first found each live
+	// candidate's link down, by interface: the origin the window of its
+	// standing down is counted from across the loop's passes. The loop owns
+	// it, and forgets an entry once its link is up, once it is no longer a
+	// candidate, and once a dial of it answers.
+	downSince map[uint16]time.Time
+
 	// joinDials paces each entry's rendezvous dials; the join dials loop
 	// owns it.
 	joinDials loops.Attempts[uint16]
@@ -915,10 +922,10 @@ func (z *Provider) peers(id bus.DirectoryID) []*nodev1.Peer {
 // runJoinDials dials the rendezvous of every entry still aimed at one: the
 // reply retargets the entry to the acceptor's link address under the claim
 // rule, and the first generation serves it. Each entry a pass lands — a
-// seed it retargeted, an entry it revived — sends its link request once the
-// node holds a chain, the confirm that establishes it and tells each end how
-// the other sees it, retried on its own backoff until one answers or the
-// entry is no longer a candidate.
+// seed it retargeted, an entry it revived, a candidate it dialed again —
+// sends its link request once the node holds a chain, the confirm that
+// establishes it and tells each end how the other sees it, retried on its own
+// backoff until one answers or the entry is no longer a candidate.
 func (z *Provider) runJoinDials(ctx context.Context) {
 	retries := loops.Attempts[uint16]{
 		Backoff: loops.Backoff{Base: joinDialInterval, Max: joinDialRetryMax},
@@ -973,9 +980,10 @@ func (z *Provider) confirmJoins(ctx context.Context, landed map[uint16]bool, ret
 }
 
 // dialJoins runs one pass of the joiner's dials and returns the entries it
-// landed: each seed it retargeted, and each entry it revived. The reply
-// names the joiner's own entry — the acceptor's ISD-AS — beside retargeting
-// it, so both sides of the establishment are named before the link serves.
+// landed: each seed it retargeted, each entry it revived, and each live
+// candidate it dialed again. The reply names the joiner's own entry — the
+// acceptor's ISD-AS — beside retargeting it, so both sides of the
+// establishment are named before the link serves.
 // A stranded node — the selection loop's window
 // found it below the floor with no reachable candidate from the directory —
 // dials what it knows: each retired entry revivable admits re-dials its
@@ -987,11 +995,17 @@ func (z *Provider) confirmJoins(ctx context.Context, landed map[uint16]bool, ret
 // whoever dialed the entry before. It keeps the entry's local address unless
 // a live entry now holds it — a later allocation drew the retired entry's
 // port — and then claims a fresh one, the address the revived entry serves.
-// An answer naming a neighbor the table holds live revives nothing, and the
-// store refuses to name a live entry after it: that entry retires, named for
-// the neighbor, so it is not dialed again beside the neighbor's live entry,
-// for its re-dials would retarget the peer's unproven entry for this node to
-// an address no generation serves. An answer finding its seed established
+// A live candidate whose link's verdict has stood down a candidate window is
+// dialed again the same way, whatever the node's standing: from a fresh link
+// address, for the serving generation holds the entry's own, landing as a
+// revival does.
+// An answer naming a neighbor the table holds live revives nothing, and for
+// a seed the store refuses to name a live entry after it: that seed retires,
+// named for the neighbor, so it is not dialed again beside the neighbor's
+// live entry, for its re-dials would retarget the peer's unproven entry for
+// this node to an address no generation serves. A candidate dialed again
+// whose dial answered waits a window before its next, the store having
+// landed that dial or refused it. An answer finding its seed established
 // meanwhile, by an exchange the channel authenticated, lands nothing. A
 // revival the store refuses — its neighbor or its address recorded live
 // meanwhile — waits for the next pass. Each check reads the table as the
@@ -1015,8 +1029,11 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 			continue
 		}
 		revival := !l.Live()
+		// again: a live candidate whose link's verdict stood down a window
+		// dials its peer again, and lands as a revival does.
+		again := !revival && z.silent(l, now)
 		if !revival {
-			if l.Remote.IsValid() {
+			if l.Remote.IsValid() && !again {
 				continue // retargeted already: waiting on the peer's evidence
 			}
 		} else if !stranded || !revivable(entries, l) {
@@ -1027,10 +1044,13 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 			continue
 		}
 		local := l.Local
-		if revival && localHeld(entries, l) {
+		if (revival && localHeld(entries, l)) || again {
+			// A revived entry claims a fresh address where a live entry holds
+			// its own, and a candidate dialed again always does: the serving
+			// generation holds the entry's address until the move lands.
 			fresh, err := AllocateLinkAddr(z.cfg.Sockets, z.cfg.ControlHost, entries)
 			if err != nil {
-				slog.Error("Allocating a revived entry's link address", "err", err)
+				slog.Error("Allocating a dialed entry's link address", "err", err)
 				continue
 			}
 			local = fresh
@@ -1051,6 +1071,9 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 			continue
 		}
 		z.joinDials.Forget(l.IfID)
+		// An answered dial starts the link's count over, landed or refused:
+		// the candidate's next dial waits a window of its link standing down.
+		delete(z.downSince, l.IfID)
 		if revival && liveNeighbor(entries, reply.IA) {
 			slog.Debug("Rendezvous revival answered by a live neighbor",
 				"rendezvous", target, "neighbor", reply.IA)
@@ -1062,7 +1085,7 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 		// back or moved meanwhile keeps that change.
 		table := z.table()
 		var joined *links.Link
-		if revival {
+		if revival || again {
 			joined, err = table.changeIf(ctx, l, func(cur *links.Link) error {
 				cur.Local, cur.Rendezvous = local, target
 				cur.State, cur.Mode, cur.Retired = links.StateCandidate, links.ModePassive, time.Time{}
@@ -1076,7 +1099,7 @@ func (z *Provider) dialJoins(ctx context.Context) []*links.Link {
 			slog.Debug("The dialed entry changed meanwhile", "neighbor", reply.IA, "interface", l.IfID)
 			continue
 		}
-		if revival && (errors.Is(err, links.ErrDuplicateNeighbor) ||
+		if (revival || again) && (errors.Is(err, links.ErrDuplicateNeighbor) ||
 			errors.Is(err, links.ErrDuplicateLocal)) {
 			continue
 		}
@@ -1363,6 +1386,39 @@ func revivable(entries []*links.Link, l *links.Link) bool {
 		return l.Rendezvous.IsValid()
 	}
 	return !liveNeighbor(entries, l.NeighborIA)
+}
+
+// silent reports whether a live candidate's link has been down a candidate
+// window, the state the dial loop dials it again from: the entry is older
+// than the candidate window, and the link's verdict has stood down a window
+// since the loop first found it so — the verdict says up or down and never
+// since when, so the loop keeps the time itself. A candidate within its
+// window is left to its link.
+func (z *Provider) silent(l *links.Link, now time.Time) bool {
+	if l.State != links.StateCandidate || !l.Remote.IsValid() {
+		delete(z.downSince, l.IfID)
+		return false
+	}
+	window := z.cfg.Pacing.CandidateWindow
+	if window == 0 {
+		window = CandidateWindow
+	}
+	if now.Sub(l.Created) <= window {
+		return false
+	}
+	if z.linkState.Latest().Up(l.IfID) {
+		delete(z.downSince, l.IfID)
+		return false
+	}
+	since, seen := z.downSince[l.IfID]
+	if !seen {
+		if z.downSince == nil {
+			z.downSince = make(map[uint16]time.Time)
+		}
+		z.downSince[l.IfID] = now
+		return false
+	}
+	return now.Sub(since) > window
 }
 
 // localHeld reports whether a live entry other than l holds l's local

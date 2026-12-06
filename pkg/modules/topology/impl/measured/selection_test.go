@@ -3431,13 +3431,14 @@ func TestSelectionNoAction(t *testing.T) {
 	}
 }
 
-// TestSelectionSweepGrace checks the candidacy grace: the sweep's own probe
-// is its only recency evidence — a named candidate whose rendezvous socket
-// answers the window's probe is alive and trying, exactly the joiner whose
-// enrollment is still in flight, and retires when it goes silent. The grace
-// is spent on named candidates alone: the unnamed entries the probes
-// themselves mint on their targets retire with the window. The test runs in
-// a bubble: outliving the window is a fake-time sleep, instant and exact.
+// TestSelectionSweepGrace checks the candidacy grace: a named candidate
+// alive and trying — its rendezvous socket answering the window's probe, or
+// its link's verdict up, either read here through the fixture's seam — is
+// exactly the joiner whose enrollment is still in flight, and retires once
+// it is neither. The grace is spent on named candidates alone: the unnamed
+// entries the probes themselves mint on their targets retire with the
+// window. The test runs in a bubble: outliving the window is a fake-time
+// sleep, instant and exact.
 func TestSelectionSweepGrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newSelFixture(t)
@@ -3461,7 +3462,7 @@ func TestSelectionSweepGrace(t *testing.T) {
 		}
 		time.Sleep(60 * time.Millisecond) // the candidates outlive the window
 
-		f.alive[selA] = true // the window's probe answers
+		f.alive[selA] = true // its probe answers, or its link's verdict is up
 		f.pass(t)
 		if f.state(t, selA) != links.StateCandidate {
 			t.Error("the answering candidate's grace did not hold")
@@ -3479,8 +3480,8 @@ func TestSelectionSweepGrace(t *testing.T) {
 			}
 		}
 
-		// The grace reads probe outcomes, not identity: once the probe goes
-		// unanswered, the entry retires on the next sweep.
+		// The grace reads liveness, not identity: once the candidate is alive
+		// no longer, the entry retires on the next sweep.
 		f.alive[selA] = false
 		f.pass(t)
 		if f.state(t, selA) != links.StateRetired {
@@ -4421,4 +4422,71 @@ func TestSelectionRejoinTakesRetiredLocal(t *testing.T) {
 	if entry.Local == retiredSide {
 		t.Errorf("the promotion took %v, which a live entry holds", entry.Local)
 	}
+}
+
+// TestSelectionSweepGraceReadsTheLink checks the candidacy grace on the
+// link's own verdict: a named candidate whose rendezvous probe goes
+// unanswered — a joiner behind a NAT, whose rendezvous socket no mapping
+// serves — stands while the verdict of its link is up and retires at the
+// sweep after the verdict falls; one whose link does not serve retires with
+// the window, though the link state holds such a link up; and an unnamed one
+// retires with the window whatever its link's verdict, the grace being spent
+// on named candidates alone. The test runs in a bubble: the window's passage
+// is a fake-time sleep.
+func TestSelectionSweepGraceReadsTheLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSelFixture(t)
+		f.sel.cfg.Window = 50 * time.Millisecond
+		// The grace's own reading, every probe unanswered.
+		f.sel.aliveFn = nil
+		f.sel.rendezvousFn = func(context.Context, netip.AddrPort) (time.Duration, error) {
+			return 0, errors.New("unanswered")
+		}
+		insert := func(l *links.Link) *links.Link {
+			if err := f.store.Insert(context.Background(), l); err != nil {
+				t.Fatal(err)
+			}
+			return l
+		}
+		speaking := insert(neighborLink(selA, links.StateCandidate))
+		fallen := insert(neighborLink(selB, links.StateCandidate))
+		unserved := neighborLink(selC, links.StateCandidate)
+		unserved.Remote = netip.AddrPort{} // no link serves it, so no session runs
+		insert(unserved)
+		unnamed := insert(&links.Link{
+			Local:  netip.MustParseAddrPort("127.0.0.1:29003"),
+			Remote: netip.MustParseAddrPort("127.0.0.1:29004"),
+			State:  links.StateCandidate,
+		})
+		time.Sleep(60 * time.Millisecond) // the candidates outlive the window
+		state := func(l *links.Link) links.State {
+			return entryByIfID(t, f.store, l.IfID).State
+		}
+		sweep := func(verdicts ...bus.Link) {
+			f.refresh()
+			f.links.Publish(bus.NewLinkState(verdicts...))
+			f.sel.pass(context.Background())
+		}
+
+		sweep(bus.Link{Entry: *speaking}, bus.Link{Entry: *fallen, Down: true},
+			bus.Link{Entry: *unnamed})
+		if state(speaking) != links.StateCandidate {
+			t.Error("the candidate whose link's verdict is up retired")
+		}
+		if state(fallen) != links.StateRetired {
+			t.Error("the candidate whose link's verdict fell stands")
+		}
+		if state(unserved) != links.StateRetired {
+			t.Error("the candidate whose link does not serve stands")
+		}
+		if state(unnamed) != links.StateRetired {
+			t.Error("the unnamed candidate outlived the window on its link's verdict")
+		}
+
+		// The verdict falls: the next sweep retires.
+		sweep(bus.Link{Entry: *speaking, Down: true})
+		if state(speaking) != links.StateRetired {
+			t.Error("the candidate kept its grace past its link's fall")
+		}
+	})
 }

@@ -129,8 +129,10 @@ type SelectionConfig struct {
 	// verdict is down counts as infinitely slow for the window whatever its
 	// last sample said, and the redundancy floor counts up links only; a
 	// confirm records the observed source of the link its reply arrived
-	// over, where the peer's packets come from, else the reply's claim. A
-	// nil topic treats every link as up and observes nothing.
+	// over, where the peer's packets come from, else the reply's claim; and
+	// the sweep keeps a named candidate past its window while the verdict of
+	// its serving link is up. A nil topic treats every link as up and
+	// observes nothing.
 	Links *bus.Topic[bus.LinkState]
 	// Latencies is the node's link latency topic, which the selection
 	// publishes each window's per-link one-way delay estimates on — each
@@ -543,17 +545,18 @@ func (s *selection) pass(ctx context.Context) {
 }
 
 // sweep settles the candidate entries: a peer that produced no confirmed
-// link within the window retires — unless this window's probe of the
-// candidate answers, for a peer that answers its rendezvous socket is alive
-// and trying, exactly the joiner whose confirm is still in flight; it
-// retires when it goes silent. Push became pull: the same UDP round trip to
-// the same rendezvous socket the window's measurement already rides is now
-// the grace's only evidence, and it is spent on named candidates alone —
-// an unnamed entry, a joiner's first claim no named dial followed, retires
-// with the window, or the cap the unnamed entries count toward would fill
-// with them. A candidate establishes by the authenticated link request
-// alone — the confirm the establishment or the returning node's pass sends
-// — never by the sweep's own reading.
+// link within the window retires — unless the candidate is alive and
+// trying: this window's probe of its rendezvous socket answers, or the
+// verdict of its link is up, either the evidence of a joiner whose confirm
+// is still in flight. A joiner behind a NAT answers no probe, for no mapping
+// serves its rendezvous socket, and speaks on its link instead; when it
+// stops, its link's verdict falls, and the sweep after that retires the
+// candidate. The grace is spent on named candidates alone — an unnamed
+// entry, a joiner's first claim no named dial followed, retires with the
+// window, or the cap the unnamed entries count toward would fill with them.
+// A candidate establishes by the authenticated link request alone — the
+// confirm the establishment or the returning node's pass sends — never by
+// the sweep's own reading.
 func (s *selection) sweep(ctx context.Context, entries []*links.Link) {
 	window := s.cfg.Window
 	if window == 0 {
@@ -575,9 +578,14 @@ func (s *selection) sweep(ctx context.Context, entries []*links.Link) {
 	}
 }
 
-// candidateAlive sends one binding request to the candidate's own
-// rendezvous socket, through the test seam when set. An answer is a peer
-// alive and trying; the request records nothing at the peer.
+// candidateAlive reports whether a candidate past its window is alive and
+// trying: the verdict of its link is up, or its rendezvous socket answers a
+// binding request. The verdict is a peer speaking on the link — a joiner
+// behind a NAT, which answers no probe — and it keeps the candidate only
+// while the link serves, for the link state holds up every link the monitor
+// runs no session for. An answer is a peer the request reaches; the request
+// records nothing at the peer. An unnamed entry is neither, and retires with
+// the window. Through the test seams when set.
 func (s *selection) candidateAlive(ctx context.Context, l *links.Link) bool {
 	if l.NeighborIA.IsZero() {
 		return false
@@ -588,6 +596,9 @@ func (s *selection) candidateAlive(ctx context.Context, l *links.Link) bool {
 	target := rendezvousTarget(l)
 	if !target.IsValid() {
 		return false
+	}
+	if l.Serving() && s.linkUp(l.IfID) {
+		return true
 	}
 	_, err := s.probeRendezvous(ctx, target)
 	return err == nil
