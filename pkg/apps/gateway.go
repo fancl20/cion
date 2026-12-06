@@ -39,8 +39,9 @@ var gatewayEntry = Entry{
 	MissingArg: func(args *Arguments) string {
 		if args.Gateway.Exit == "" && len(args.Gateway.Site) == 0 &&
 			!args.Gateway.namesDescriptor() {
-			return "--gateway.exit, --gateway.site, and " + intake.DescriptorFlag + " are unset — " +
-				"the gateway loads once all three are given"
+			return fmt.Sprintf("--gateway.exit and --gateway.site are unset and "+
+				"%s names no descriptor — give all three, the descriptor from %d up",
+				intake.DescriptorFlag, intake.Descriptor)
 		}
 		return ""
 	},

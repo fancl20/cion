@@ -167,6 +167,12 @@ func TestSelectGiven(t *testing.T) {
 // a method without its entry, the other half.
 func TestSelectRefuses(t *testing.T) {
 	serving := Arguments{Wireguard: WireguardArguments{HostPort: DefaultHostPort}}
+	// gatewayNoneStands is the gateway's refusal when none of its arguments
+	// stands: the exit and the site unset, and the descriptor's argument naming
+	// no descriptor — which a number below the inherited one's does without
+	// the argument's being unset.
+	const gatewayNoneStands = "--gateway.exit and --gateway.site are unset and " +
+		"--gateway.intake-fd names no descriptor — give all three, the descriptor from 3 up"
 	refusals := []struct {
 		name      string
 		list      []string
@@ -208,7 +214,15 @@ func TestSelectRefuses(t *testing.T) {
 		{
 			"the gateway without its arguments",
 			[]string{"wireguard", "gateway"}, true, serving, "",
-			"--gateway.exit, --gateway.site, and --gateway.intake-fd are unset",
+			gatewayNoneStands,
+		},
+		{
+			"a standard stream named as the gateway's intake alone",
+			[]string{"wireguard", "gateway"}, true,
+			Arguments{Wireguard: WireguardArguments{HostPort: DefaultHostPort},
+				Gateway: GatewayArguments{Intake: 1}},
+			"",
+			gatewayNoneStands,
 		},
 		{
 			"the mihomo application without the egress",
