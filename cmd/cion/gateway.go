@@ -52,13 +52,23 @@ func newGatewayCommandWith(halves gatewayHalves) *cobra.Command {
 			"The host does the rest by its own means. The interface is brought up, the " +
 			"packets are forwarded, the packets a site's devices send toward the network " +
 			"are routed into the interface — with a rule per the site's own line before " +
-			"them — and the interface takes the answers from the destinations they come " +
-			"from, which strict reverse-path filtering would drop. For a site whose LAN is " +
-			"eth0:\n\n" +
+			"them — and both interfaces take loose reverse-path filtering: the kernel " +
+			"looks a forwarded packet's reverse path up through the rules, as a packet's " +
+			"leaving by where it is bound, and the rule for the intake answers from cion0 " +
+			"for all that leaves eth0. Strict filtering holds that answer to the interface " +
+			"a packet arrived on: it drops a device's packets for the site's own line when " +
+			"the line stands on the LAN, so that they leave by eth0 as they arrived, and " +
+			"passes the answers to the devices, which arrive by cion0, by that answer " +
+			"alone. A line's rule takes the destinations the line serves to the table " +
+			"holding its route. Every rule names its priority, for a rule added with none " +
+			"takes precedence over every rule added before it. For a site whose LAN is " +
+			"eth0 and whose own line serves 203.0.113.0/24 by the main table's route:\n\n" +
 			"  ip link set cion0 up\n" +
 			"  sysctl -w net.ipv4.ip_forward=1\n" +
 			"  sysctl -w net.ipv4.conf.cion0.rp_filter=2\n" +
-			"  ip rule add iif eth0 lookup 100\n" +
+			"  sysctl -w net.ipv4.conf.eth0.rp_filter=2\n" +
+			"  ip rule add pref 1000 iif eth0 to 203.0.113.0/24 lookup main\n" +
+			"  ip rule add pref 2000 iif eth0 lookup 100\n" +
 			"  ip route add default dev cion0 table 100",
 		Args: func(cmd *cobra.Command, args []string) error {
 			at := cmd.ArgsLenAtDash()
