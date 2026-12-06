@@ -44,8 +44,8 @@ var implAllowlist = map[string]bool{
 // kind; nothing sits beneath a root but implementation packages and the
 // module's contract suite; and every implementation runs the suite. The
 // checks read the tree at run time, so a change elsewhere in the roof can be
-// served from go test's cache; the repo's -count discipline (AGENTS.md) is
-// what defeats it.
+// served from go test's cache; the engineering specification's verification
+// pipeline runs the suites with -count, which defeats it.
 func TestWalk(t *testing.T) {
 	roof := walktest.Dir(t, "pkg/modules")
 	listing := walktest.Graph(t)

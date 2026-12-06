@@ -24,7 +24,8 @@ var members = []string{"controlplane", "dataplane", "liveness", "responder", "tr
 // TestWalk asserts the roof's shape: its root holds the check alone, and its
 // children are the core's members, each a package. The walk reads the tree at
 // run time, so a change elsewhere in the roof can be served from go test's
-// cache; the repo's -count discipline (AGENTS.md) is what defeats it.
+// cache; the engineering specification's verification pipeline runs the
+// suites with -count, which defeats it.
 func TestWalk(t *testing.T) {
 	for _, p := range walkRoof(t, walktest.Dir(t, "pkg/core")) {
 		t.Error(p)

@@ -20,8 +20,8 @@ const (
 // TestWalk asserts the roof's shape: every child of the roof is a resident
 // with an entry in the table; every entry has its package beneath the roof.
 // The walk reads the tree at run time, so a change elsewhere in the roof
-// can be served from go test's cache; the repo's -count discipline
-// (AGENTS.md) is what defeats it.
+// can be served from go test's cache; the engineering specification's
+// verification pipeline runs the suites with -count, which defeats it.
 func TestWalk(t *testing.T) {
 	names := make(map[string]bool, len(Table))
 	for _, e := range Table {
