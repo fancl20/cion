@@ -3,6 +3,7 @@ package apps
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,6 +63,10 @@ func TestSelectInfers(t *testing.T) {
 		{"the portal method", serving, "portal", "wireguard,coordination,egress,mihomo,voting,portal,ping"},
 		{"the portal method serving no hosts", Arguments{}, "portal", "voting,portal,ping"},
 		{"another method", serving, "cidrs", "wireguard,coordination,egress,mihomo,voting,ping"},
+		{"a site's gateway beside the console", site(serving), "portal",
+			"wireguard,coordination,egress,gateway,mihomo,voting,portal,ping"},
+		{"a site's gateway on a node serving no hosts", site(Arguments{}), "",
+			"voting,ping"},
 	} {
 		selected, err := Select(nil, true, tc.args, tc.admission)
 		if err != nil {
@@ -71,6 +76,46 @@ func TestSelectInfers(t *testing.T) {
 			t.Errorf("%s infers %s, want %s", tc.name, got, tc.want)
 		}
 	}
+
+	// The gateway's three arguments given make a leaf serve its site; a
+	// port refused keeps it out as it keeps the egress out.
+	sited, err := Select(nil, false, site(serving), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(namesOf(sited), ","), "wireguard,egress,gateway,mihomo,ping"; got != want {
+		t.Errorf("the serving leaf's inference with the gateway's arguments = %s, want %s", got, want)
+	}
+	// The gateway's arguments half given load it all the same: the inference
+	// reads their presence, and the gateway's own assembly then refuses the
+	// boot, naming the argument to give — rather than the node serving no
+	// site in silence.
+	for _, half := range []Arguments{
+		{Wireguard: WireguardArguments{HostPort: DefaultHostPort},
+			Gateway: GatewayArguments{Exit: "1-ff00:0:1", Site: []string{"192.168.1.0/24"}}},
+		{Wireguard: WireguardArguments{HostPort: DefaultHostPort},
+			Gateway: GatewayArguments{Site: []string{"192.168.1.0/24"}, Intake: 3}},
+	} {
+		half, err := Select(nil, false, half, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(namesOf(half), "gateway") {
+			t.Errorf("the inference with the gateway's arguments half given = %v, want the gateway among them, to refuse the boot itself",
+				namesOf(half))
+		}
+	}
+}
+
+// site is the arguments with the gateway's own added: the exit every flow is
+// carried through, the site's addresses, and the inherited descriptor.
+func site(args Arguments) Arguments {
+	args.Gateway = GatewayArguments{
+		Exit:   "1-ff00:0:2",
+		Site:   []string{"192.168.1.0/24"},
+		Intake: 3,
+	}
+	return args
 }
 
 // TestSelectGiven checks the given regimes: the empty list loads none —
@@ -133,7 +178,7 @@ func TestSelectRefuses(t *testing.T) {
 		{
 			"an unknown name",
 			[]string{"middlebox"}, true, serving, "",
-			"the residents are wireguard, coordination, egress, mihomo, voting, portal",
+			"the residents are wireguard, coordination, egress, gateway, mihomo, voting, portal",
 		},
 		{
 			"the retired SOCKS application",
@@ -154,6 +199,16 @@ func TestSelectRefuses(t *testing.T) {
 			"the egress without its owner",
 			[]string{"egress"}, true, serving, "",
 			"egress, which requires wireguard beside it",
+		},
+		{
+			"the gateway without its owner",
+			[]string{"gateway"}, true, site(serving), "",
+			"gateway, which requires wireguard beside it",
+		},
+		{
+			"the gateway without its arguments",
+			[]string{"wireguard", "gateway"}, true, serving, "",
+			"--gateway.exit, --gateway.site, and --gateway.intake-fd are unset",
 		},
 		{
 			"the mihomo application without the egress",

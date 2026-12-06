@@ -150,6 +150,83 @@ func TestImportRule(t *testing.T) {
 	}
 }
 
+// The seam the node shares with the site's helper, and the helper beside it.
+const (
+	seamPath   = roofPath + "/gateway/intake"
+	helperPath = roofPath + "/gateway/helper"
+)
+
+// TestHelperImportsNothingOfTheNode holds the site's helper to its trust:
+// the helper's package and the seam import nothing of the node — no package
+// of the module but each other, and nothing outside the standard library —
+// so neither can reach a key, an address, or a certificate of the node's.
+// The helper is entered through the node's own binary, every linked package
+// of which initializes before the entry dispatches; this rule is what keeps
+// the entry's own code from depending on any of them.
+func TestHelperImportsNothingOfTheNode(t *testing.T) {
+	for _, problem := range helperImportProblems(walktest.Graph(t)) {
+		t.Error(problem)
+	}
+}
+
+// helperImportProblems reports each production import of the seam's or the
+// helper's that is neither the standard library's nor, from the helper, the
+// seam itself.
+func helperImportProblems(listing map[string]*walktest.Package) []string {
+	var problems []string
+	for _, path := range []string{seamPath, helperPath} {
+		p := listing[path]
+		if p == nil {
+			problems = append(problems, path+" is not in the module's package graph")
+			continue
+		}
+		for _, imp := range p.Imports {
+			if path == helperPath && imp == seamPath {
+				continue
+			}
+			// The standard library's paths carry no dot in their first
+			// element; every other module's and the node's own do.
+			if first, _, _ := strings.Cut(imp, "/"); !strings.Contains(first, ".") {
+				continue
+			}
+			problems = append(problems, path+" imports "+imp+" in production: "+
+				"the helper and its seam import nothing of the node, and nothing "+
+				"outside the standard library")
+		}
+	}
+	return problems
+}
+
+// TestHelperImportsNothingOfTheNodeFixtures proves the rule can fail: a
+// helper reaching a package of the node's, or a module outside the standard
+// library, is reported, as is a seam doing either, while the helper's import
+// of the seam and the standard library pass.
+func TestHelperImportsNothingOfTheNodeFixtures(t *testing.T) {
+	listing := map[string]*walktest.Package{
+		seamPath: {Imports: []string{"net", "syscall", "unsafe"}},
+		helperPath: {Imports: []string{
+			"os/exec", "os/user", seamPath,
+		}},
+	}
+	if problems := helperImportProblems(listing); len(problems) != 0 {
+		t.Errorf("a helper and a seam importing nothing of the node were reported: %v", problems)
+	}
+	for imp, want := range map[string]string{
+		moduleRoot + "/pkg/core/trust":       helperPath,
+		moduleRoot + "/pkg/apps/wireguard":   helperPath,
+		"golang.zx2c4.com/wireguard/tun":     helperPath,
+		"gvisor.dev/gvisor/pkg/tcpip/header": seamPath,
+		moduleRoot + "/pkg/libs/loops":       seamPath,
+	} {
+		listing[want].Imports = append(listing[want].Imports, imp)
+		problems := helperImportProblems(listing)
+		if len(problems) != 1 || !strings.Contains(problems[0], "imports "+imp+" ") {
+			t.Errorf("%s importing %s was reported as %v, want exactly that import flagged", want, imp, problems)
+		}
+		listing[want].Imports = listing[want].Imports[:len(listing[want].Imports)-1]
+	}
+}
+
 // importProblems reports every production import of one application package
 // (or the pkg/apps table root itself) that stands above the roof, reaches a
 // sibling its entry does not require, or imports raw TLS or HTTP/3 outside

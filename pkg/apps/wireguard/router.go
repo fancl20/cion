@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"fmt"
 	"net/netip"
 	"sync"
 
@@ -16,14 +17,21 @@ type route struct {
 	dst    *pipe
 }
 
+// claim is one prefix of the node's own range a gateway claims: the packets
+// for the addresses it covers go to its intake, whichever way they arrived.
+type claim struct {
+	prefix  netip.Prefix
+	deliver func(pkt []byte)
+}
+
 // Router is the overlay routing surface the application lends a resident
 // service application: Route carries a plaintext packet the service produced
 // toward its overlay destination, Deliver installs one address the service
 // serves on — the router handing packets addressed to it to the delivery —
 // and DeliverDefault installs the delivery of the packets for the internet,
-// each for as long as the returned function stands uncalled. The egress
-// application borrows it, the way the coordination application borrows the
-// store.
+// each for as long as the returned function stands uncalled. The egress and
+// the gateway applications borrow it, the way the coordination application
+// borrows the store.
 type Router interface {
 	// Route sends one plaintext packet the service produced — a reply or a
 	// relay — on by its destination. A directory host's tailnet address
@@ -45,15 +53,35 @@ type Router interface {
 	// decrypted for the node's own range of the network — a client naming
 	// the node its exit. The returned function uninstalls the delivery,
 	// those destinations counting unroutable again once it runs. A mesh
-	// device's packets take it for the node's own range alone.
+	// device's packets take it for the node's own range alone, and an
+	// address a claim covers never.
 	DeliverDefault(deliver func(pkt []byte)) func()
+	// Claim installs the delivery of a site's addresses: the packets for an
+	// address of the node's own range of the network that prefix covers go
+	// to deliver — the gateway's intake — whichever way they arrived, a
+	// device's decryption and the node's own egress's answer alike, in
+	// place of the default delivery. The returned function uninstalls the
+	// claim. A prefix of another network than the node's own range refuses,
+	// and nothing is installed.
+	Claim(prefix netip.Prefix, deliver func(pkt []byte)) (undo func(), err error)
+	// Carry sends one packet a gateway translated for a site's device, the
+	// way a packet a device decrypted goes: to the node whose range of the
+	// network its destination names, over its mesh tunnel, or to the default
+	// delivery when the range is the node's own — the egress beside the
+	// gateway. It reports whether something took the packet — a tunnel, the
+	// default delivery, or a claim. One that exceeds the overlay MTU is
+	// dropped, counting dropped; one that names an address of the node's own
+	// range with no default delivery standing, or a range no device holds,
+	// is dropped too, counting unroutable.
+	Carry(pkt []byte) bool
 }
 
 // router moves plaintext packets between the devices' pipes by destination
 // and by arrival: each owned host's address to the host device, each
 // installed service's address to its delivery, the node's own range of the
-// network to the default delivery, and each directory peer's slice and range
-// to its mesh device — longest prefix first. The overlay speaks IPv4 over the
+// network to the gateway that claims the address and, unclaimed, to the
+// default delivery, and each directory peer's slice and range to its mesh
+// device — longest prefix first. The overlay speaks IPv4 over the
 // tailnet range and IPv6 over the network, every host present in both. A
 // destination outside both that the host device decrypted goes to the
 // default delivery as well; one a mesh device decrypted, or an overlay
@@ -63,8 +91,9 @@ type Router interface {
 // for this node's own hosts alone at their addresses of the network: a
 // client that named the node its exit holds no session here, so its
 // address rides back to its entry by range. Such a packet never takes the
-// default. The router also enforces the overlay MTU, since no kernel TUN
-// exists to do it.
+// default; a site's address the gateway claims it reaches as a decrypted
+// packet's does. The router also enforces the overlay MTU, since no kernel
+// TUN exists to do it.
 type router struct {
 	mtu int
 	// own is the node's range of the network: a packet addressed into it
@@ -82,6 +111,9 @@ type router struct {
 	// application's inbound path, installed and uninstalled with the
 	// application.
 	local map[netip.Addr]func(pkt []byte)
+	// claims holds the site's addresses the gateway claims inside the node's
+	// own range.
+	claims []*claim
 	// fallback is the default delivery; nil while none stands.
 	fallback func(pkt []byte)
 	// nets holds two routes per mesh device: the peer's slice and its range.
@@ -127,8 +159,9 @@ type hostRoute struct {
 // toward its destination: a directory host's tailnet address enters the host
 // device, whose peer table picks the session, and every other destination
 // routes short of the default — an address of the network to the node whose
-// range holds it, this node's own hosts alone entering the host device.
-// Replies name overlay destinations or are dropped.
+// range holds it, this node's own hosts alone entering the host device, and
+// a site's address the gateway claims reaching it. Replies name overlay
+// destinations or are dropped.
 func (r *router) Route(pkt []byte) {
 	dst, ok := r.admit(pkt)
 	if !ok {
@@ -196,19 +229,55 @@ func (r *router) routeFromHost(pkt []byte) {
 	}
 }
 
-// route sends one plaintext packet a mesh device decrypted on by its
-// destination, dropping it when it exceeds the overlay MTU or nothing claims
-// it.
-func (r *router) route(pkt []byte) {
+// Claim installs the delivery of a site's addresses, the shape Router names:
+// the prefix normalized, and refused unless every address it covers lies in
+// the node's own range.
+func (r *router) Claim(prefix netip.Prefix, deliver func(pkt []byte)) (func(), error) {
+	prefix = prefix.Masked()
+	if !prefix.IsValid() || !prefix.Addr().Is6() ||
+		prefix.Bits() < r.own.Bits() || !r.own.Contains(prefix.Addr()) {
+		return nil, fmt.Errorf("claiming %s: not a prefix of the node's range %s of the network",
+			prefix, r.own)
+	}
+	c := &claim{prefix: prefix, deliver: deliver}
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.claims = append(r.claims, c)
+	return func() {
+		r.mtx.Lock()
+		defer r.mtx.Unlock()
+		for i, standing := range r.claims {
+			if standing == c {
+				r.claims = append(r.claims[:i], r.claims[i+1:]...)
+				break
+			}
+		}
+	}, nil
+}
+
+// Carry carries a gateway's packet the way a device's decrypted packet goes,
+// the shape Router names.
+func (r *router) Carry(pkt []byte) bool { return r.forward(pkt) }
+
+// route is the sink a mesh device's drain takes: one plaintext packet the
+// device decrypted, sent the way a device's decrypted packet goes, whether
+// or not anything takes it.
+func (r *router) route(pkt []byte) { r.forward(pkt) }
+
+// forward sends one packet the way a device's decrypted packet goes and
+// reports whether something took it.
+func (r *router) forward(pkt []byte) bool {
 	dst, ok := r.admit(pkt)
 	if !ok {
-		return
+		return false
 	}
 	r.mtx.RLock()
 	defer r.mtx.RUnlock()
 	if !r.tableLocked(pkt, dst, true) {
 		r.cnt.unroutablePackets.Add(1)
+		return false
 	}
+	return true
 }
 
 // admit reports whether the packet fits the overlay MTU and carries the IPv4
@@ -236,11 +305,12 @@ func inside(dst netip.Addr) bool {
 }
 
 // tableLocked sends a packet on by its destination: an owned host's address
-// to the host device and a served address to its delivery, whichever way it
-// arrived; for a packet a device decrypted, the node's own range of the
-// network to the default delivery; and a mesh slice or range to its device,
-// longest prefix first. It reports whether something took the packet. The
-// caller holds the read lock.
+// to the host device, a served address to its delivery, and a claimed
+// address of the node's own range of the network to the gateway claiming
+// it, whichever way the packet arrived; for a packet a device decrypted,
+// the rest of that range to the default delivery; and a mesh slice or range
+// to its device, longest prefix first. It reports whether something took
+// the packet. The caller holds the read lock.
 func (r *router) tableLocked(pkt []byte, dst netip.Addr, decrypted bool) bool {
 	if r.hosts[dst] {
 		r.hostPipe.deliver(pkt)
@@ -249,6 +319,12 @@ func (r *router) tableLocked(pkt []byte, dst netip.Addr, decrypted bool) bool {
 	if deliver, ok := r.local[dst]; ok {
 		deliver(pkt)
 		return true
+	}
+	for _, c := range r.claims {
+		if c.prefix.Contains(dst) {
+			c.deliver(pkt)
+			return true
+		}
 	}
 	if decrypted && r.own.Contains(dst) {
 		if r.fallback == nil {

@@ -1,6 +1,6 @@
 # Serve a site's LAN as packets behind a privileged helper
 
-*   Status: proposed
+*   Status: accepted
 *   Date: 2026-12-03
 *   Intents: [product](/docs/00-intent/product.md), [engineering](/docs/00-intent/engineering.md)
 *   Specs: [architecture](/docs/02-specs/architecture.md), [security](/docs/02-specs/security.md)
@@ -54,8 +54,8 @@ site's names resolve — is decided apart.
     the site's packets holds no key.
 *   **Local reasoning and clarity (`engineering`):** The node meets whatever
     holds the site's privileges at one seam — a descriptor through which
-    packets pass and nothing else — and the gateway carries no transport
-    machinery of its own.
+    packets pass and nothing else, the node's start beside it — and the
+    gateway carries no transport machinery of its own.
 *   **Soundness (`engineering`):** The node acts on a packet only as far as
     what delivered it vouches for, and a packet the network cannot carry fails
     visibly at the gateway, back to its sender.
@@ -89,9 +89,13 @@ Chosen option: **a packet intake behind a helper**, realized as follows:
 
 1.  **A node serves a site as a gateway application.** The gateway is a
     resident application, optional and selected by name like the egress, and
-    it borrows the WireGuard application's router, as the egress does. It
-    takes the site's packets in through the descriptor of a virtual
-    interface — the intake — and terminates no connection of its own: a
+    it borrows the WireGuard application's router, as the egress does. Left
+    to the node's inference, it loads on any of its arguments standing, and
+    given halfway it refuses the start, naming the argument to give, rather
+    than the node serving no site in silence — the inference rule permitting
+    this of an application. It takes the site's packets in through the
+    descriptor of a virtual interface — the intake — and terminates no
+    connection of its own: a
     device's TCP and UDP run between the device and the exit's netstack, and
     its ICMP is relayed there, as a host's are. It names an exit for each
     flow by rule — a flow being the packets of one connection or of one echo
@@ -111,10 +115,13 @@ Chosen option: **a packet intake behind a helper**, realized as follows:
     the interface, and the forwarding of the site's own line take privileges
     the node does not hold and must not. A separate process on the site's
     host, the helper, holds them: it installs the program and the interface
-    and hands the node the interface's descriptor, and that descriptor is the
-    whole seam between them. The helper is no part of the node: nothing of the
-    node runs in it, and it holds no key, no address, and no certificate of
-    the node, so it can direct the site's packets and nothing more. The node
+    and hands the node the interface's descriptor, and it may start the node
+    too, as the node's user, stopping it when the helper is stopped. For the
+    site's packets, that descriptor is the whole seam between them. The
+    helper is no part of the node: it runs none of the node's work — it may
+    be the node's own binary, entered by another command — and it holds no
+    key, no address, and no certificate of the node, so it can direct the
+    site's packets, start the node and stop it, and nothing more. The node
     stays the one unprivileged process it is.
 4.  **Each packet rides by the range, as a host's does.** The gateway names
     the exit in the destination — the exit's range around the IPv4
@@ -127,17 +134,20 @@ Chosen option: **a packet intake behind a helper**, realized as follows:
     addresses of a node's own range the router tells the addresses a gateway
     claims — its site's devices — from the internet destinations a client
     names the node for: the former go to the gateway, the latter to the
-    egress. The gateway keeps one row for each flow a device opens: the exit
-    its first packet was given. The flow's later packets take that exit, for
-    another would show the peer a new source address; and only a packet
-    answering the flow, from the range of that exit, reaches the device,
-    restored to the device's shape and sent back through the intake. Anything
-    else the network sends to a claimed address is dropped.
+    egress. The gateway keeps one row for each flow a device opens, for as
+    long as the flow speaks: the exit its first packet was given. The flow's
+    later packets take that exit, for another would show the peer a new
+    source address; and only a packet answering the flow, from the range of
+    that exit, reaches the device, restored to the device's shape and sent
+    back through the intake. Anything else the network sends to a claimed
+    address is dropped.
 5.  **The gateway answers the device as a router does.** It reports what it
     cannot carry instead of dropping it in silence: a datagram too large for
-    the mesh, and a packet no exit is named for — a rule that names none, or
-    the gateway's own node with no egress beside it. And the device's own
-    ICMP, an echo, is carried to the exit its rule names.
+    the mesh, a datagram's first fragment, for no exit takes a fragment, and
+    a packet no exit is named for — a rule that names none, the gateway's
+    own node with no egress beside it, or a flow the gateway can hold no row
+    for. And the device's own ICMP, an echo, is carried to the exit its rule
+    names.
 
 ### Positive consequences
 
@@ -150,7 +160,7 @@ Chosen option: **a packet intake behind a helper**, realized as follows:
     path's packet size reach the device as on any router.
 *   The node process stays unprivileged and alone with the network's keys; a
     node that serves no site is untouched, and the helper that holds a site's
-    privileges can direct packets and no more.
+    privileges can direct packets, start the node and stop it, and no more.
 *   An exit keeps no context per site — a site's flow arrives as a host's —
     and nothing changes in the directory or on the wire.
 

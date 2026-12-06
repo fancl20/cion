@@ -120,6 +120,15 @@ func (r *labRouter) Route(pkt []byte) {
 	r.routed <- pkt
 }
 
+// Claim installs nothing and Carry takes nothing: the egress claims no
+// address and carries no packet of its own, and the router's own tests cover
+// both.
+func (r *labRouter) Claim(netip.Prefix, func(pkt []byte)) (func(), error) {
+	return func() {}, nil
+}
+
+func (r *labRouter) Carry(pkt []byte) bool { return false }
+
 func (r *labRouter) Deliver(addr netip.Addr, deliver func(pkt []byte)) func() {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()

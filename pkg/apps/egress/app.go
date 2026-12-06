@@ -4,7 +4,9 @@
 // ICMP socket, and serves the node's own address — the first of its slice —
 // to the applications that borrow a listener on it. It borrows the WireGuard
 // application's router: the hosts' internet-bound packets arrive through the
-// default delivery, the own address's through an address delivery, and every
+// default delivery — a packet for an address a site's gateway claims
+// reaching the gateway instead — the own address's through an address
+// delivery, and every
 // packet the netstack and the relay produce leaves through Route toward the
 // host it answers. The internet-bound packets come in two shapes, each
 // carrying the IPv4 destination in its address: an IPv4 packet for a
@@ -448,8 +450,9 @@ func (a *App) Close() {
 
 // deliverDefault takes a packet for the internet: one the host device
 // decrypted for an IPv4 destination outside the tailnet, or one any device
-// decrypted for the node's own range of the network — an IPv6 packet carrying
-// the IPv4 destination in its address. A loopback destination drops and
+// decrypted for the node's own range of the network outside the addresses a
+// site's gateway claims — an IPv6 packet carrying the IPv4 destination in
+// its address. A loopback destination drops and
 // counts; TCP and UDP enter the netstack's forwarders, ICMP the echo relay,
 // and every other protocol drops and counts — an IPv6 packet outside the
 // network among them, and an IPv6 packet with an extension header ahead of

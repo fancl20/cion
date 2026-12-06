@@ -31,7 +31,10 @@ type Entry struct {
 	// MissingArg names the entry's loading argument and why it refuses the
 	// loading, when the entry's own arguments are refused — the inference
 	// regime skips the entry and a list that names it refuses the boot,
-	// the same fact read twice. "" when the entry loads on any arguments.
+	// the same fact read twice. "" when the entry loads on any arguments,
+	// and when arguments half given are its constructor's to refuse: the
+	// inference loads the entry and the boot then fails naming the
+	// argument, rather than the node serving without it in silence.
 	MissingArg func(*Arguments) string
 	// Admission names the admission method the entry pairs with: the entry
 	// loads exactly when --trust.enroll-auth selects the method — the
@@ -59,6 +62,7 @@ var Table = []Entry{
 	wireguardEntry,
 	coordinationEntry,
 	egressEntry,
+	gatewayEntry,
 	mihomoEntry,
 	votingEntry,
 	portalEntry,
@@ -119,10 +123,11 @@ func BindHostPort(entries []Entry, args *Arguments, host netip.Addr) (*net.UDPCo
 // marking the founding core and admission naming the selected admission
 // method, "" for none: nil keeps the inference — an entry loads whose role
 // bounds hold, whose requirements load, whose required arguments are
-// present, and whose paired method is the one selected, the zero-conf
-// default; the empty list loads none, the deliberate core; a given list
-// loads exactly the named entries, in table order whatever order the list
-// spells. Every miscombination refuses, the fix named.
+// present, or half given for its assembly to refuse, as MissingArg says,
+// and whose paired method is the one selected, the zero-conf default; the
+// empty list loads none, the deliberate core; a given list loads exactly
+// the named entries, in table order whatever order the list spells. Every
+// miscombination refuses, the fix named.
 func Select(list []string, core bool, args Arguments, admission string) ([]Entry, error) {
 	if list == nil {
 		return infer(core, args, admission), nil

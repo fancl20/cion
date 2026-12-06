@@ -93,6 +93,11 @@ A CION node enforces five distinct external boundaries:
     private keys from CLI arguments or transmit private keys over the network
     (the founding core MAY load an operator-supplied WebPKI TLS key via
     `--trust.key-file`).
+*   A node MUST hold no privilege of its host's kernel to serve a site: the
+    making of the intake it reads the site's packets through, and the
+    direction of the site's packets into it, MUST stand in a process apart
+    from the node, which MUST run none of the node's work nor hold a key, an
+    address, or a certificate of it.
 *   On interactive channels, a peer's authenticated identity (`ISD-AS`) MUST be
     derived exclusively from its verified operational certificate chain (and its
     founder membership chain when `--trust.membership=founder`) corroborated
@@ -175,7 +180,7 @@ A CION node enforces five distinct external boundaries:
     `ExternalInterfaceDown` notifications MUST NOT flip link BFD liveness or
     retire `links` entries (serving only to mark composed paths suspect and
     prompt probing), `links` entries MUST NOT be retired immediately on
-    unauthenticated failure packets, and failure or absence of optional resident
-    applications (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`,
-    `portal`, `ping`) MUST NOT halt core SCION packet forwarding or link
-    liveness on surviving links.
+    unauthenticated failure packets, and failure or absence of optional
+    resident applications (`wireguard`, `coordination`, `egress`, `gateway`,
+    `mihomo`, `voting`, `portal`, `ping`) MUST NOT halt core SCION packet
+    forwarding or link liveness on surviving links.

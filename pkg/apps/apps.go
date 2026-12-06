@@ -21,6 +21,7 @@ import (
 
 	"github.com/scionproto/scion/pkg/addr"
 
+	"github.com/fancl20/cion/pkg/apps/gateway/intake"
 	"github.com/fancl20/cion/pkg/apps/voting"
 	"github.com/fancl20/cion/pkg/core/trust"
 	"github.com/fancl20/cion/pkg/libs/bus"
@@ -132,6 +133,11 @@ type Environment struct {
 	// address the egress's outbound legs reach for each IPv4 destination a
 	// packet names. Nil reaches each destination itself.
 	Internet func(netip.AddrPort) netip.AddrPort
+	// Intake is the integration harness's stand-in for the helper's
+	// hand-over: the intake the gateway application serves as the helper had
+	// handed it over. Nil takes the descriptor the helper handed the node,
+	// which the application's own argument names.
+	Intake intake.Device
 	// DirectoryPacing overrides the directory's publish and fetch cadence;
 	// zero keeps the production constants.
 	DirectoryPacing time.Duration
@@ -162,6 +168,27 @@ type RelayPlacement struct {
 type Arguments struct {
 	// Wireguard is the WireGuard application's block.
 	Wireguard WireguardArguments
+	// Gateway is the gateway application's block.
+	Gateway GatewayArguments
+}
+
+// GatewayArguments is the gateway application's own run arguments.
+type GatewayArguments struct {
+	// Exit names the exit every flow of the site is carried through, by
+	// ISD-AS.
+	Exit string
+	// Site lists the site's addresses, as IPv4 prefixes.
+	Site []string
+	// Intake is the number of the descriptor the helper handed the node
+	// with the intake, inherited; zero names none.
+	Intake int
+}
+
+// namesDescriptor reports whether the argument names a descriptor the node
+// inherited: the standard streams are never an intake, so the first one
+// that can be is the inherited descriptor's own number.
+func (a GatewayArguments) namesDescriptor() bool {
+	return a.Intake >= intake.Descriptor
 }
 
 // WireguardArguments is the WireGuard application's own run arguments.

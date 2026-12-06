@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fancl20/cion/pkg/apps"
+	"github.com/fancl20/cion/pkg/apps/gateway/intake"
 	"github.com/fancl20/cion/pkg/core/trust"
 	"github.com/fancl20/cion/pkg/core/webpki"
 	"github.com/fancl20/cion/pkg/libs/scionrpc"
@@ -128,6 +129,11 @@ type NodeConfig struct {
 	// network carries. Nil reaches each destination itself; the daemon never
 	// sets it.
 	Internet func(netip.AddrPort) netip.AddrPort
+	// Intake is the integration harness's stand-in for the helper's hand-over:
+	// the intake the gateway application serves. Nil takes the descriptor the
+	// helper handed the node, which --gateway.intake-fd names; the daemon
+	// never sets it.
+	Intake intake.Device
 
 	// Pacing shortens the loops' periods; zero values keep the production
 	// constants. The daemon never sets it — the integration tests do.

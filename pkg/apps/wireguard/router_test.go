@@ -447,3 +447,223 @@ func TestRouterCarriesTheNetworksPackets(t *testing.T) {
 		t.Errorf("unroutable = %d once the served address's delivery undid, want 6", got)
 	}
 }
+
+// TestRouterClaimsASitesAddresses checks the claim: a packet for an address
+// of the node's own range that a claim covers reaches the claim in place of
+// the default delivery, from the mesh, from the host, and from the node's
+// own egress alike; an address of the range no claim covers goes to the
+// default delivery, counts unroutable without one, and stays short of it
+// for the node's own packets; a directory host's address outranks a claim
+// covering it; each undo leaves its addresses as they were; and a prefix
+// outside the node's range — of another family, or of another node —
+// refuses.
+func TestRouterClaimsASitesAddresses(t *testing.T) {
+	cnt := &counters{}
+	r := newRouter(OverlayMTU, testIA, cnt)
+	hostDev := newPipe("host", OverlayMTU, cnt)
+	mesh := newPipe("mesh", OverlayMTU, cnt)
+	peerA := addr.MustIAFrom(20, 0xff0000000002)
+	owned := netip.MustParseAddr("100.64.1.10")
+	ownedOfNetwork := Address(testIA, owned)
+	site := netip.MustParseAddr("192.168.1.5")
+	other := netip.MustParseAddr("192.168.2.5")
+	internet := netip.MustParseAddr("198.51.100.7")
+	r.rebuild(hostDev,
+		[]hostRoute{{addr: owned, owned: true}, {addr: ownedOfNetwork, owned: true}},
+		[]route{{prefix: Range(peerA), dst: mesh}})
+
+	var got []string
+	claim := func(prefix netip.Prefix, name string) func() {
+		t.Helper()
+		undo, err := r.Claim(prefix, func(pkt []byte) {
+			got = append(got, name+":"+string(pkt[header.IPv6MinimumSize:]))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return undo
+	}
+	siteRange := netip.PrefixFrom(Address(testIA, netip.MustParseAddr("192.168.1.0")), 120)
+	undoSite := claim(netip.MustParsePrefix(
+		Address(testIA, site).String()+"/120"), "site")
+	undoOther := claim(netip.PrefixFrom(Address(testIA, netip.MustParseAddr("192.168.2.0")), 120), "other")
+	if got := r.claims[0].prefix; got != siteRange {
+		t.Errorf("the site's claim stands as %s, want %s", got, siteRange)
+	}
+	unroutable := func() int64 { return cnt.unroutablePackets.Load() }
+
+	// Without the default delivery, the claims take their addresses from
+	// whichever tunnel carried the packet; the rest of the range counts
+	// unroutable.
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, site), []byte("from the mesh")))
+	r.routeFromHost(ip6Packet(t, ownedOfNetwork, Address(testIA, other), []byte("from the host")))
+	if diff := cmp.Diff([]string{"site:from the mesh", "other:from the host"}, got); diff != "" {
+		t.Errorf("the claims' deliveries (-want +got):\n%s", diff)
+	}
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, internet), nil))
+	if got := unroutable(); got != 1 {
+		t.Errorf("unroutable = %d without the default, want the range's unclaimed address", got)
+	}
+
+	// A directory host's address outranks the claim covering it.
+	undoHost := claim(netip.PrefixFrom(ownedOfNetwork, 128), "host")
+	r.route(ip6Packet(t, Address(peerA, site), ownedOfNetwork, nil))
+	if pkt := take(t, hostDev); pkt == nil {
+		t.Fatal("a host's address under a claim did not reach the host device")
+	}
+	// The node's own egress answers a site's device through its claim, and
+	// the rest of the range stays short of the default for its packets.
+	got = nil
+	r.Route(ip6Packet(t, Address(testIA, internet), Address(testIA, site), []byte("the egress's answer")))
+	r.Route(ip6Packet(t, Address(testIA, internet), Address(testIA, internet), nil))
+	if diff := cmp.Diff([]string{"site:the egress's answer"}, got); diff != "" {
+		t.Errorf("the node's own packets (-want +got):\n%s", diff)
+	}
+	if got := unroutable(); got != 2 {
+		t.Errorf("unroutable = %d after the node's own packet for an unclaimed address, want it counted", got)
+	}
+
+	// With the default delivery, the unclaimed addresses take it and the
+	// claimed ones keep their claims; an undone claim hands its addresses to
+	// the default.
+	undoDefault := r.DeliverDefault(func([]byte) { got = append(got, "default") })
+	got = nil
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, internet), nil))
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, site), []byte("kept")))
+	undoSite()
+	r.route(ip6Packet(t, Address(peerA, site), Address(testIA, site), nil))
+	if diff := cmp.Diff([]string{"default", "site:kept", "default"}, got); diff != "" {
+		t.Errorf("the deliveries around the undone claim (-want +got):\n%s", diff)
+	}
+
+	undoDefault()
+	undoOther()
+	undoHost()
+	got = nil
+	for _, send := range []func(){
+		func() { r.route(ip6Packet(t, Address(peerA, site), Address(testIA, site), nil)) },
+		func() { r.route(ip6Packet(t, Address(peerA, site), Address(testIA, other), nil)) },
+	} {
+		send()
+	}
+	if diff := cmp.Diff([]string(nil), got); diff != "" {
+		t.Errorf("the claims delivered after their undos (-want +got):\n%s", diff)
+	}
+	if got, want := unroutable(), int64(4); got != want {
+		t.Errorf("unroutable = %d once every claim and the default undid, want %d", got, want)
+	}
+	if len(r.claims) != 0 {
+		t.Errorf("%d claims stand after their undos", len(r.claims))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		prefix netip.Prefix
+	}{
+		{"the zero prefix", netip.Prefix{}},
+		{"an IPv4 prefix", netip.MustParsePrefix("100.64.1.0/24")},
+		{"a v4-mapped prefix", netip.MustParsePrefix("::ffff:100.64.1.0/120")},
+		{"another node's range", Range(peerA)},
+		{"the whole network", Network},
+	} {
+		if undo, err := r.Claim(tc.prefix, func([]byte) {}); err == nil {
+			undo()
+			t.Errorf("%s: the claim stood, want it refused", tc.name)
+		}
+	}
+	if got := len(r.claims); got != 0 {
+		t.Errorf("%d claims stand after the refusals", got)
+	}
+}
+
+// TestRouterCarriesAGatewaysPackets checks Carry: a gateway's packet takes
+// the way a device's decrypted packet does — to the mesh tunnel of the node
+// whose range its destination names, to the claim for an address of the
+// node's own range a gateway claims, and to the default delivery for the
+// node's own range — where the node's own packets by Route still refuse it.
+// A range no device holds, and the node's own range with no default
+// delivery, are not taken and count unroutable; an oversized packet is not
+// taken and counts dropped.
+func TestRouterCarriesAGatewaysPackets(t *testing.T) {
+	cnt := &counters{}
+	r := newRouter(OverlayMTU, testIA, cnt)
+	hostDev := newPipe("host", OverlayMTU, cnt)
+	meshA := newPipe("mesh-a", OverlayMTU, cnt)
+	meshB := newPipe("mesh-b", OverlayMTU, cnt)
+	peerA := addr.MustIAFrom(20, 0xff0000000002)
+	peerB := addr.MustIAFrom(20, 0xff0000000003)
+	stranger := addr.MustIAFrom(20, 0xff0000000009)
+	device := Address(testIA, netip.MustParseAddr("192.168.1.10"))
+	site := netip.MustParseAddr("192.168.1.5")
+	internet := netip.MustParseAddr("198.51.100.7")
+	r.rebuild(hostDev,
+		[]hostRoute{{addr: netip.MustParseAddr("100.64.1.10"), owned: true}, {addr: device, owned: true}},
+		[]route{{prefix: Range(peerA), dst: meshA}, {prefix: Range(peerB), dst: meshB}})
+
+	var at string
+	undoDefault := r.DeliverDefault(func([]byte) { at = "default" })
+	undoSite, err := r.Claim(netip.PrefixFrom(Address(testIA, netip.MustParseAddr("192.168.1.0")), 120),
+		func([]byte) { at = "site" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer undoSite()
+	// where sends a packet and names where it landed: a delivery, a pipe,
+	// or nowhere.
+	where := func(send func() bool) (string, bool) {
+		at = ""
+		took := send()
+		if at != "" {
+			return at, took
+		}
+		return landed(hostDev, meshA, meshB), took
+	}
+	for _, step := range []struct {
+		name string
+		send func() bool
+		want string
+		took bool
+	}{
+		{"a gateway's packet for a far exit",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(peerA, internet), nil)) },
+			"mesh-a", true},
+		{"a gateway's packet for another far exit",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(peerB, internet), nil)) },
+			"mesh-b", true},
+		{"a gateway's packet for the node's own range",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(testIA, internet), nil)) },
+			"default", true},
+		{"a gateway's packet for a claimed address of the node's own range",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(testIA, site), nil)) },
+			"site", true},
+		{"the node's own packet for the node's own range, still short of the default",
+			func() bool {
+				r.Route(ip6Packet(t, device, Address(testIA, internet), nil))
+				return false
+			},
+			"", false},
+		{"a range no device holds",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(stranger, internet), nil)) },
+			"", false},
+		{"an oversized packet",
+			func() bool { return r.Carry(ip6Packet(t, device, Address(peerA, internet), make([]byte, OverlayMTU))) },
+			"", false},
+	} {
+		got, took := where(step.send)
+		if got != step.want || took != step.took {
+			t.Errorf("%s landed at %q, taken %v; want %q, taken %v", step.name, got, took, step.want, step.took)
+		}
+	}
+	if got := cnt.unroutablePackets.Load(); got != 2 {
+		t.Errorf("unroutable = %d, want the range no device holds and the node's own packet", got)
+	}
+
+	// Without the default delivery the node's own range takes nothing.
+	undoDefault()
+	if took := r.Carry(ip6Packet(t, device, Address(testIA, internet), nil)); took {
+		t.Error("the node's own range took a packet with no default delivery")
+	}
+	if got := cnt.unroutablePackets.Load(); got != 3 {
+		t.Errorf("unroutable = %d without the default, want the gateway's packet for the node's own range counted", got)
+	}
+}

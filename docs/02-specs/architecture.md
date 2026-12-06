@@ -141,12 +141,14 @@ and ordered change journaling), `ping`, `evidence`, `segment`, `peeria`,
 ### Applications
 
 `/pkg/apps/` enumerates resident applications in a deterministic dependency
-order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
-`ping`):
+order (`wireguard`, `coordination`, `egress`, `gateway`, `mihomo`, `voting`,
+`portal`, `ping`):
 
 *   When `--applications` is unset, the node MUST infer and start every
     application whose role bounds, paired admission method, required arguments,
-    and prerequisite applications are satisfied.
+    and prerequisite applications are satisfied, and MAY infer one that
+    differs only in its required arguments standing half given, which its
+    assembly MUST then refuse, naming the argument to give.
 *   When `--applications` is explicitly specified (including empty), the node
     MUST load exact named entries in table order and MUST fail startup with an
     error on any unknown name, unmet role/admission pairing, missing argument,
@@ -271,9 +273,12 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
     tailnet address and its address inside its owning node's range. A node
     MUST route an IPv6 packet by the range its destination names: to the
     mesh tunnel of the node holding the range, or — for the node's own range
-    — to the default delivery once a device decrypted it. The host device
-    MUST receive an address of the network for a host the node owns alone;
-    every other such address MUST ride to the node whose range holds it.
+    — to the default delivery once a device decrypted it or the `gateway`
+    application produced it, an address the gateway claims excepted: a
+    claimed address MUST reach the gateway whichever way its packet arrived.
+    The host device MUST receive an address of the network for a host the
+    node owns alone; every other such address MUST ride to the node whose
+    range holds it.
 *   Nodes running `egress` MUST terminate authorized exit TCP/UDP flows in a
     userspace netstack (and `mihomo` when loaded MUST expose per-exit proxy
     selection to attached hosts) without requiring host kernel forwarding
@@ -284,3 +289,26 @@ order (`wireguard`, `coordination`, `egress`, `mihomo`, `voting`, `portal`,
     IPv4 address the packet names, answered from the address the flow was
     addressed by, and refused when its IPv4 destination lies in the tailnet
     or on the node's loopback.
+*   Nodes running `gateway` MUST serve a site's devices through the
+    descriptor of a virtual interface alone — the intake — taking each
+    packet in as the site's kernel hands it over, from a source among the
+    site's addresses alone, and carrying it by the range: the exit's range
+    around the destination and the node's own around the device's address,
+    the node's own range taking the default delivery as a decrypted packet's
+    does. The gateway MUST terminate no connection of its own, MUST keep
+    every flow on the exit its first packet was given for as long as it
+    keeps the flow (leaving how long it keeps a silent one to Layer 3),
+    MUST hand a device the answers to flows it opened alone and only from
+    the range of the exit each was given to, and MUST report to the device
+    rather than drop in silence a datagram too large for the overlay, a
+    datagram's first fragment, and a packet no exit is named for — by a
+    rule that names none, by the gateway's own node with no egress beside
+    it, or by the gateway unable to hold a row for its flow. It drops in
+    silence, whatever else the packet is, a datagram whose header is
+    unsound, a packet no device of the site sent, a datagram's later
+    fragment, and what a router forwards to none; and, where none of its
+    reports stands, a protocol or ICMP message no exit carries, a segment
+    too short to read, and a packet for an exit the directory holds no
+    device of. The node MUST hold no privilege of the site's kernel: it
+    MUST NOT create the intake nor direct the site's packets into it, and
+    takes the intake's descriptor from outside itself.
