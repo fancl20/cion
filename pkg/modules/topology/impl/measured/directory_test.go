@@ -2135,6 +2135,131 @@ func TestDirectorySignsItsOwnEntry(t *testing.T) {
 	})
 }
 
+// signingsHeld reports whether a goroutine holds the node's signings, which
+// one waiting for the node's clock must not: a goroutine waiting on them
+// would keep a lab's virtual clock from advancing.
+func signingsHeld(d *NodeDirectory) bool {
+	if d.signMtx.TryLock() {
+		d.signMtx.Unlock()
+		return false
+	}
+	return true
+}
+
+// TestDirectoryClockWaitHoldsNoSignings checks that a signing, and a
+// withdrawal, waiting for the node's clock to pass the node's entry held in
+// a directory hold none of the node's signings meanwhile: a sync merging an
+// entry of the node's own answers while the signing waits, and each signs
+// once the clock passed.
+func TestDirectoryClockWaitHoldsNoSignings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		founder := newFounded(t)
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := trust.NewEngine(directoryIA, key, &trust.NetworkProvider{DB: founder.DB},
+			trusttest.Unchecked{})
+		d := NewNodeDirectory(NodeDirectoryConfig{
+			IA: directoryIA, Trust: engine, Addresses: plainAddresses,
+		})
+		d.mint = counterIDs(0xf0)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go d.runSign(ctx)
+		own := func(id bus.DirectoryID) *signedEntry {
+			t.Helper()
+			e, ok := heldIn(d, id)[directoryIA]
+			if !ok {
+				t.Fatalf("the directory %v holds no entry of the node's own", id)
+			}
+			return e
+		}
+		enroll := func() {
+			t.Helper()
+			csr, err := trust.CreateCSR(directoryIA, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain, err := founder.Issuer.IssueChain(csr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := founder.DB.InsertChain(t.Context(), chain); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hostOne, hostTwo, hostThree := netip.MustParseAddr("192.0.2.1"),
+			netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3")
+
+		// One directory holds the node's entry.
+		id := bus.DirectoryID{1}
+		d.attach(1, hostOne)
+		d.adopt(1, id)
+		enroll()
+		time.Sleep(EntryRetry)
+		synctest.Wait()
+		if e := own(id); !slices.Equal(hostsOf(e.entry), []netip.Addr{hostOne}) {
+			t.Fatalf("the first directory holds the node's entry naming %v, want %v",
+				hostsOf(e.entry), hostOne)
+		}
+		// Past that signing's instant.
+		time.Sleep(time.Second)
+
+		// A second directory's signing lands at the clock's instant.
+		idTwo := d.attach(2, hostTwo)
+		synctest.Wait()
+		second := time.Now()
+		if e := own(idTwo); !e.key.signedAt.Equal(second) ||
+			!slices.Equal(hostsOf(e.entry), []netip.Addr{hostTwo}) {
+			t.Fatalf("the second directory holds the node's entry signed at %v naming %v, want %v naming %v",
+				e.key.signedAt, hostsOf(e.entry), second, hostTwo)
+		}
+
+		// A change there at that instant: the next signing waits for the
+		// clock, and holds no signings while it does. The first directory
+		// takes the node's entry of the second, as a neighbor's sync delivers
+		// it, meanwhile.
+		d.attach(2, hostThree)
+		d.adopt(2, idTwo)
+		synctest.Wait()
+		if signingsHeld(d) {
+			t.Fatal("a signing waiting for the clock holds the node's signings")
+		}
+		if n := d.accept(ctx, []*cryptopb.SignedMessage{own(idTwo).msg}, founderIA, 1); n != 1 {
+			t.Fatalf("the sync merged %d entries, want the node's own", n)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if e := own(idTwo); e.key.signedAt.Compare(second) <= 0 ||
+			!slices.Equal(hostsOf(e.entry), []netip.Addr{hostThree}) {
+			t.Errorf("once the clock passed, the second directory holds the node's entry signed at %v naming %v,"+
+				" want one signed after %v naming %v", e.key.signedAt, hostsOf(e.entry), second, hostThree)
+		}
+
+		// A withdrawal at the instant of those signings waits the same way,
+		// and reaches both directories once the clock passed.
+		withdrawn := make(chan struct{})
+		go func() {
+			defer close(withdrawn)
+			d.Withdraw(ctx)
+		}()
+		synctest.Wait()
+		if signingsHeld(d) {
+			t.Fatal("a withdrawal waiting for the clock holds the node's signings")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		<-withdrawn
+		for _, id := range []bus.DirectoryID{id, idTwo} {
+			if e := own(id); !e.withdrawn {
+				t.Errorf("the directory %v holds the node's entry naming %v, want its withdrawal",
+					id, hostsOf(e.entry))
+			}
+		}
+	})
+}
+
 // TestDirectoryCatchesUpAtTheFirstChain checks the catch-up once the node
 // first holds its chain: a node whose link came up before its chain, its
 // catch-ups failing meanwhile, syncs at the signing that finds the chain,

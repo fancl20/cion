@@ -175,7 +175,10 @@ type NodeDirectory struct {
 
 	// signMtx serializes the node's signings; chained records that the node
 	// held its chain, signed that one of its signings landed, and withdrawn
-	// that it withdrew its entries, after which it signs no other.
+	// that it withdrew its entries, after which it signs no other. No wait on
+	// the node's clock holds signMtx: a sync merging an entry of the node's
+	// own takes it, and a goroutine waiting on a lock keeps a lab's virtual
+	// clock from advancing.
 	signMtx   sync.Mutex
 	chained   bool
 	signed    bool
@@ -564,43 +567,73 @@ func (d *NodeDirectory) Withdraw(ctx context.Context) {
 
 // withdrawals signs and merges the node's withdrawal in each directory that
 // holds an entry of the node's own that is no withdrawal, and returns them
-// by directory.
+// by directory. A withdrawal waits for the node's clock to pass the entry it
+// replaces with the node's signings free, and signs again once it did.
 func (d *NodeDirectory) withdrawals(ctx context.Context) (map[bus.DirectoryID][]*signedEntry, error) {
 	if d.cfg.Trust == nil {
 		return nil, nil
 	}
+	out := make(map[bus.DirectoryID][]*signedEntry)
+	waiting, err := d.withdrawIn(ctx, nil, out)
+	for err == nil && len(waiting) != 0 {
+		var wait time.Duration
+		for _, id := range waiting {
+			wait = max(wait, d.ownSigningWait(id, time.Now()))
+		}
+		if !loops.Sleep(ctx, wait) {
+			return out, ctx.Err()
+		}
+		waiting, err = d.withdrawIn(ctx, waiting, out)
+	}
+	return out, err
+}
+
+// withdrawIn signs the node's withdrawal with the node's signings held in
+// each directory of ids, adding each withdrawal that merged to out, and
+// returns the directories whose withdrawal waits for the node's clock. Nil
+// ids name every directory holding an entry of the node's own that is no
+// withdrawal, and nothing names them again once the node withdrew: that
+// round marks the node withdrawn, and the rounds after it sign the
+// withdrawals left waiting.
+func (d *NodeDirectory) withdrawIn(
+	ctx context.Context, ids []bus.DirectoryID, out map[bus.DirectoryID][]*signedEntry,
+) ([]bus.DirectoryID, error) {
+
 	d.signMtx.Lock()
 	defer d.signMtx.Unlock()
-	if d.withdrawn {
-		return nil, nil
-	}
-	d.mtx.Lock()
-	var ids []bus.DirectoryID
-	for id, s := range d.scopes {
-		if e, ok := s.entries[d.cfg.IA]; ok && !e.withdrawn {
-			ids = append(ids, id)
+	if ids == nil {
+		if d.withdrawn {
+			return nil, nil
 		}
-	}
-	d.mtx.Unlock()
-	if len(ids) == 0 {
-		return nil, nil
+		d.mtx.Lock()
+		for id, s := range d.scopes {
+			if e, ok := s.entries[d.cfg.IA]; ok && !e.withdrawn {
+				ids = append(ids, id)
+			}
+		}
+		d.mtx.Unlock()
+		if len(ids) == 0 {
+			return nil, nil
+		}
 	}
 	signer, err := d.cfg.Trust.Signer(ctx)
 	if err != nil {
 		return nil, err
 	}
 	d.withdrawn = true
-	out := make(map[bus.DirectoryID][]*signedEntry, len(ids))
+	var waiting []bus.DirectoryID
 	for _, id := range ids {
-		e, err := d.signIn(ctx, signer, id, &nodev1.Entry{IsdAs: uint64(d.cfg.IA)})
+		e, wait, err := d.signIn(ctx, signer, id, &nodev1.Entry{IsdAs: uint64(d.cfg.IA)})
 		if err != nil {
-			return out, err
+			return waiting, err
 		}
 		if e != nil {
 			out[id] = []*signedEntry{e}
+		} else if wait > 0 {
+			waiting = append(waiting, id)
 		}
 	}
-	return out, nil
+	return waiting, nil
 }
 
 // runSign signs the node's entry in each directory it holds once it holds
@@ -645,10 +678,11 @@ func (d *NodeDirectory) runSign(ctx context.Context) {
 // signScopes signs the node's entry in each directory its links attach to
 // whose addresses, or whose peers' links and announcements, differ from the
 // node's entry held there, or whose held entry is a refresh interval old,
-// and returns when the next signing is
-// due — a refresh, or the retry of one that lost to an entry of the node's
-// own signed later by its clock — the zero time when no directory waits on
-// one. The first signing that finds the node's chain wakes the catch-up.
+// and returns when the next signing is due — a refresh, a signing waiting
+// for the node's clock to pass its entry held there, or the retry of one
+// that lost to an entry of the node's own signed later by its clock — the
+// zero time when no directory waits on one. The first signing that finds
+// the node's chain wakes the catch-up.
 func (d *NodeDirectory) signScopes(ctx context.Context) (time.Time, error) {
 	if d.cfg.Trust == nil {
 		return time.Time{}, fmt.Errorf("%w: no trust to sign with", errNotReady)
@@ -675,13 +709,18 @@ func (d *NodeDirectory) signScopes(ctx context.Context) (time.Time, error) {
 		signedAt, current := d.ownHeld(id, bodies[id])
 		refreshAt := signedAt.Add(EntryRefreshInterval)
 		if !current || !time.Now().Before(refreshAt) {
-			e, err := d.signIn(ctx, signer, id, bodies[id])
+			e, wait, err := d.signIn(ctx, signer, id, bodies[id])
 			if err != nil {
 				return time.Time{}, err
 			}
-			if e != nil {
+			switch {
+			case e != nil:
 				refreshAt = e.key.signedAt.Add(EntryRefreshInterval)
-			} else {
+			case wait > 0:
+				// The node's clock has not passed its entry held there: the
+				// loop's timer brings the signing back.
+				refreshAt = time.Now().Add(wait)
+			default:
 				// The directory went away, or holds an entry of the node's
 				// own signed later by its clock: the signing there retries
 				// once the clock passes that entry.
@@ -773,48 +812,51 @@ func sameChanges(a, b []bus.PeerReport) bool {
 
 // signIn signs the body as the node's entry in the directory the ID names,
 // once the node's clock passed the signing time of its entry held there,
-// and merges it. It returns nil when the directory went away meanwhile —
-// joined into another, where the node signs anew — or the entry lost to one
-// of the node's own signed later by its clock. The caller holds signMtx.
+// and merges it. It returns nil and how long a signing there waits while
+// the node's clock stands within ownClockSlack behind that entry, and nil
+// with no wait when the directory went away meanwhile — joined into
+// another, where the node signs anew — or the entry lost to one of the
+// node's own signed later by its clock. The caller holds signMtx, and does
+// its waiting for the clock with it released.
 func (d *NodeDirectory) signIn(
 	ctx context.Context, signer trust.Signer, id bus.DirectoryID, body *nodev1.Entry,
-) (*signedEntry, error) {
+) (*signedEntry, time.Duration, error) {
 
-	if wait := d.ownSigningWait(id, time.Now()); wait > 0 && !loops.Sleep(ctx, wait) {
-		return nil, ctx.Err()
+	if wait := d.ownSigningWait(id, time.Now()); wait > 0 {
+		return nil, wait, nil
 	}
 	raw, err := proto.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	msg, err := signer.Sign(ctx, raw)
 	if err != nil {
-		return nil, fmt.Errorf("signing the entry: %w", err)
+		return nil, 0, fmt.Errorf("signing the entry: %w", err)
 	}
 	e, err := parseEntry(msg)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := e.read(body); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	d.mtx.Lock()
 	s, ok := d.scopes[id]
 	merged := ok && s.merge(e)
 	d.mtx.Unlock()
 	if !ok {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if !merged {
 		slog.Warn("The node's new directory entry lost to one of its own signed "+
 			"later by its clock; the clock may have stepped back",
 			"directory", id, "signed_at", e.key.signedAt)
-		return nil, nil
+		return nil, 0, nil
 	}
 	d.signed = true
 	wake(d.viewWake)
 	wake(d.forwardWake)
-	return e, nil
+	return e, 0, nil
 }
 
 // ownClockSlack is how far the node's clock may stand behind the signing
