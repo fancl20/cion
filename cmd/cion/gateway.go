@@ -61,15 +61,30 @@ func newGatewayCommandWith(halves gatewayHalves) *cobra.Command {
 			"passes the answers to the devices, which arrive by cion0, by that answer " +
 			"alone. A line's rule takes the destinations the line serves to the table " +
 			"holding its route. Every rule names its priority, for a rule added with none " +
-			"takes precedence over every rule added before it. For a site whose LAN is " +
-			"eth0 and whose own line serves 203.0.113.0/24 by the main table's route:\n\n" +
-			"  ip link set cion0 up\n" +
+			"takes precedence over every rule added before it.\n\n" +
+			"The intake is made anew at every start of the helper and stands only as long " +
+			"as the helper and the node do. The kernel drops the routes through it when " +
+			"it goes, and the interface the next start makes is down, with the host's " +
+			"default settings. So the forwarding, the LAN's filter, and the rules are the " +
+			"host's to do once and keep, and raising the interface, its route, and its " +
+			"filter follow every start, as soon as the interface stands. Until its route " +
+			"stands, the rule for the intake finds nothing, and a device's packets for " +
+			"the network fall to the main table, leaving by the site's own line. For a " +
+			"site whose LAN is eth0 and whose own line serves 203.0.113.0/24 by the " +
+			"main table's route, done once and kept:\n\n" +
 			"  sysctl -w net.ipv4.ip_forward=1\n" +
-			"  sysctl -w net.ipv4.conf.cion0.rp_filter=2\n" +
 			"  sysctl -w net.ipv4.conf.eth0.rp_filter=2\n" +
 			"  ip rule add pref 1000 iif eth0 to 203.0.113.0/24 lookup main\n" +
-			"  ip rule add pref 2000 iif eth0 lookup 100\n" +
-			"  ip route add default dev cion0 table 100",
+			"  ip rule add pref 2000 iif eth0 lookup 100\n\n" +
+			"and after every start of the helper, as soon as cion0 stands:\n\n" +
+			"  ip link set cion0 up\n" +
+			"  ip route add default dev cion0 table 100\n" +
+			"  sysctl -w net.ipv4.conf.cion0.rp_filter=2\n\n" +
+			"An exit relays a device's echo from a ping socket, which a host offers only " +
+			"to the groups its ping group range names — a stock kernel's names none — " +
+			"and opens the socket once, at its start. The exit's host sets " +
+			"net.ipv4.ping_group_range to hold the exit's user's group before the exit " +
+			"starts, or the exit drops a device's echoes, warning of it once at its start.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			at := cmd.ArgsLenAtDash()
 			if at < 0 {
