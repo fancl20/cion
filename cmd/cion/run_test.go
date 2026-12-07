@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/fancl20/cion/internal/services"
+	"github.com/fancl20/cion/pkg/apps/gateway/intake"
 )
 
 // parseNodeArgs parses one run command's arguments the way the command
@@ -380,5 +382,35 @@ func TestResolversArgumentParses(t *testing.T) {
 	}
 	if want := []string{"1.1.1.1", "2606:4700:4700::1111", "9.9.9.9"}; !slices.Equal(opts.Resolvers, want) {
 		t.Errorf("the passed --dns.resolvers = %v, want %v", opts.Resolvers, want)
+	}
+}
+
+// TestGatewayArgumentParses checks the gateway's block on the run commands,
+// across the seam the helper and the node share: the helper ends the node's
+// command line with the intake's descriptor as an argument, and the commands
+// register that argument's name — which carries no dashes, where the
+// argument carries them — so the argument parses to the number it names on
+// either role, and unpassed it names none.
+func TestGatewayArgumentParses(t *testing.T) {
+	argument := intake.DescriptorFlag + "=" + strconv.Itoa(intake.Descriptor)
+	for _, role := range []string{"core", "local"} {
+		opts, err := parseNodeArgs(t, role, argument)
+		if err != nil {
+			t.Errorf("run %s refused the helper's argument %s: %v", role, argument, err)
+			continue
+		}
+		if got := opts.AppArguments.Gateway.Intake; got != intake.Descriptor {
+			t.Errorf("run %s read %s as descriptor %d, want %d", role, argument, got,
+				intake.Descriptor)
+		}
+	}
+
+	opts, err := parseNodeArgs(t, "local")
+	if err != nil {
+		t.Fatalf("parsing run local's bare surface: %v", err)
+	}
+	if opts.AppArguments.Gateway.Intake != 0 {
+		t.Errorf("the unpassed %s names descriptor %d, want zero, which names none",
+			intake.DescriptorFlag, opts.AppArguments.Gateway.Intake)
 	}
 }

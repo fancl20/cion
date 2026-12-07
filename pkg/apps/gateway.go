@@ -3,6 +3,7 @@ package apps
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/spf13/pflag"
@@ -31,10 +32,12 @@ var gatewayEntry = Entry{
 				"alone enters the network; none may overlap the tailnet range "+
 				"100.64.0.0/10, whose addresses name hosts, nor a range no device "+
 				"of a site holds")
-		flags.IntVar(&args.Gateway.Intake, intake.DescriptorFlag, 0,
+		// A flag's name carries no dashes, where the argument the helper
+		// appends to the node's command line carries them.
+		flags.IntVar(&args.Gateway.Intake, strings.TrimPrefix(intake.DescriptorFlag, "--"), 0,
 			"the descriptor the site's helper handed the node with the intake, the "+
 				"interface it made for the packets bound for the network, inherited as "+
-				"this number; `cion gateway` names it for the node")
+				"this number; 'cion gateway' names it for the node")
 	},
 	MissingArg: func(args *Arguments) string {
 		if args.Gateway.Exit == "" && len(args.Gateway.Site) == 0 &&

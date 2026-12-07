@@ -3,7 +3,7 @@
 package intake
 
 import (
-	"encoding/binary"
+	"bytes"
 	"fmt"
 	"syscall"
 	"unsafe"
@@ -12,10 +12,20 @@ import (
 // Served reports whether the descriptor is an intake the node serves, as
 // ServedShape judges the flags the kernel keeps for its interface; a
 // descriptor of no TUN interface refuses too.
+//
+// The descriptor's own request names the interface alone. The kernel sets
+// IFF_NOFILTER on the reply it gives every descriptor without a socket
+// filter, and that flag is IFF_NO_PI's bit, so the reply shows a TUN of bare
+// datagrams and one that prefixes its packets alike; the interface's link
+// information tells them apart.
 func Served(fd int) error {
-	flags, err := flagsOf(fd)
+	name, err := nameOf(fd)
 	if err != nil {
 		return fmt.Errorf("no TUN interface: %w", err)
+	}
+	flags, err := linkFlags(name)
+	if err != nil {
+		return fmt.Errorf("the interface %q: %w", name, err)
 	}
 	return ServedShape(flags)
 }
@@ -37,14 +47,14 @@ func ServedShape(flags uint16) error {
 	return nil
 }
 
-// flagsOf reads a TUN descriptor's interface flags as the kernel keeps them.
-func flagsOf(fd int) (uint16, error) {
+// nameOf reads a TUN descriptor's interface's name by the kernel's own
+// request for it; a descriptor of no TUN interface refuses.
+func nameOf(fd int) (string, error) {
 	// The interface request: the interface's name, then its flags.
 	var request [40]byte
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TUNGETIFF),
-		uintptr(unsafe.Pointer(&request[0])))
-	if errno != 0 {
-		return 0, errno
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		uintptr(syscall.TUNGETIFF), uintptr(unsafe.Pointer(&request[0]))); errno != 0 {
+		return "", errno
 	}
-	return binary.NativeEndian.Uint16(request[16:18]), nil
+	return string(request[:bytes.IndexByte(request[:syscall.IFNAMSIZ], 0)]), nil
 }

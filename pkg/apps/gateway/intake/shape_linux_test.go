@@ -3,12 +3,14 @@
 package intake
 
 import (
+	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 // pipeHands returns the two ends of a pipe, closed when the test ends.
@@ -47,8 +49,9 @@ func socketHands(t *testing.T) int {
 
 // TestServedRefusesWhatIsNoIntake checks the shape's check on what this
 // system offers without privilege: no descriptor here is a TUN interface —
-// a pipe's end, a file's, a socket's, and the wrong descriptor number each refuse. A
-// TUN interface of either shape is a privileged host's to make.
+// a pipe's end, a file's, a socket's, and the wrong descriptor number each
+// refuse. A TUN interface is a privileged host's to make, and the rest of
+// the check is the next tests', where the runner holds the privilege.
 func TestServedRefusesWhatIsNoIntake(t *testing.T) {
 	reader, _ := pipeHands(t)
 	file, err := os.Create(filepath.Join(t.TempDir(), "a file"))
@@ -103,6 +106,62 @@ func TestServedShape(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.refuse) {
 				t.Errorf("ServedShape(%04x) = %v, want a refusal carrying %q", tc.flags, err, tc.refuse)
+			}
+		})
+	}
+}
+
+// makeTUN makes a TUN interface by the kernel's own request with the flags
+// given, its descriptor open until the test ends. Making one takes a
+// privilege the node never holds and a runner may lack: where the kernel
+// refuses, the test skips.
+func makeTUN(t *testing.T, flags uint16) int {
+	t.Helper()
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Skipf("no TUN device to make an interface with: %v", err)
+	}
+	// The interface request: the name, empty for the kernel to draw, then
+	// the flags.
+	var request [40]byte
+	binary.NativeEndian.PutUint16(request[16:18], flags)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+		uintptr(syscall.TUNSETIFF), uintptr(unsafe.Pointer(&request[0]))); errno != 0 {
+		_ = syscall.Close(fd)
+		t.Skipf("making a TUN interface, which takes a privilege the runner may lack: %v", errno)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	return fd
+}
+
+// TestServedOnTheHostsInterfaces holds the seam to the kernel's own
+// interfaces, where the runner holds the privilege to make them: a TUN of
+// the served shape serves, and a TUN that prefixes its packets, one that
+// gives them a virtio header, and a TAP each refuse, naming what was made.
+// The prefix is the case the descriptor's own flags cannot tell — the kernel
+// sets IFF_NOFILTER, IFF_NO_PI's bit, on every descriptor's reply — so it
+// is the case this test stands for.
+func TestServedOnTheHostsInterfaces(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		flags  uint16
+		refuse string
+	}{
+		{"a TUN of bare datagrams", syscall.IFF_TUN | syscall.IFF_NO_PI, ""},
+		{"a TUN that prefixes its packets", syscall.IFF_TUN, "packet-information prefix"},
+		{"a TUN with a virtio header",
+			syscall.IFF_TUN | syscall.IFF_NO_PI | syscall.IFF_VNET_HDR, "virtio header"},
+		{"a TAP", syscall.IFF_TAP | syscall.IFF_NO_PI, "no TUN interface"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := "serves"
+			if tc.refuse != "" {
+				want = "refuses, naming the " + tc.refuse
+			}
+			err := Served(makeTUN(t, tc.flags))
+			if tc.refuse == "" && err != nil || tc.refuse != "" &&
+				(err == nil || !strings.Contains(err.Error(), tc.refuse)) {
+				t.Errorf("Served returned %v on %s, want a TUN the node %s", err, tc.name, want)
 			}
 		})
 	}
