@@ -2,8 +2,10 @@ package scion
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -930,6 +932,38 @@ func TestLeaseWeighsAFreshPathAgainstAStaleOne(t *testing.T) {
 		if got := leased(t, lease).ID; got != second.ID {
 			t.Errorf("the lease holds %q gone stale, want the fresh second branch %q once it answered", got,
 				second.ID)
+		}
+	})
+}
+
+// TestLeaseNoPath checks a lease of a destination no path composes for: each
+// read reports ErrNoPath, naming the destination, the awaiting read's too,
+// and the same lease serves the destination once a path composes.
+func TestLeaseNoPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &fakePathDB{}
+		p := &PathProvider{IA: iaLeaf, DB: db}
+		lease := p.Lease(iaDest)
+		for name, read := range map[string]func() (Leased, error){
+			"Path":  lease.Path,
+			"Peek":  lease.Peek,
+			"Await": func() (Leased, error) { return lease.Await(context.Background()) },
+		} {
+			if _, err := read(); !errors.Is(err, ErrNoPath) || !strings.Contains(err.Error(), iaDest.String()) {
+				t.Errorf("%s = %v, want ErrNoPath naming %s", name, err, iaDest)
+			}
+		}
+
+		// A route through the destination composes the path to it.
+		if _, err := db.Insert(context.Background(), &pathdb.Segment{
+			Type: pathdb.SegmentTypeUp,
+			PCB:  linePCB(t, time.Now(), iaCore, iaDest, iaLeaf),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(LeaseEvaluation)
+		if got, err := lease.Path(); err != nil || got.ID == "" {
+			t.Errorf("Path once a path composes = %q, %v, want the composed path", got.ID, err)
 		}
 	})
 }

@@ -3,7 +3,9 @@ package wireguard
 import (
 	"bytes"
 	"context"
+	"errors"
 	"hash"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -280,6 +282,64 @@ func TestMeshSocketCountsRouteSwitches(t *testing.T) {
 	if got := socket.cnt.routeSwitches.Load(); got != 2 {
 		t.Errorf("%d route switches, want 2", got)
 	}
+}
+
+// TestMeshBindHoldsASendNoPathServes checks the bind's send to a peer. A send
+// no path serves is held, whatever the device handed the bind — a handshake
+// initiation and a data packet alike: the device is told nothing failed, the
+// socket counts nothing sent and one failed, and the node logs it at debug,
+// naming the peer. A send a path serves that the underlay refuses is returned
+// for the device to report.
+func TestMeshBindHoldsASendNoPathServes(t *testing.T) {
+	core := addr.MustIAFrom(20, 0xff0000000081)
+	peer := &meshEndpoint{addr: scion.Addr{IA: core, Service: SvcWireguard}}
+
+	for _, pkt := range []struct {
+		name string
+		data []byte
+	}{
+		{"a handshake initiation", message(device.MessageInitiationType, device.MessageInitiationSize)},
+		{"a data packet", dataPacket()},
+	} {
+		t.Run(pkt.name+" no path serves", func(t *testing.T) {
+			rec := recordLogs(t)
+			socket, _ := testMeshSocket(t, &memDB{})
+			if err := newMeshBind(socket).Send([][]byte{pkt.data}, peer); err != nil {
+				t.Fatalf("Send = %v, want the send held", err)
+			}
+			if got := socket.cnt.sentDatagrams.Load(); got != 0 {
+				t.Errorf("%d datagrams sent, want none", got)
+			}
+			if got := socket.cnt.sendFailures.Load(); got != 1 {
+				t.Errorf("%d datagrams counted failed, want the held send's one", got)
+			}
+			want := []logRecord{{
+				level:   slog.LevelDebug,
+				message: "WireGuard mesh send",
+				err:     "resolving a path to 20-ff00:0:81: no path to destination {isd_as=20-ff00:0:81}",
+				peer:    "20-ff00:0:81",
+			}}
+			if got := rec.kept(); !slices.Equal(got, want) {
+				t.Errorf("the records kept = %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	t.Run("a handshake initiation the underlay refuses", func(t *testing.T) {
+		rec := recordLogs(t)
+		socket, _ := testMeshSocket(t, &memDB{segs: []*pathdb.Segment{
+			upSegmentAt(t, time.Now(), core, meshIA),
+		}})
+		_ = socket.conn.Close()
+		initiation := message(device.MessageInitiationType, device.MessageInitiationSize)
+		err := newMeshBind(socket).Send([][]byte{initiation}, peer)
+		if err == nil || errors.Is(err, scion.ErrNoPath) {
+			t.Fatalf("Send = %v, want the underlay's refusal", err)
+		}
+		if got := rec.kept(); len(got) != 0 {
+			t.Errorf("the records kept = %+v, want none: the send is the device's to report", got)
+		}
+	})
 }
 
 // TestMeshBindEndpointRoundTrip checks the IPC string form flows through

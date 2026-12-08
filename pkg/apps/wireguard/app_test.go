@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fancl20/cion/pkg/core/trust/trusttest"
@@ -901,4 +903,191 @@ func TestWireguardValidatesAssignment(t *testing.T) {
 			t.Errorf("the assignment %s was accepted", bad)
 		}
 	}
+}
+
+// logRecord is one log record a logRecorder kept.
+type logRecord struct {
+	level   slog.Level
+	message string
+	err     string
+	peer    string
+}
+
+// logRecorder is a slog handler keeping every record's level, message, and
+// err and peer attributes, at whatever level.
+type logRecorder struct {
+	mtx     sync.Mutex
+	records []logRecord
+}
+
+// recordLogs makes a logRecorder the default logger until the test ends.
+func recordLogs(t *testing.T) *logRecorder {
+	t.Helper()
+	rec := &logRecorder{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return rec
+}
+
+func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *logRecorder) Handle(_ context.Context, rec slog.Record) error {
+	kept := logRecord{level: rec.Level, message: rec.Message}
+	rec.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "err":
+			kept.err = a.Value.String()
+		case "peer":
+			kept.peer = a.Value.String()
+		}
+		return true
+	})
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.records = append(r.records, kept)
+	return nil
+}
+
+func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+
+func (r *logRecorder) WithGroup(string) slog.Handler { return r }
+
+// kept returns the records kept so far.
+func (r *logRecorder) kept() []logRecord {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return slices.Clone(r.records)
+}
+
+// reportedAtOrAbove returns among the records those logged at the level or
+// above.
+func reportedAtOrAbove(records []logRecord, level slog.Level) []logRecord {
+	return slices.DeleteFunc(slices.Clone(records), func(r logRecord) bool {
+		return r.level < level
+	})
+}
+
+// meshSendsTo returns among the records the mesh sends held to the ISD-AS.
+func meshSendsTo(records []logRecord, ia addr.IA) []logRecord {
+	return slices.DeleteFunc(slices.Clone(records), func(r logRecord) bool {
+		return r.message != "WireGuard mesh send" || r.peer != ia.String()
+	})
+}
+
+// TestDeviceLoggerReportsThroughTheNodeLog checks the devices' logger: what a
+// device reports at its error level is the node's warning, and a device's
+// verbose lines are discarded.
+func TestDeviceLoggerReportsThroughTheNodeLog(t *testing.T) {
+	rec := recordLogs(t)
+	logger := deviceLogger()
+	logger.Errorf("%v - Failed to send handshake initiation: %v", "peer(AAAA…BBBB)", net.ErrClosed)
+	logger.Verbosef("%v - Sending handshake initiation", "peer(AAAA…BBBB)")
+	want := []logRecord{{
+		level:   slog.LevelWarn,
+		message: "WireGuard device",
+		err:     "peer(AAAA…BBBB) - Failed to send handshake initiation: use of closed network connection",
+	}}
+	if got := rec.kept(); !slices.Equal(got, want) {
+		t.Errorf("the records kept = %+v, want %+v", got, want)
+	}
+}
+
+// fillingDB is a path database a test fills while the devices read it.
+type fillingDB struct {
+	mtx  sync.Mutex
+	segs []*pathdb.Segment
+}
+
+// fill sets the segments the database serves.
+func (d *fillingDB) fill(segs ...*pathdb.Segment) {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+	d.segs = segs
+}
+
+func (d *fillingDB) Insert(context.Context, *pathdb.Segment) (bool, error) { return false, nil }
+
+func (d *fillingDB) Get(ctx context.Context, q pathdb.Query) ([]*pathdb.Segment, error) {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+	return (&memDB{segs: d.segs}).Get(ctx, q)
+}
+
+func (d *fillingDB) DeleteExpired(context.Context, time.Time) (int, error) { return 0, nil }
+
+func (d *fillingDB) Close() error { return nil }
+
+// TestMeshDeviceHoldsItsHandshakesToAPeerNoPathServes checks the device the
+// application raises for a mesh peer no path serves. Its handshake attempts
+// are held: none reaches the device's logger, so no record stands at warn or
+// above, while the node logs each at debug and the socket counts it. The
+// attempts outlast the device's retransmission — a held attempt in every
+// minute — and the first attempt after a path composes leaves the node.
+func TestMeshDeviceHoldsItsHandshakesToAPeerNoPathServes(t *testing.T) {
+	rec := recordLogs(t)
+	peer := addr.MustIAFrom(20, 0xff0000000082)
+	// Two key pairs: a peer carrying the device's own public key is no peer.
+	key, _ := newKeyPair(t)
+	_, peerKey := newKeyPair(t)
+	synctest.Test(t, func(t *testing.T) {
+		db := &fillingDB{}
+		socket, _ := testMeshSocket(t, db)
+		a := &App{key: key, cnt: socket.cnt, logger: deviceLogger(), mesh: socket}
+		mesh, err := a.newMeshDevice(Entry{
+			IA:        peer,
+			PublicKey: peerKey,
+			Overlay:   netip.MustParsePrefix("100.64.82.0/24"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			mesh.dev.Close()
+			_ = mesh.pipe.Close()
+		}()
+
+		held := 0
+		for minute := range 10 {
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if got := len(meshSendsTo(rec.kept(), peer)); got > held {
+				held = got
+			} else {
+				t.Errorf("no send was held in minute %d: %d by its end", minute+1, got)
+			}
+		}
+		if got := reportedAtOrAbove(rec.kept(), slog.LevelWarn); len(got) != 0 {
+			t.Errorf("records at warn or above while no path served: %+v", got)
+		}
+		if got := socket.cnt.sendFailures.Load(); got != int64(held) {
+			t.Errorf("%d datagrams counted failed, want the %d held sends", got, held)
+		}
+		if got := socket.cnt.sentDatagrams.Load(); got != 0 {
+			t.Errorf("%d datagrams left the node while no path served, want none", got)
+		}
+
+		// A path composes. The device waits longest between two attempts
+		// for its persistent keepalive, and a lease evaluates at most a
+		// LeaseEvaluation after the read before it.
+		db.fill(upSegmentAt(t, time.Now(), peer, meshIA))
+		bound := PersistentKeepalive + scion.LeaseEvaluation +
+			time.Millisecond*time.Duration(device.RekeyTimeoutJitterMaxMs)
+		step := 10 * time.Millisecond
+		composed := time.Now()
+		for socket.cnt.sentDatagrams.Load() == 0 && time.Since(composed) <= bound+step {
+			time.Sleep(step)
+		}
+		if got := socket.cnt.sentDatagrams.Load(); got == 0 {
+			t.Fatalf("no send left the node within %v of the path composing", bound+step)
+		}
+		time.Sleep(PersistentKeepalive + scion.LeaseEvaluation)
+		synctest.Wait()
+		if got := len(meshSendsTo(rec.kept(), peer)); got != held {
+			t.Errorf("%d sends were held after the path composed, want none", got-held)
+		}
+		if got := reportedAtOrAbove(rec.kept(), slog.LevelWarn); len(got) != 0 {
+			t.Errorf("records at warn or above: %+v", got)
+		}
+	})
 }

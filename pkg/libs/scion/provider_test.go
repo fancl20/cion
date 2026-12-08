@@ -2,8 +2,10 @@ package scion
 
 import (
 	"context"
+	"errors"
 	"hash"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -637,17 +639,30 @@ func TestProviderBootstrapRoute(t *testing.T) {
 }
 
 // TestProviderNoPath checks that a destination nothing resolves to is an
-// error, not a hang.
+// error, not a hang: ErrNoPath, naming the destination, by Path and by
+// LocalPath alike. The local ISD-AS is another error: no retry reaches it.
 func TestProviderNoPath(t *testing.T) {
 	p := &PathProvider{
 		IA:     iaLeaf,
 		DB:     &fakePathDB{},
 		Lookup: func(context.Context, addr.IA) []*pathdb.Segment { return nil },
 	}
-	if _, err := p.Path(context.Background(), iaDest); err == nil {
-		t.Error("resolving a destination without segments succeeded, want error")
+	for name, err := range map[string]error{
+		"Path":      firstError(p.Path(context.Background(), iaDest)),
+		"LocalPath": firstError(p.LocalPath(iaDest)),
+	} {
+		if !errors.Is(err, ErrNoPath) || !strings.Contains(err.Error(), iaDest.String()) {
+			t.Errorf("%s of a destination without segments = %v, want ErrNoPath naming %s",
+				name, err, iaDest)
+		}
+	}
+	if err := firstError(p.Path(context.Background(), iaLeaf)); err == nil || errors.Is(err, ErrNoPath) {
+		t.Errorf("Path of the local ISD-AS = %v, want an error ErrNoPath does not match", err)
 	}
 }
+
+// firstError returns a resolution's error alone.
+func firstError(_ *spath.Decoded, err error) error { return err }
 
 // TestPathExpiry checks the send-side expiry of a composed path: the
 // earliest hop-field expiration across both segments.

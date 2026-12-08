@@ -2,6 +2,7 @@ package scion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -87,6 +88,20 @@ type PathProvider struct {
 	last lastReadings
 }
 
+// ErrNoPath reports a destination the provider composed no path for: no
+// composition serves it that is not near expiry, and no bootstrap route.
+// Segments lapse as a destination leaves the air or a link goes down, and
+// compose again, so a caller that retries reads it with errors.Is to tell a
+// destination nothing serves yet from a failure of its own. A path store read
+// that fails leaves the provider no up segments, so a destination only those
+// serve reports the same. Its text names the destination.
+var ErrNoPath = errors.New("no path to destination")
+
+// noPath reports ErrNoPath for a destination.
+func noPath(dst addr.IA) error {
+	return fmt.Errorf("%w {isd_as=%s}", ErrNoPath, dst)
+}
+
 // LocalPath resolves a data-plane path from local state only: up segments
 // and the bootstrap beacon, never a fetch. It is the variant safe to call
 // from inside a dial — resolving a route must not spawn RPCs over the very
@@ -123,7 +138,7 @@ func (p *PathProvider) local(dst addr.IA) (*Candidate, error) {
 	if bs := p.bootstrap(dst, v); bs != nil {
 		return bs, nil
 	}
-	return nil, serrors.New("no path to destination", "isd_as", dst)
+	return nil, noPath(dst)
 }
 
 // bootstrap returns the bootstrap route's candidate, nil when none serves.

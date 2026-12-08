@@ -243,7 +243,7 @@ func New(cfg Config) (*App, error) {
 		meshPeers: make(map[addr.IA]*meshPeer),
 		hostPeers: make(map[PublicKey]HostEntry),
 		assigned:  make(chan struct{}),
-		logger:    device.NewLogger(device.LogLevelError, "cion-wireguard"),
+		logger:    deviceLogger(),
 	}
 	if err := a.register(SvcWireguard, meshConn.LocalPort()); err != nil {
 		a.release()
@@ -357,6 +357,23 @@ func (a *App) release() {
 // the address it serves on, and the default delivery of the hosts' packets
 // for the internet. Without this application there is nothing to borrow.
 func (a *App) Router() Router { return a.router }
+
+// deviceLogger is the logger of the node's WireGuard devices, wireguard-go's
+// own: through it a device reports what it could not do — a datagram its bind
+// could not carry, a keypair it could not derive, a handshake message it could
+// not decode — once per occurrence. The node logs each report as a warning:
+// the device keeps serving its other peers, and no task of the node's ends. A
+// device reports through the node's logger alone — the one the device package
+// constructs prints through the standard logger, beneath the node's log level
+// — and a device's verbose lines are discarded.
+func deviceLogger() *device.Logger {
+	return &device.Logger{
+		Verbosef: device.DiscardLogf,
+		Errorf: func(format string, args ...any) {
+			slog.Warn("WireGuard device", "err", fmt.Sprintf(format, args...))
+		},
+	}
+}
 
 // startHostDevice creates the one host device on the shared port's
 // dispatcher — the node's key pair, no peers yet: the peers arrive with the

@@ -13,7 +13,9 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -168,7 +170,8 @@ func (s *meshSocket) send(ep *meshEndpoint, bufs [][]byte) error {
 // arrival dst carries serves: replies ride arrival paths, the one route to a
 // peer no local state names — a core replying to a leaf below it. It counts
 // each datagram written in sent, and each datagram of a send it gives up on
-// in failed.
+// in failed; a send given up on because no path serves reports an error
+// matching scion.ErrNoPath, and nothing left the node.
 func (s *meshSocket) sendOn(conn *scion.Conn, dst scion.Addr, bufs [][]byte, sent, failed *atomic.Int64) error {
 	lease := s.leases.Lease(dst.IA)
 	read := lease.Peek
@@ -249,13 +252,26 @@ func (b *meshBind) Close() error {
 
 func (b *meshBind) SetMark(uint32) error { return nil }
 
-// Send carries the datagrams to the peer over the SCION transport.
+// Send carries the datagrams to the peer over the SCION transport. A send no
+// path serves — the lease holds none for the peer, and no arrival path stands
+// in — is held: nothing left the node, the socket counted it a failure, and
+// the node logs it at debug, naming the peer. It is held rather than returned
+// because the device reports a failed send at its error level, once per
+// attempt, and attempts at such a peer draw no answer: the device gives its
+// retransmission up and the persistent keepalive starts it anew. Each attempt
+// reads the lease again, so the first attempt after a path composes leaves.
+// Every other failure is the device's to report.
 func (b *meshBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	peer, ok := ep.(*meshEndpoint)
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
-	return b.socket.send(peer, bufs)
+	err := b.socket.send(peer, bufs)
+	if errors.Is(err, scion.ErrNoPath) {
+		slog.Debug("WireGuard mesh send", "peer", peer.addr.IA, "err", err)
+		return nil
+	}
+	return err
 }
 
 // ParseEndpoint builds a peer endpoint from its IPC string form,

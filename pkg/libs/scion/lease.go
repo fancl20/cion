@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
-	"github.com/scionproto/scion/pkg/private/serrors"
 	spath "github.com/scionproto/scion/pkg/slayers/path/scion"
 
 	"github.com/fancl20/cion/pkg/libs/bus"
@@ -206,7 +205,7 @@ func (l *Lease) get(use bool) (Leased, error) {
 		}
 	}
 	if l.cur == nil {
-		return Leased{}, serrors.New("no path to destination", "isd_as", l.dst)
+		return Leased{}, noPath(l.dst)
 	}
 	return Leased{Path: l.cur.Path, ID: l.cur.ID, Segments: l.cur.Segments}, nil
 }
